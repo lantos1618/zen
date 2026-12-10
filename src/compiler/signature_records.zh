@@ -1,0 +1,23 @@
+{TypeId} = primitives
+{CompileError} = diagnostic
+{Specialization} = generics
+{RecordUnit} = signature_entries
+{CheckedSignature, ModuleSources, RecordLayouts, SignatureBuilder} = signature_table
+{Cst, CstNodeId, Span} = syntax
+
+is_generic_header_record*: (unit: Ptr<RecordUnit>, row: usize) bool
+selected_template_record*: (unit: Ptr<RecordUnit>, row: usize, binding: Specialization) bool
+collect_records*: (unit: Ptr<RecordUnit>, signatures: SignatureBuilder) Res<SignatureBuilder, CompileError>
+collect_record_instances*: (storage: SignatureBuilder, imported: Ptr<RecordUnit>, caller: Ptr<RecordUnit>,
+                            first: usize, end: usize) Res<SignatureBuilder, CompileError>
+TypeDeclarationLookup* = | DirectRecord | ImportedNominal | ImportedTrait | SelectedTrait
+check_module_traits*: (sources: ModuleSources) Res<CompileError>
+find_type_declaration*: (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, spelling: Slice<u8>, use: Span,
+                         start: Res<CstNodeId>, lookup: TypeDeclarationLookup) Res<CstNodeId>
+catalog_bound_error*: (unit: Ptr<RecordUnit>, argument: CheckedSignature, trait: Span) Res<CompileError>
+collect_catalog_record_types*: (storage: SignatureBuilder, unit: Ptr<RecordUnit>, index: usize) Res<SignatureBuilder, CompileError>
+collect_catalog_declaration_types*: (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError>
+matches_specialization_parameter*: (unit: Ptr<RecordUnit>, declared: usize, binding: Specialization) bool
+interface_record_type*: (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, name: Span) TypeId
+record_is_applied*: (storage: Ptr<SignatureBuilder>, type_id: TypeId) bool
+resolve_layouts*: (storage: Ptr<SignatureBuilder>, sources: ModuleSources) Res<RecordLayouts, CompileError>

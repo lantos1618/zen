@@ -1,0 +1,500 @@
+{ByteOperand, U8Binary, GuardValue, ByteInstruction, InstructionList, U8Function,
+ empty_instructions, instruction_at, instruction_push, write_u8_function_c} = u8_binary
+
+snapshot_cst: (source: Slice<u8>, length: usize, output: MutSlice<u8>) usize
+ffi.bind(snapshot_cst, .Posix, c.symbol("zen_host_parse.h", "zen_host_snapshot_cst"))
+
+Span = { begin: usize, end: usize }
+ParameterAst = { name: Span, annotation: Span }
+BinaryExprAst = { left: Span, op: Span, right: Span, right_is_literal: bool }
+BindingAst = { name: Span, initializer: BinaryExprAst }
+
+BinaryFunctionAst = {
+    name_begin: usize,
+    name_end: usize,
+    exported: bool,
+    first: ParameterAst,
+    second: ParameterAst,
+    return_type_begin: usize,
+    return_type_end: usize,
+    body_begin: usize,
+    body_end: usize,
+    body_row: usize,
+    first_row: usize,
+    tail_row: usize,
+    tail: BinaryExprAst,
+}
+
+AstResult = | Built: BinaryFunctionAst | Invalid
+
+both = (a: bool, b: bool) bool {
+    a ? b
+    false
+}
+
+u32_at = (cst: Slice<u8>, offset: usize) usize {
+    cst[offset].as_usize() | (cst[offset + 1].as_usize() << 8) |
+        (cst[offset + 2].as_usize() << 16) | (cst[offset + 3].as_usize() << 24)
+}
+
+row_width = () usize { 12 }
+any_field = () u16 { 256 }
+
+// Returns size when no child matches.
+next_child = (cst: Slice<u8>, size: usize, parent: usize, start: usize, role: u16) usize {
+    width = row_width();
+    row ::= start;
+    while(row + width - 1 < size, {
+        row_parent = cst[row + 2].as_usize() | (cst[row + 3].as_usize() << 8);
+        (row_parent * width == parent && (role == any_field() || cst[row + 1].as_u16() == role)) ? row
+        row = row + width;
+    });
+    size
+}
+
+only_child = (cst: Slice<u8>, size: usize, parent: usize, role: u16) usize {
+    first = next_child(cst, size, parent, parent + row_width(), role);
+    (next_child(cst, size, parent, first + row_width(), role) == size) ? first
+    size
+}
+
+is_kind = (cst: Slice<u8>, size: usize, row: usize, kind: u8) bool {
+    (row < size) ? cst[row] == kind
+    false
+}
+
+node_span = (cst: Slice<u8>, row: usize) Span {
+    Span(begin: u32_at(cst, row + 4), end: u32_at(cst, row + 8))
+}
+
+empty_span = () Span { Span(begin: 0, end: 0) }
+
+empty_binary = () BinaryExprAst {
+    empty = empty_span();
+    BinaryExprAst(left: empty, op: empty, right: empty, right_is_literal: false)
+}
+
+empty_binding = () BindingAst {
+    BindingAst(name: empty_span(), initializer: empty_binary())
+}
+
+read_parameter = (cst: Slice<u8>, size: usize, row: usize) ParameterAst {
+    name = only_child(cst, size, row, 1);
+    mode = only_child(cst, size, row, 11);
+    annotation = only_child(cst, size, row, 4);
+    valid = is_kind(cst, size, row, 5) && is_kind(cst, size, name, 9) &&
+        is_kind(cst, size, mode, 13) && is_kind(cst, size, annotation, 9);
+    empty = empty_span();
+    !valid ? ParameterAst(name: empty, annotation: empty)
+    ParameterAst(name: node_span(cst, name), annotation: node_span(cst, annotation))
+}
+
+unparen = (cst: Slice<u8>, size: usize, row: usize) usize {
+    node :: usize = row;
+    while(is_kind(cst, size, node, 8), {
+        node = only_child(cst, size, node, any_field());
+    });
+    node
+}
+
+read_binary = (cst: Slice<u8>, size: usize, row: usize) BinaryExprAst {
+    binary = unparen(cst, size, row);
+    !is_kind(cst, size, binary, 7) ? empty_binary()
+    left = unparen(cst, size, only_child(cst, size, binary, 7));
+    op = only_child(cst, size, binary, 8);
+    right = unparen(cst, size, only_child(cst, size, binary, 9));
+    literal = is_kind(cst, size, right, 10);
+    (!is_kind(cst, size, left, 9) || op == size || !(literal || is_kind(cst, size, right, 9))) ?
+        empty_binary()
+    BinaryExprAst(left: node_span(cst, left), op: node_span(cst, op),
+                  right: node_span(cst, right), right_is_literal: literal)
+}
+
+read_binding = (cst: Slice<u8>, size: usize, row: usize) BindingAst {
+    !is_kind(cst, size, row, 15) ? empty_binding()
+    target = only_child(cst, size, row, 13);
+    op = only_child(cst, size, row, 8);
+    (!is_kind(cst, size, target, 9) || !is_kind(cst, size, op, 12) ||
+        next_child(cst, size, row, target + row_width(), any_field()) != op) ? empty_binding()
+    initializer = read_binary(cst, size, only_child(cst, size, row, 2));
+    (initializer.op.end == 0) ? empty_binding()
+    BindingAst(name: node_span(cst, target), initializer: initializer)
+}
+
+build_function = (cst: Slice<u8>, used: usize) AstResult {
+    size = (cst.len() < used) ?
+        | true => 0
+        | false => used;
+    name_field = 1;
+    value_field = 2;
+    parameter_field = 3;
+    type_field = 4;
+    return_field = 5;
+    body_field = 6;
+    operator_field = 8;
+    export_field = 10;
+    type_parameters_field = 12;
+
+    decl = only_child(cst, size, 0, any_field());
+    decl_name = only_child(cst, size, decl, name_field);
+    name = only_child(cst, size, decl_name, name_field);
+    exported = only_child(cst, size, decl_name, export_field);
+    assignment = only_child(cst, size, decl, operator_field);
+    function = only_child(cst, size, decl, value_field);
+    parameters = only_child(cst, size, function, parameter_field);
+    first_row = next_child(cst, size, parameters, parameters + row_width(), any_field());
+    second_row = next_child(cst, size, parameters, first_row + row_width(), any_field());
+    first = read_parameter(cst, size, first_row);
+    second = read_parameter(cst, size, second_row);
+    return_type = only_child(cst, size, function, return_field);
+    body = only_child(cst, size, function, body_field);
+    tail_row = only_child(cst, size, body, value_field);
+    head = next_child(cst, size, body, body + row_width(), any_field());
+    tail = read_binary(cst, size, tail_row);
+
+    plain_declaration = both(only_child(cst, size, decl, type_field) == size,
+                             both(only_child(cst, size, decl_name, type_parameters_field) == size,
+                                  only_child(cst, size, function, type_parameters_field) == size));
+    declaration_ok = both(plain_declaration, both(is_kind(cst, size, decl, 1),
+                                                  is_kind(cst, size, decl_name, 2)));
+    signature_ok = both(is_kind(cst, size, assignment, 12), is_kind(cst, size, function, 3));
+    parameter_ok = is_kind(cst, size, parameters, 4) && first.name.end != 0 &&
+        (second_row == size || second.name.end != 0) &&
+        next_child(cst, size, parameters, second_row + row_width(), any_field()) == size;
+    annotations_ok = is_kind(cst, size, return_type, 9);
+    names_ok = is_kind(cst, size, name, 9);
+    body_ok = is_kind(cst, size, body, 6) && tail.op.end != 0;
+    valid = declaration_ok && signature_ok && parameter_ok && annotations_ok && names_ok && body_ok;
+    !valid ? AstResult.Invalid()
+    AstResult.Built(BinaryFunctionAst(
+        name_begin: u32_at(cst, name + 4),
+        name_end: u32_at(cst, name + 8),
+        exported: is_kind(cst, size, exported, 14),
+        first: first,
+        second: second,
+        return_type_begin: u32_at(cst, return_type + 4),
+        return_type_end: u32_at(cst, return_type + 8),
+        body_begin: u32_at(cst, body + 4),
+        body_end: u32_at(cst, body + 8),
+        body_row: body,
+        first_row: head,
+        tail_row: tail_row,
+        tail: tail,
+    ))
+}
+
+compile_u8_binary = (fd: usize, source: Slice<u8>) CompileDiagnostic {
+    snapshot ::= Vec<u8, 768>(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    );
+    size = snapshot_cst(source, source.len(), snapshot);
+    process_snapshot(fd, source, snapshot.slice(), size)
+}
+
+spelling_is = (source: Slice<u8>, begin: usize, end: usize, expected: Slice<u8>) bool {
+    valid :: bool = both(end == begin + expected.len(), end < source.len() + 1);
+    offset :: usize = 0;
+    while(both(valid, offset < expected.len()), {
+        valid = source[begin + offset] == expected[offset];
+        offset = offset + 1;
+    });
+    valid
+}
+
+same_name = (source: Slice<u8>, left: Span, right: Span) bool {
+    count = left.end - left.begin;
+    (count != right.end - right.begin) ? false
+    offset :: usize = 0;
+    while(offset < count, {
+        (source[left.begin + offset] != source[right.begin + offset]) ? false
+        offset = offset + 1;
+    });
+    true
+}
+
+Scope = { first: Span, second: Span, instructions: InstructionList, parameter_count: usize }
+
+resolve_name = (source: Slice<u8>, scope: Scope, name: Span) Res<usize> {
+    same_name(source, scope.first, name) ? Res.Some(0)
+    same_name(source, scope.second, name) ? Res.Some(1)
+    index :: usize = 0;
+    while(index < scope.instructions.count, {
+        binding = instruction_at(scope.instructions, index);
+        same_name(source, Span(begin: binding.name_begin, end: binding.name_end), name) ?
+            Res.Some(scope.parameter_count + index)
+        index = index + 1;
+    });
+    Res.None()
+}
+
+digit_value = (byte: u8) usize {
+    ascii = byte.as_usize();
+    (0x2f < ascii && ascii < 0x3a) ? ascii - 0x30
+    lower = ascii | 0x20;
+    (0x60 < lower && lower < 0x67) ? lower - 0x61 + 10
+    16
+}
+
+parse_byte = (source: Slice<u8>, begin: usize, end: usize) Res<usize> {
+    hex = 1 < end - begin && source[begin] == 0x30 && (source[begin + 1] | 0x20) == 0x78;
+    offset ::= hex ?
+        | true => begin + 2
+        | false => begin;
+    (offset == end) ? Res.None()
+    radix :: usize = hex ?
+        | true => 16
+        | false => 10;
+    value :: usize = 0;
+    while(offset < end, {
+        digit = digit_value(source[offset]);
+        !(digit < radix) ? Res.None()
+        value = hex ?
+            | true => (value << 4) + digit
+            | false => (value << 3) + (value << 1) + digit;
+        (255 < value) ? Res.None()
+        offset = offset + 1;
+    });
+    Res.Some(value)
+}
+
+check_operator = (source: Slice<u8>, op: Span) Res<bool> {
+    begin = op.begin;
+    end = op.end;
+    (spelling_is(source, begin, end, "==") || spelling_is(source, begin, end, "!=") ||
+        spelling_is(source, begin, end, "<")) ? Res.Some(true)
+    (spelling_is(source, begin, end, "&") || spelling_is(source, begin, end, "|")) ? Res.Some(false)
+    Res.None()
+}
+
+checked_binary = (op: Span, returns_bool: bool, left: usize, right: ByteOperand) Res<U8Binary, CompileDiagnostic> {
+    Res.Ok(U8Binary(op_begin: op.begin, op_count: op.end - op.begin,
+                    left: left, right: right, returns_bool: returns_bool))
+}
+
+check_literal = (source: Slice<u8>, expr: BinaryExprAst, returns_bool: bool, left: usize) Res<U8Binary, CompileDiagnostic> {
+    parse_byte(source, expr.right.begin, expr.right.end) ? .Some(value) =>
+        checked_binary(expr.op, returns_bool, left, ByteOperand(is_register: false, value: value))
+    Res.Err(CompileDiagnostic(code: 4, begin: expr.right.begin, end: expr.right.end))
+}
+
+check_right = (source: Slice<u8>, scope: Scope, expr: BinaryExprAst, returns_bool: bool, left: usize) Res<U8Binary, CompileDiagnostic> {
+    expr.right_is_literal ? check_literal(source, expr, returns_bool, left)
+    resolve_name(source, scope, expr.right) ? .Some(index) =>
+        checked_binary(expr.op, returns_bool, left, ByteOperand(is_register: true, value: index))
+    Res.Err(CompileDiagnostic(code: 3, begin: expr.right.begin, end: expr.right.end))
+}
+
+check_operands = (source: Slice<u8>, scope: Scope, expr: BinaryExprAst, returns_bool: bool) Res<U8Binary, CompileDiagnostic> {
+    resolve_name(source, scope, expr.left) ? .Some(left) =>
+        check_right(source, scope, expr, returns_bool, left)
+    Res.Err(CompileDiagnostic(code: 3, begin: expr.left.begin, end: expr.left.end))
+}
+
+check_binary = (source: Slice<u8>, scope: Scope, expr: BinaryExprAst) Res<U8Binary, CompileDiagnostic> {
+    check_operator(source, expr.op) ? .Some(returns_bool) => check_operands(source, scope, expr, returns_bool)
+    Res.Err(CompileDiagnostic(code: 1, begin: expr.op.begin, end: expr.op.end))
+}
+
+check_return_type = (source: Slice<u8>, ast: BinaryFunctionAst, scope: Scope,
+                     tail: U8Binary) Res<U8Function, CompileDiagnostic> {
+    result_type = tail.returns_bool ?
+        | true => "bool"
+        | false => "u8";
+    !spelling_is(source, ast.return_type_begin, ast.return_type_end, result_type) ?
+        Res.Err(CompileDiagnostic(code: 2, begin: ast.return_type_begin, end: ast.return_type_end))
+    Res.Ok(U8Function(name_begin: ast.name_begin, name_count: ast.name_end - ast.name_begin,
+                       parameter_count: scope.parameter_count, instructions: scope.instructions, tail: tail))
+}
+
+check_tail = (source: Slice<u8>, ast: BinaryFunctionAst, scope: Scope) Res<U8Function, CompileDiagnostic> {
+    check_binary(source, scope, ast.tail) ?
+        | .Ok(tail) => check_return_type(source, ast, scope, tail)
+        | .Err(error) => Res.Err(error)
+}
+
+check_next = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+              scope: Scope, row: usize, instructions: InstructionList) Res<U8Function, CompileDiagnostic> {
+    next_scope = Scope(first: scope.first, second: scope.second, parameter_count: scope.parameter_count,
+                       instructions: instructions);
+    next = next_child(cst, size, ast.body_row, row + row_width(), any_field());
+    check_body(source, cst, size, ast, next_scope, next)
+}
+
+bind_local = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+              scope: Scope, row: usize, binding: BindingAst, initializer: U8Binary) Res<U8Function, CompileDiagnostic> {
+    op = binding.initializer.op;
+    initializer.returns_bool ? Res.Err(CompileDiagnostic(code: 2, begin: op.begin, end: op.end))
+    unused = GuardValue(is_binary: false, literal: 0, binary: initializer);
+    instruction = ByteInstruction(name_begin: binding.name.begin, name_end: binding.name.end,
+                                  expression: initializer, is_guard: false, return_value: unused);
+    instruction_push(scope.instructions, instruction) ? .Some(instructions) =>
+        check_next(source, cst, size, ast, scope, row, instructions)
+    Res.Err(CompileDiagnostic(code: 8, begin: binding.name.begin, end: binding.name.end))
+}
+
+emit_guard = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+              scope: Scope, row: usize, condition: U8Binary, value: GuardValue) Res<U8Function, CompileDiagnostic> {
+    instruction = ByteInstruction(name_begin: 0, name_end: 0, expression: condition,
+                                  is_guard: true, return_value: value);
+    instruction_push(scope.instructions, instruction) ? .Some(instructions) =>
+        check_next(source, cst, size, ast, scope, row, instructions)
+    span = node_span(cst, row);
+    Res.Err(CompileDiagnostic(code: 8, begin: span.begin, end: span.end))
+}
+
+boolean_constant = (value: bool) usize {
+    value ? 1
+    0
+}
+
+finish_guard_binary = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+                       scope: Scope, row: usize, condition: U8Binary, result: U8Binary) Res<U8Function, CompileDiagnostic> {
+    returns_bool = spelling_is(source, ast.return_type_begin, ast.return_type_end, "bool");
+    span = node_span(cst, unparen(cst, size, only_child(cst, size, row, 2)));
+    (returns_bool != result.returns_bool) ? Res.Err(CompileDiagnostic(code: 2, begin: span.begin, end: span.end))
+    value = GuardValue(is_binary: true, literal: 0, binary: result);
+    emit_guard(source, cst, size, ast, scope, row, condition, value)
+}
+
+check_guard_binary = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+                      scope: Scope, row: usize, condition: U8Binary,
+                      binary: BinaryExprAst) Res<U8Function, CompileDiagnostic> {
+    check_binary(source, scope, binary) ?
+        | .Ok(result) => finish_guard_binary(source, cst, size, ast, scope, row, condition, result)
+        | .Err(error) => Res.Err(error)
+}
+
+literal_guard_value = (condition: U8Binary, value: usize) GuardValue {
+    GuardValue(is_binary: false, literal: value, binary: condition)
+}
+
+check_guard_value = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+                     scope: Scope, row: usize, condition: U8Binary) Res<U8Function, CompileDiagnostic> {
+    condition_span = node_span(cst, only_child(cst, size, row, 14));
+    !condition.returns_bool ?
+        Res.Err(CompileDiagnostic(code: 2, begin: condition_span.begin, end: condition_span.end))
+    value_row = unparen(cst, size, only_child(cst, size, row, 2));
+    span = node_span(cst, row);
+    (value_row == size) ? Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
+    value = node_span(cst, value_row);
+    binary = read_binary(cst, size, value_row);
+    (binary.op.end != 0) ? check_guard_binary(source, cst, size, ast, scope, row, condition, binary)
+    boolean = is_kind(cst, size, value_row, 18);
+    !(boolean || is_kind(cst, size, value_row, 10)) ?
+        Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
+    result_is_bool = spelling_is(source, ast.return_type_begin, ast.return_type_end, "bool");
+    (result_is_bool != boolean) ? Res.Err(CompileDiagnostic(code: 2, begin: value.begin, end: value.end))
+    boolean ? emit_guard(source, cst, size, ast, scope, row, condition,
+                         literal_guard_value(condition, boolean_constant(spelling_is(source, value.begin, value.end, "true"))))
+    parse_byte(source, value.begin, value.end) ? .Some(constant) =>
+        emit_guard(source, cst, size, ast, scope, row, condition, literal_guard_value(condition, constant))
+    Res.Err(CompileDiagnostic(code: 4, begin: value.begin, end: value.end))
+}
+
+check_guard = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+               scope: Scope, row: usize) Res<U8Function, CompileDiagnostic> {
+    span = node_span(cst, row);
+    condition = read_binary(cst, size, only_child(cst, size, row, 14));
+    (condition.op.end == 0 || only_child(cst, size, row, 15) != size) ?
+        Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
+    check_binary(source, scope, condition) ?
+        | .Ok(checked) => check_guard_value(source, cst, size, ast, scope, row, checked)
+        | .Err(error) => Res.Err(error)
+}
+
+check_body = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
+              scope: Scope, row: usize) Res<U8Function, CompileDiagnostic> {
+    (row == ast.tail_row) ? check_tail(source, ast, scope)
+    (row == size) ? Res.Err(CompileDiagnostic(code: 1, begin: ast.body_begin, end: ast.body_end))
+    is_kind(cst, size, row, 17) ? check_guard(source, cst, size, ast, scope, row)
+    binding = read_binding(cst, size, row);
+    span = node_span(cst, row);
+    (binding.name.end == 0) ? Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
+    resolve_name(source, scope, binding.name) ? .Some(_) =>
+        Res.Err(CompileDiagnostic(code: 7, begin: binding.name.begin, end: binding.name.end))
+    check_binary(source, scope, binding.initializer) ?
+        | .Ok(initializer) => bind_local(source, cst, size, ast, scope, row, binding, initializer)
+        | .Err(error) => Res.Err(error)
+}
+
+check_function = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst) Res<U8Function, CompileDiagnostic> {
+    !ast.exported ? Res.Err(CompileDiagnostic(code: 1, begin: ast.name_begin, end: ast.name_end))
+    first = ast.first.annotation;
+    second = ast.second.annotation;
+    !spelling_is(source, first.begin, first.end, "u8") ?
+        Res.Err(CompileDiagnostic(code: 2, begin: first.begin, end: first.end))
+    (second.end != 0 && !spelling_is(source, second.begin, second.end, "u8")) ?
+        Res.Err(CompileDiagnostic(code: 2, begin: second.begin, end: second.end))
+    same_name(source, ast.first.name, ast.second.name) ?
+        Res.Err(CompileDiagnostic(code: 6, begin: ast.second.name.begin, end: ast.second.name.end))
+    count :: usize = (ast.second.name.end == 0) ?
+        | true => 1
+        | false => 2;
+    scope = Scope(first: ast.first.name, second: ast.second.name,
+                  instructions: empty_instructions(), parameter_count: count);
+    check_body(source, cst, size, ast, scope, ast.first_row)
+}
+
+write_checked = (fd: usize, source: Slice<u8>, func: U8Function) CompileDiagnostic {
+    write_u8_function_c(fd, source, func) ? CompileDiagnostic(code: 0, begin: 0, end: 0)
+    CompileDiagnostic(code: 5, begin: 0, end: 0)
+}
+
+compile_ast = (fd: usize, source: Slice<u8>, cst: Slice<u8>, size: usize,
+               ast: BinaryFunctionAst) CompileDiagnostic {
+    check_function(source, cst, size, ast) ?
+        | .Ok(func) => write_checked(fd, source, func)
+        | .Err(error) => error
+}
+
+process_snapshot = (fd: usize, source: Slice<u8>, cst: Slice<u8>, size: usize) CompileDiagnostic {
+    build_function(cst, size) ? .Built(ast) => compile_ast(fd, source, cst, size, ast)
+    CompileDiagnostic(code: 1, begin: 0, end: source.len())
+}

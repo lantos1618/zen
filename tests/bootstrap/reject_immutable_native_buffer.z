@@ -1,0 +1,7 @@
+read_chunk: (fd: usize, dst: MutSlice<u8>) usize
+ffi.bind(read_chunk, .Posix, c.symbol("zen_host_file.h", "zen_host_read_chunk"))
+
+bad = (fd: usize) usize {
+    buffer = Vec<u8, 1>(0);
+    read_chunk(fd, buffer)
+}

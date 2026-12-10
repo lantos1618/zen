@@ -1,0 +1,28 @@
+AppliedType = { count: usize }
+TypeSyntaxNode = | Named | Self | Unit | NumericArgument | Applied: AppliedType
+
+make_applied = (application: AppliedType) TypeSyntaxNode {
+    TypeSyntaxNode.Applied(application)
+}
+
+argument_count = (node: TypeSyntaxNode) usize {
+    node ?
+        | .Applied(application) => application.count
+        | _ => 0
+}
+
+CollectionStatus = | Running | Failed: AppliedType
+
+failed_count = (status: CollectionStatus) usize {
+    status ?
+        | .Running => 0
+        | .Failed(application) => application.count
+}
+
+check_payload_variants* = (count: usize) bool {
+    application = AppliedType(count: count);
+    argument_count(make_applied(application)) == count &&
+        argument_count(TypeSyntaxNode.Named()) == 0 &&
+        failed_count(CollectionStatus.Failed(application)) == count &&
+        failed_count(CollectionStatus.Running()) == 0
+}

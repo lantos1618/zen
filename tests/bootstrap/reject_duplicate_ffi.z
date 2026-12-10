@@ -1,0 +1,7 @@
+emit_byte: (byte: u8) bool
+
+ffi.bind(emit_byte, .Posix, c.symbol("host_output.h", "host_emit_byte"))
+ffi.bind(emit_byte, .Browser, js.import("./host.js", "emitByte"))
+ffi.bind(emit_byte, .Browser, js.import("./other.js", "emitByte"))
+
+publish* = (byte: u8) bool { emit_byte(byte) }

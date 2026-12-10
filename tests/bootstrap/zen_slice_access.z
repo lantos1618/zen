@@ -1,0 +1,6 @@
+slice_byte* = (bytes: Slice<u8>, offset: usize) u8 { bytes[offset] }
+slice_length* = (bytes: Slice<u8>) usize { bytes.len() }
+
+slice_has_a* = (bytes: Slice<u8>, offset: usize) bool {
+    offset < bytes.len() && bytes[offset] == 0x61
+}

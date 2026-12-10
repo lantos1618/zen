@@ -1,0 +1,8 @@
+starter = StaticLibrary(source: "src/main.z", header: "src/main.zh")
+
+triage = Executable(
+    source: "src/cli.z",
+    dependencies: [starter],
+    native_sources: ["../src/host/zen_host_file.cpp"],
+    include_dirs: ["../src/host"],
+)

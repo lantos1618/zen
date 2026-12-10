@@ -1,0 +1,41 @@
+{CstField, CstKind, read_cst} = syntax
+
+read_type_syntax = (tree: Ptr<Cst>, node: CstNodeId) TypeSyntax {
+    tree.is_kind(node, CstKind.identifier) ? TypeSyntax.Named(tree.span_at(node))
+    tree.is_kind(node, CstKind.unit) ? TypeSyntax.Unit()
+    tree.is_kind(node, CstKind.self_type) ? TypeSyntax.Self()
+    !tree.is_kind(node, CstKind.generic_type) ? TypeSyntax.Unsupported()
+    name = tree.span_of(tree.child(node, CstField.name));
+    children = tree.child(node, CstField.arguments);
+    tree.child_of(children, CstField.any) ? .Some(first) => TypeSyntax.Applied(TypeApplication(name: name, first: first))
+    TypeSyntax.Unsupported()
+}
+
+read_type_at = (tree: Ptr<Cst>, row: usize) TypeSyntax {
+    tree.node_at(row) ? .Some(node) => read_type_syntax(tree, node)
+    TypeSyntax.Unsupported()
+}
+
+read_named_type_application = (rows: Slice<u8>, row: usize) Res<NamedTypeApplication> {
+    read_cst(rows) ? .Some(tree) => named_type_application(tree, read_type_at(tree, row))
+    Res.None()
+}
+
+read_named_application_node = (tree: Ptr<Cst>, node: CstNodeId) Res<NamedTypeApplication> {
+    named_type_application(tree, read_type_syntax(tree, node))
+}
+
+named_type_application = (tree: Ptr<Cst>, annotation: TypeSyntax) Res<NamedTypeApplication> {
+    annotation ? | .Applied(application) => single_named_argument(tree, application) | _ => Res.None()
+}
+
+single_named_argument = (tree: Ptr<Cst>, application: TypeApplication) Res<NamedTypeApplication> {
+    argument = application.first;
+    !tree.is_kind(argument, CstKind.identifier) || !has_single_type_argument(tree, application) ? Res.None()
+    Res.Some(NamedTypeApplication(name: application.name, argument: tree.span_at(argument)))
+}
+
+has_single_type_argument = (tree: Ptr<Cst>, application: TypeApplication) bool {
+    argument ::= application.first;
+    !argument.advance_sibling(tree)
+}

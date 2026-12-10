@@ -1,0 +1,5 @@
+{CompileError} = diagnostic
+{CheckedBody} = checked_body
+{CheckedSignature, SignatureTable} = signature_table
+
+check_ownership*: (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CompileError>

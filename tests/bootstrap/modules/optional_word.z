@@ -1,0 +1,4 @@
+literal_word = (bytes: Slice<u8>) Res<u16> {
+    (1 < bytes.len()) ? Res.Some(0x1234)
+    Res.None()
+}

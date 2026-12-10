@@ -1,3 +1,0 @@
-{ value } = app.value
-
-run* = () i32 { value() }

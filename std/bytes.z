@@ -1,0 +1,66 @@
+join_be = (high: u8, low: u8) u16 {
+    (high.as_u16() << 8) | low.as_u16()
+}
+
+has_two_bytes_at = (bytes: Slice<u8>, offset: usize) bool {
+    length = bytes.len();
+    (1 < length) ? offset < (length - 1)
+    false
+}
+
+read_u16_be = (bytes: Slice<u8>, offset: usize) Res<u16> {
+    has_two_bytes_at(bytes, offset) ? Res.Some(join_be(bytes[offset], bytes[offset + 1]))
+    Res.None()
+}
+
+read_u16_le = (bytes: Slice<u8>, offset: usize) Res<u16> {
+    has_two_bytes_at(bytes, offset) ? Res.Some(join_be(bytes[offset + 1], bytes[offset]))
+    Res.None()
+}
+
+utf8_width = (lead: u8) usize {
+    (lead < 0x80) ? 1
+    (lead < 0xc2) ? 0
+    (lead < 0xe0) ? 2
+    (lead < 0xf0) ? 3
+    (lead < 0xf5) ? 4
+    0
+}
+
+utf8_continuation = (byte: u8) bool {
+    (byte & 0xc0) == 0x80
+}
+
+utf8_second = (lead: u8, byte: u8) bool {
+    !utf8_continuation(byte) ? false
+    // Exclude overlong encodings, surrogates, and values above U+10FFFF.
+    (lead == 0xe0) ? 0x9f < byte
+    (lead == 0xed) ? byte < 0xa0
+    (lead == 0xf0) ? 0x8f < byte
+    (lead == 0xf4) ? byte < 0x90
+    true
+}
+
+utf8_tail = (bytes: Slice<u8>, lead: u8, start: usize, end: usize) bool {
+    !utf8_second(lead, bytes[start]) ? false
+    offset ::= start + 1;
+    while(offset < end, {
+        !utf8_continuation(bytes[offset]) ? false
+        offset = offset + 1;
+    });
+    true
+}
+
+is_valid_utf8 = (bytes: Slice<u8>) bool {
+    length = bytes.len();
+    offset :: usize = 0;
+    while(offset < length, {
+        lead = bytes[offset];
+        width = utf8_width(lead);
+        (width == 0 || length - offset < width) ? false
+        end = offset + width;
+        (1 < width && !utf8_tail(bytes, lead, offset + 1, end)) ? false
+        offset = end;
+    });
+    true
+}

@@ -1,0 +1,6 @@
+guarded_byte_equals* = (byte: u8, expected: u8) bool {
+    masked = byte & 0x1f;
+    masked == 0 ? byte == expected
+    marked = masked | 0x80;
+    marked == expected
+}

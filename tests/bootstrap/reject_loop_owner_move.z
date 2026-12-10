@@ -1,0 +1,11 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+
+bad_loop* = (initial: Block, repeats: usize) Block {
+    owner ::= initial;
+    remaining ::= repeats;
+    while(remaining != 0, {
+        moved = owner;
+        remaining = remaining - 1;
+    });
+    owner
+}

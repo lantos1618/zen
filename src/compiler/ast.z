@@ -1,0 +1,73 @@
+{read_specialization_parameters} = generics
+{CstField, CstKind, CstList, has_node} = syntax
+{TypeApplication, has_single_type_argument, read_type_syntax, read_named_application_node, single_named_argument} = type_syntax
+
+read_record_declaration = (tree: Ptr<Cst>, node: CstNodeId) RecordDeclarationAst {
+    members = tree.children(tree.child(node, CstField.value));
+    declared = tree.child(node, CstField.name);
+    parameter_list = tree.child_of(declared, CstField.type_parameters);
+    parameters = tree.children(parameter_list);
+    binder = tree.child_of(parameters.at(0), CstField.name);
+    RecordDeclarationAst(name: tree.span_of(tree.child_of(declared, CstField.name)), span: tree.span_at(node),
+        declarator: tree.span_of(declared), exported: has_node(tree.child_of(declared, CstField.export_marker)),
+        generic: has_node(parameter_list), parameter: tree.span_of(binder), specialization: record_specialization(parameters),
+        field_count: members.count, fields: RecordFieldReader(tree: members.tree, cursor: members.first))
+}
+
+record_specialization = (parameters: Ptr<CstList>) RecordSpecialization {
+    read_specialization_parameters(parameters) ? .Some(parameter) => RecordSpecialization.Parameter(parameter)
+    RecordSpecialization.Unsupported()
+}
+
+RecordDeclarationAst.impl({
+    read_fields = (self: Ptr<RecordDeclarationAst>) RecordFieldReader { self.fields }
+})
+
+record_field_annotation = (tree: Ptr<Cst>, node: CstNodeId) RecordFieldAnnotation {
+    read_type_syntax(tree, node) ?
+        | .Named(_) => RecordFieldAnnotation.Named()
+        | .Applied(application) => applied_field_annotation(tree, application)
+        | _ => RecordFieldAnnotation.Other()
+}
+
+applied_field_annotation = (tree: Ptr<Cst>, application: TypeApplication) RecordFieldAnnotation {
+    single_named_argument(tree, application) ? .Some(named) => RecordFieldAnnotation.Applied(named)
+    !has_single_type_argument(tree, application) ? RecordFieldAnnotation.Other()
+    read_named_application_node(tree, application.first) ? .Some(nested) =>
+        RecordFieldAnnotation.Nested(NestedTypeApplication(name: application.name, argument: nested))
+    RecordFieldAnnotation.Other()
+}
+
+field_ast = (tree: Ptr<Cst>, name: Span, type_node: Res<CstNodeId>, exported: bool,
+             writable: bool, kind: RecordFieldKind) RecordFieldAst {
+    annotation = type_node ?
+        | .Some(node) => record_field_annotation(tree, node)
+        | .None => RecordFieldAnnotation.Absent();
+    RecordFieldAst(name: name, annotation: annotation, type_span: tree.span_of(type_node),
+        exported: exported, writable: writable, kind: kind)
+}
+
+record_field_kind = (tree: Ptr<Cst>, field: CstNodeId, writable: bool) RecordFieldKind {
+    mode_valid = writable || tree.child_has_kind(field, CstField.mutability, CstKind.immutable_parameter);
+    tree.is_kind(field, CstKind.record_member) && mode_valid && !has_node(tree.child(field, CstField.value)) ?
+        RecordFieldKind.Field()
+    RecordFieldKind.Invalid(tree.span_at(field))
+}
+
+RecordFieldReader.impl({
+    advance = (self: MutPtr<RecordFieldReader>) bool {
+        tree = self.tree;
+        self.cursor.advance_sibling(tree)
+    }
+
+    read = (self: Ptr<RecordFieldReader>) RecordFieldAst {
+        tree = self.tree;
+        field = self.cursor;
+        tree.is_kind(field, CstKind.variant_case) ? field_ast(tree, tree.span_of(tree.child(field, CstField.name)),
+            tree.child_of(tree.child(field, CstField.payload), CstField.type), false, false, RecordFieldKind.Variant())
+        writable = tree.child_has_kind(field, CstField.mutability, CstKind.mutable_marker);
+        declared = tree.child(field, CstField.name);
+        field_ast(tree, tree.span_of(tree.child_of(declared, CstField.name)), tree.child(field, CstField.type),
+            has_node(tree.child_of(declared, CstField.export_marker)), writable, record_field_kind(tree, field, writable))
+    }
+})

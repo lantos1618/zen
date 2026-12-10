@@ -1,0 +1,20 @@
+{CompileError} = diagnostic
+{DynVec, SystemAllocator} = mem
+{Span} = syntax
+
+TextWriter* = { bytes: DynVec<SystemAllocator>, failed*: bool }
+
+empty_text_writer*: () TextWriter
+write_text_bytes*: (fd: usize, bytes: Slice<u8>) bool
+
+TextWriter.impl({
+    append_range*: (self: TextWriter, source: Slice<u8>, begin: usize, count: usize) TextWriter
+    append_text*: (self: TextWriter, text: Slice<u8>) TextWriter
+    append_span*: (self: TextWriter, source: Slice<u8>, span: Span) TextWriter
+    append_unsigned*: (self: TextWriter, value: usize) TextWriter
+    fail*: (self: TextWriter) TextWriter
+    len*: (self: Ptr<TextWriter>) usize
+    into_bytes*: (self: TextWriter) DynVec<SystemAllocator>
+    finish*: (self: TextWriter, fd: usize) Res<CompileError>
+    release*: (self: TextWriter) ()
+})

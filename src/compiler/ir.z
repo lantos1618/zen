@@ -1,0 +1,169 @@
+{no_type} = primitives
+{CheckedExprNode, CheckedLogical, CheckedMemoryCall,
+ evaluation_propagates, is_simple_expression, memory_argument_type, memory_signature, propagates_error} = checked_body
+{DiagnosticCode, error_at} = diagnostic
+{Parameters, is_nominal_signature} = signature_table
+{new_dyn_vec, push_mut} = storage
+
+lower_branch = (logical: CheckedLogical, when: BranchWhen) IrStep {
+    IrStep.Branch(IrBranch(condition: logical.left, right: logical.right, when: when))
+}
+
+lower_nonpropagating_step = (node: CheckedExprNode) IrStep {
+    node ?
+        | .Widen(value) => IrStep.EvaluateFirst(value)
+        | .Select(matched) => IrStep.Select(matched)
+        | _ => IrStep.Direct()
+}
+
+lower_step = (expression: CheckedExpr) IrStep {
+    !propagates_error(expression) ? lower_nonpropagating_step(expression.node)
+    expression.node ?
+        | .Binary(binary) => IrStep.OrderedOperands(IrOperands(left: binary.left, right: binary.right))
+        | .Field(field) => IrStep.EvaluateFirst(field.receiver)
+        | .LogicalAnd(logical) => lower_branch(logical, BranchWhen.True())
+        | .LogicalOr(logical) => lower_branch(logical, BranchWhen.False())
+        | .Try(attempt) => IrStep.ReturnError(attempt)
+        | .Not(logical) => IrStep.EvaluateFirst(logical.operand)
+        | _ => IrStep.Direct()
+}
+
+invalid_call = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
+
+verify_function_call = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                        id: ExprId, expr: CheckedExpr, call: CheckedCall) Res<IrCallPlan, CompileError> {
+    !(call.callee.index < signatures.len()) ? Res.Err(invalid_call(expr.span))
+    callee = signatures.at(call.callee.index);
+    (is_nominal_signature(callee) || callee.constants.count != 0 ||
+        callee.result_type.index != expr.type_id.index || callee.parameters.count != call.arguments.count) ?
+        Res.Err(invalid_call(expr.span))
+    plan = IrCallPlan(target: IrCallTarget.Function(call.callee), arguments: call.arguments,
+        capture_before: 0, evaluation: call.evaluation);
+    verify_call_arguments(checked, signatures, callee.parameters, id, expr.span, plan)
+}
+
+verify_memory_call = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                      id: ExprId, expr: CheckedExpr, call: CheckedMemoryCall) Res<IrCallPlan, CompileError> {
+    signature = memory_signature(call.op);
+    (signature.result_type.index != expr.type_id.index || signature.arity + 1 != call.arguments.count) ?
+        Res.Err(invalid_call(expr.span))
+    plan = IrCallPlan(target: IrCallTarget.Memory(IrMemoryTarget(op: call.op)), arguments: call.arguments,
+        capture_before: 0, evaluation: ExpressionEvaluation.Inline());
+    verify_call_arguments(checked, signatures, Parameters(start: 0, count: 0), id, expr.span, plan)
+}
+
+verify_call_arguments = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, parameters: Parameters,
+                         id: ExprId, span: Span, plan: IrCallPlan) Res<IrCallPlan, CompileError> {
+    arguments = plan.arguments;
+    available = checked.argument_count();
+    (id.index == 0 || checked.expression_count() < id.index || available < arguments.start ||
+        available - arguments.start < arguments.count) ? Res.Err(invalid_call(span))
+    index :: usize = 0;
+    previous :: usize = 0;
+    capture_before :: usize = 0;
+    saw_compound ::= false;
+    propagates ::= false;
+    while(index < arguments.count, {
+        argument = checked.argument(arguments, index);
+        (argument.slot != index || argument.binding.end != 0 || !(previous < argument.value.index) ||
+            !(argument.value.index < id.index)) ? Res.Err(invalid_call(span))
+        operand = checked.expression_at(argument.value);
+        expected = call_argument_type(signatures, parameters, plan.target, index);
+        (expected.index == 0 || operand.type_id.index != expected.index) ? Res.Err(invalid_call(operand.span))
+        compound = !is_simple_expression(operand);
+        // An ordinary call can evaluate its last compound operand inline after earlier temporaries.
+        capture_before = (compound && saw_compound) ?
+            | true => index
+            | false => capture_before;
+        saw_compound = saw_compound || compound;
+        propagates = propagates || propagates_error(operand);
+        previous = argument.value.index;
+        index = index + 1;
+    });
+    propagates != evaluation_propagates(plan.evaluation) ? Res.Err(invalid_call(span))
+    cutoff = propagates ? | true => arguments.count | false => capture_before;
+    Res.Ok(IrCallPlan(target: plan.target, arguments: arguments, capture_before: cutoff, evaluation: plan.evaluation))
+}
+
+call_argument_type = (signatures: Ptr<SignatureTable>, parameters: Parameters, target: IrCallTarget, index: usize) TypeId {
+    target ?
+        | .Function(_) => signatures.parameter(parameters, index).type_id
+        | .Memory(memory) => memory_argument_type(index, memory_signature(memory.op).second_parameter)
+}
+
+append_region = (regions: MutPtr<Vector<IrRegion>>, checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                 id: ExprId) Res<CompileError> {
+    expression = checked.expression_at(id);
+    expression.node ?
+        | .Call(call) => store_call(regions, expression, verify_function_call(checked, signatures, id, expression, call))
+        | .Memory(call) => store_call(regions, expression, verify_memory_call(checked, signatures, id, expression, call))
+        | _ => store_region(regions, expression, lower_step(expression))
+}
+
+store_call = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr,
+              verified: Res<IrCallPlan, CompileError>) Res<CompileError> {
+    verified ?
+        | .Ok(plan) => store_region(regions, expression, IrStep.Call(plan))
+        | .Err(error) => Res.Some(error)
+}
+
+store_region = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr, step: IrStep) Res<CompileError> {
+    temporary_type = is_simple_expression(expression) ? | true => no_type() | false => expression.type_id;
+    regions.push_mut(IrRegion(step: step, temporary_type: temporary_type)) ?
+        .Some(_) => Res.Some(error_at(DiagnosticCode.AllocationFailed(), expression.span))
+    Res.None()
+}
+
+discard_lowering = (checked: CheckedBody, regions: Vector<IrRegion>, error: CompileError) Res<LoweredBody, CompileError> {
+    regions.release();
+    checked.release();
+    Res.Err(error)
+}
+
+lower_body = (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError> {
+    regions ::= new_dyn_vec<IrRegion>();
+    index :: usize = 0;
+    while(index < checked.expression_count(), {
+        append_region(regions, checked, signatures, ExprId(index: index + 1)) ?
+            .Some(error) => discard_lowering(checked, regions, error)
+        index = index + 1;
+    });
+    Res.Ok(LoweredBody(source: source, checked: checked, regions: regions))
+}
+
+LoweredBody.impl({
+    region = (self: Ptr<LoweredBody>, value: ExprId) Res<IrRegion> {
+        (value.index == 0) ? Res.None()
+        self.regions.get(value.index - 1)
+    }
+
+    call_plan = (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan> {
+        self.region(value) ? .Some(region) => region_call(region.step)
+        Res.None()
+    }
+
+    call_operand = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrCallOperand {
+        value = self.argument(plan.arguments, slot).value;
+        temporary_type = (slot < plan.capture_before) ?
+            | true => self.regions.at(value.index - 1).temporary_type
+            | false => no_type();
+        IrCallOperand(value: value, temporary_type: temporary_type)
+    }
+
+    expr = (self: Ptr<LoweredBody>, value: ExprId) Res<CheckedExpr> { self.checked.expr(value) }
+    statement = (self: Ptr<LoweredBody>, id: StmtId) Res<CheckedStmt> { self.checked.statement(id) }
+    argument = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) CheckedArgument { self.checked.argument(arguments, index) }
+    first_statement = (self: Ptr<LoweredBody>) StmtId { self.checked.first_statement() }
+    expression_count = (self: Ptr<LoweredBody>) usize { self.checked.expression_count() }
+    uses_parameter = (self: Ptr<LoweredBody>, index: usize) bool { self.checked.uses_parameter(index) }
+    uses_local_after = (self: Ptr<LoweredBody>, name: Span, after: ExprId) bool { self.checked.uses_local_after(name, after) }
+
+    release = (self: LoweredBody) () {
+        self.checked.release();
+        self.regions.release()
+    }
+})
+
+region_call = (step: IrStep) Res<IrCallPlan> {
+    step ? | .Call(call) => Res.Some(call) | _ => Res.None()
+}

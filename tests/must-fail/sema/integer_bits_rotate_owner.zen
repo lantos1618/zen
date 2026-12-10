@@ -1,2 +1,0 @@
-rotate_right = (self: u64, count: usize) u64
-main = () {}

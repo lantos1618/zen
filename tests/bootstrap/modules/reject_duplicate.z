@@ -1,0 +1,3 @@
+{mask, mask} = masks
+
+probe* = () u8 { 0 }

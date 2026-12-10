@@ -1,0 +1,272 @@
+{CheckedStaticBytes, ExprId} = checked_body
+{DiagnosticCode} = diagnostic
+{IrBinary, IrBinaryOp, IrCall, IrGuardReturn, LinearValue, LinearValueNode} = ir
+{TypeCode, TypeId} = primitives
+{declaration_error, declaration_source, is_nominal_signature, source_for_file} = signature_table
+{quoted_content} = signature_entries
+{Vector, new_dyn_vec, push_mut} = storage
+{read_string_byte} = syntax
+{empty_text_writer} = text_writer
+
+IrText = {
+    | function_prefix = "fn "
+    | import_prefix = "extern fn "
+    | register_prefix = "r"
+    | open_arguments = "("
+    | close_arguments = ")"
+    | argument_separator = ", "
+    | type_separator = ": "
+    | result_arrow = ") -> "
+    | exported = ", exported"
+    | native_symbol = " = c.symbol "
+    | newline = "\n"
+    | indent = "  "
+    | assignment = " = "
+    | call_prefix = "call "
+    | bytes_prefix = "bytes("
+    | return_prefix = "return "
+    | if_prefix = "if "
+    | block_open = " {\n"
+    | block_close = "}\n"
+    | less_than = "ult "
+    | checked_add = "checked_add "
+    | byte_type = "u8"
+    | word_type = "u16"
+    | bool_type = "bool"
+    | usize_type = "usize"
+    | slice_type = "Slice<u8>"
+}
+
+IrRegister = { number: usize }
+IrDefinitions = { registers:: Vector<IrRegister>, first_register: usize }
+
+write_ir_type = (writer: TextWriter, type_id: TypeId) TextWriter {
+    (type_id.index == TypeCode.byte) ? writer.append_text(IrText.byte_type)
+    (type_id.index == TypeCode.word) ? writer.append_text(IrText.word_type)
+    (type_id.index == TypeCode.bool) ? writer.append_text(IrText.bool_type)
+    (type_id.index == TypeCode.usize) ? writer.append_text(IrText.usize_type)
+    (type_id.index == TypeCode.slice) ? writer.append_text(IrText.slice_type)
+    writer.fail()
+}
+
+write_register = (writer: TextWriter, index: usize) TextWriter {
+    writer.append_text(IrText.register_prefix).append_unsigned(index)
+}
+
+write_separator = (writer: TextWriter, index: usize) TextWriter {
+    (index == 0) ? writer
+    writer.append_text(IrText.argument_separator)
+}
+
+write_entry_line = (writer: TextWriter, imported: bool) TextWriter {
+    (writer.len() == 0) ? write_entry_prefix(writer, imported)
+    write_entry_prefix(writer.append_text(IrText.newline), imported)
+}
+
+write_entry_prefix = (writer: TextWriter, imported: bool) TextWriter {
+    imported ? writer.append_text(IrText.import_prefix)
+    writer.append_text(IrText.function_prefix)
+}
+
+write_parameter = (writer: TextWriter, index: usize, type_id: TypeId, native: bool) TextWriter {
+    separated = write_separator(writer, index);
+    native ? write_ir_type(separated, type_id)
+    write_ir_type(write_register(separated, index).append_text(IrText.type_separator), type_id)
+}
+
+write_signature = (writer: TextWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature) TextWriter {
+    imported = signature.body == 0;
+    native = signature.native.symbol.end != 0;
+    named = write_entry_line(writer, imported).append_span(declaration_source(signatures, signature), signature.name);
+    output ::= named.append_text(IrText.open_arguments);
+    index :: usize = 0;
+    while(index < signature.parameters.count && !output.failed, {
+        type_id = signatures.parameter(signature.parameters, index).type_id;
+        output = write_parameter(output, index, type_id, native);
+        index = index + 1;
+    });
+    typed = write_ir_type(output.append_text(IrText.result_arrow), signature.result_type);
+    write_signature_end(typed, signatures, signature, native)
+}
+
+write_signature_end = (writer: TextWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
+                       native: bool) TextWriter {
+    native ? writer.append_text(IrText.native_symbol).append_span(
+        declaration_source(signatures, signature), quoted_content(signature.native.symbol)).append_text(IrText.newline)
+    signature.body != 0 && signature.exported != 0 ?
+        writer.append_text(IrText.exported).append_text(IrText.newline)
+    writer.append_text(IrText.newline)
+}
+
+supported_type = (type_id: TypeId) bool { type_id.index != 0 && !(TypeCode.slice < type_id.index) }
+
+supported_signature = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) bool {
+    (signature.result_type.index == 0) ? signature.body == 0
+    is_nominal_signature(signature) || signature.method_owner.index != 0 || signature.argument_type.index != 0 ||
+        !supported_type(signature.result_type) ? false
+    index :: usize = 0;
+    while(index < signature.parameters.count, {
+        !supported_type(signatures.parameter(signature.parameters, index).type_id) ? false
+        index = index + 1;
+    });
+    true
+}
+
+write_import = (writer: TextWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature) TextWriter {
+    (signature.result_type.index == 0 || signature.body != 0) ? writer
+    write_signature(writer, signatures, signature)
+}
+
+unsupported_signature = (writer: TextWriter, signature: CheckedSignature) Res<TextWriter, CompileError> {
+    writer.release();
+    Res.Err(declaration_error(signature.origin, DiagnosticCode.UnsupportedIrOutput(), signature.name))
+}
+
+start_ir_output = (signatures: Ptr<SignatureTable>) Res<TextWriter, CompileError> {
+    output ::= empty_text_writer();
+    index :: usize = 0;
+    while(index < signatures.len(), {
+        signature = signatures.at(index);
+        !supported_signature(signatures, signature) ? unsupported_signature(output, signature)
+        output = write_import(output, signatures, signature);
+        index = index + 1;
+    });
+    Res.Ok(output)
+}
+
+write_operand = (writer: TextWriter, body: Ptr<VerifiedLinearBody>, registers: Ptr<Vector<IrRegister>>,
+                 id: ExprId) TextWriter {
+    body.value(id).node ?
+        | .Parameter(index) => write_register(writer, index)
+        | .Integer(value) => writer.append_unsigned(value)
+        | .Alias(target) => write_operand(writer, body, registers, target)
+        | .StaticBytes(_) => write_register(writer, registers.at(id.index - 1).number)
+        | .Call(_) => write_register(writer, registers.at(id.index - 1).number)
+        | .Binary(_) => write_register(writer, registers.at(id.index - 1).number)
+}
+
+write_call = (writer: TextWriter, signatures: Ptr<SignatureTable>, body: Ptr<VerifiedLinearBody>,
+              registers: Ptr<Vector<IrRegister>>, call: IrCall) TextWriter {
+    signature = signatures.at(call.callee.index);
+    prefix = writer.append_text(IrText.call_prefix);
+    named = prefix.append_span(declaration_source(signatures, signature), signature.name);
+    output ::= named.append_text(IrText.open_arguments);
+    index :: usize = 0;
+    while(index < call.arguments.count && !output.failed, {
+        operand = body.argument(call.arguments, index);
+        output = write_operand(write_separator(output, index), body, registers, operand);
+        index = index + 1;
+    });
+    output.append_text(IrText.close_arguments)
+}
+
+write_bytes = (writer: TextWriter, source: Slice<u8>, bytes: CheckedStaticBytes) TextWriter {
+    contents = bytes.literal.contents;
+    output ::= writer.append_text(IrText.bytes_prefix);
+    offset ::= contents.begin;
+    while(offset < contents.end && !output.failed, {
+        byte = read_string_byte(source, offset, contents.end);
+        (byte.width == 0) ? output.fail()
+        output = write_separator(output, offset - contents.begin).append_unsigned(byte.value);
+        offset = offset + byte.width;
+    });
+    output.append_text(IrText.close_arguments)
+}
+
+write_indent = (writer: TextWriter, nested: bool) TextWriter {
+    indented = writer.append_text(IrText.indent);
+    nested ? indented.append_text(IrText.indent)
+    indented
+}
+
+write_value_prefix = (writer: TextWriter, register: usize, type_id: TypeId, nested: bool) TextWriter {
+    target = write_register(write_indent(writer, nested), register).append_text(IrText.type_separator);
+    write_ir_type(target, type_id).append_text(IrText.assignment)
+}
+
+write_binary = (writer: TextWriter, body: Ptr<VerifiedLinearBody>, registers: Ptr<Vector<IrRegister>>,
+                binary: IrBinary) TextWriter {
+    left = write_operand(writer.append_text(binary_spelling(binary.op)), body, registers, binary.operands.left);
+    write_operand(left.append_text(IrText.argument_separator), body, registers, binary.operands.right)
+}
+
+binary_spelling = (op: IrBinaryOp) Slice<u8> {
+    op ? | .LessThan => IrText.less_than | .Add => IrText.checked_add
+}
+
+write_definition = (writer: TextWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>, body: Ptr<VerifiedLinearBody>,
+                    registers: Ptr<Vector<IrRegister>>, register: usize, value: LinearValue, nested: bool) TextWriter {
+    value.node ?
+        | .StaticBytes(bytes) => write_bytes(write_value_prefix(writer, register, value.type_id, nested),
+            source_for_file(signatures.sources(), source, bytes.file), bytes).append_text(IrText.newline)
+        | .Call(call) => write_call(write_value_prefix(writer, register, value.type_id, nested), signatures,
+            body, registers, call).append_text(IrText.newline)
+        | .Binary(binary) => write_binary(write_value_prefix(writer, register, value.type_id, nested),
+            body, registers, binary).append_text(IrText.newline)
+        | _ => writer
+}
+
+defined_registers = (node: LinearValueNode) usize {
+    node ?
+        | .StaticBytes(_) => 1
+        | .Call(_) => 1
+        | .Binary(_) => 1
+        | _ => 0
+}
+
+next_definition_register = (body: Ptr<VerifiedLinearBody>, registers: Ptr<Vector<IrRegister>>,
+                            first: usize, count: usize) usize {
+    (count == 0) ? first
+    last = body.value(ExprId(index: count));
+    registers.at(count - 1).number + defined_registers(last.node)
+}
+
+write_definitions = (definitions: MutPtr<IrDefinitions>, writer: TextWriter, source: Slice<u8>,
+                     signatures: Ptr<SignatureTable>, body: Ptr<VerifiedLinearBody>, until: ExprId, nested: bool) TextWriter {
+    output ::= writer;
+    index ::= definitions.registers.len();
+    register ::= next_definition_register(body, definitions.registers, definitions.first_register, index);
+    while(index < until.index && !output.failed, {
+        value = body.value(ExprId(index: index + 1));
+        output = write_definition(output, source, signatures, body, definitions.registers, register, value, nested);
+        definitions.registers.push_mut(IrRegister(number: register)) ? .Some(_) => output.fail()
+        register = register + defined_registers(value.node);
+        index = index + 1;
+    });
+    output
+}
+
+write_return = (writer: TextWriter, body: Ptr<VerifiedLinearBody>, registers: Ptr<Vector<IrRegister>>,
+                value: ExprId, nested: bool) TextWriter {
+    writer.failed ? writer
+    prefix = write_indent(writer, nested).append_text(IrText.return_prefix);
+    write_operand(prefix, body, registers, value).append_text(IrText.newline)
+}
+
+write_guard = (definitions: MutPtr<IrDefinitions>, writer: TextWriter, source: Slice<u8>,
+               signatures: Ptr<SignatureTable>, body: Ptr<VerifiedLinearBody>, guard: IrGuardReturn) TextWriter {
+    values = write_definitions(definitions, writer, source, signatures, body, guard.condition, false);
+    values.failed ? values
+    prefix = write_indent(values, false).append_text(IrText.if_prefix);
+    condition = write_operand(prefix, body, definitions.registers, guard.condition).append_text(IrText.block_open);
+    taken = write_definitions(definitions, condition, source, signatures, body, guard.result, true);
+    returned = write_return(taken, body, definitions.registers, guard.result, true);
+    write_indent(returned, false).append_text(IrText.block_close)
+}
+
+write_linear_ir = (writer: TextWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>,
+                   signature: CheckedSignature, body: VerifiedLinearBody) TextWriter {
+    output ::= write_signature(writer, signatures, signature);
+    definitions ::= IrDefinitions(registers: new_dyn_vec<IrRegister>(), first_register: signature.parameters.count);
+    index :: usize = 0;
+    while(index < body.guard_count() && !output.failed, {
+        output = write_guard(definitions, output, source, signatures, body, body.guard(index));
+        index = index + 1;
+    });
+    result = body.result();
+    values = write_definitions(definitions, output, source, signatures, body, result, false);
+    returned = write_return(values, body, definitions.registers, result, false);
+    definitions.registers.release();
+    body.release();
+    returned
+}

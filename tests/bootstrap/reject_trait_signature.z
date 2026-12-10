@@ -1,0 +1,9 @@
+Reader = { fd: usize }
+
+Counter = {
+    count: (self: @Self, needle: u8) Res<usize>
+}
+
+Reader.impl(Counter, { count = wrong_count })
+
+wrong_count = (self: Reader, needle: u16) Res<usize> { Res.None() }

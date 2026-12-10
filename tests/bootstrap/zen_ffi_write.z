@@ -1,0 +1,101 @@
+write_slice: (fd: usize, source: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+write_checked* = (fd: usize, source: Slice<u8>) bool { write_slice(fd, source) }
+
+both_written = (left: bool, right: bool) bool { left && right }
+
+WriteMarker = { | left = "L\0" | right = "R" }
+
+write_in_order* = (fd: usize) bool {
+    both_written(write_slice(fd, WriteMarker.left), write_slice(fd, WriteMarker.right))
+}
+
+ReadValue = { count: usize }
+ReadPair = { first: usize, second: usize }
+ReadError = { code: usize, detail: usize }
+ReadDecision = { accepted: bool }
+
+ReadFixture = {
+    | read_count: usize = 43
+    | second_count: usize = 45
+    | error_detail: usize = 44
+}
+
+begin_pair = (fd: usize) Slice<u8> {
+    write_slice(fd, "P");
+    "S"
+}
+
+read_once = (fd: usize, succeed: bool, code: usize) Res<ReadValue, ReadError> {
+    write_slice(fd, "T");
+    succeed ? Res.Ok(ReadValue(count: code))
+    Res.Err(ReadError(code: code, detail: ReadFixture.error_detail))
+}
+
+format_pair = (fd: usize, read: ReadValue, ready: bool) ReadValue {
+    write_slice(fd, "F");
+    ready ? read
+    ReadValue(count: 0)
+}
+
+finish_pair = (suffix: Slice<u8>, fd: usize, left: bool, read: ReadValue,
+               right: bool, second_count: usize) Res<ReadPair, ReadError> {
+    !(left && right) ? Res.Err(ReadError(code: 0, detail: 0))
+    write_slice(fd, suffix);
+    Res.Ok(ReadPair(first: read.count, second: second_count))
+}
+
+read_pair = (fd: usize, succeed: bool, code: usize) Res<ReadPair, ReadError> {
+    begin_pair(fd).finish_pair(fd, write_slice(fd, "A"),
+        format_pair(fd, read_once(fd, succeed, code).try(), write_slice(fd, "B")),
+        write_slice(fd, "C"), ReadFixture.second_count)
+}
+
+check_result_try* = (fd: usize, succeed: bool, code: usize) bool {
+    read_pair(fd, succeed, code) ?
+        | .Ok(pair) => succeed && pair.first == code && pair.second == ReadFixture.second_count
+        | .Err(error) => !succeed && error.code == code && error.detail == ReadFixture.error_detail
+}
+
+read_and = (fd: usize, left: bool, succeed: bool) Res<ReadDecision, ReadError> {
+    accepted = left && (read_once(fd, succeed, ReadFixture.read_count).try().count != 0);
+    Res.Ok(ReadDecision(accepted: accepted))
+}
+
+read_or = (fd: usize, left: bool, succeed: bool) Res<ReadDecision, ReadError> {
+    accepted = left || (read_once(fd, succeed, ReadFixture.read_count).try().count != 0);
+    Res.Ok(ReadDecision(accepted: accepted))
+}
+
+read_logical = (fd: usize, use_or: bool, left: bool, succeed: bool) Res<ReadDecision, ReadError> {
+    decision = use_or ?
+        | true => read_or(fd, left, succeed)
+        | false => read_and(fd, left, succeed);
+    decision
+}
+
+check_try_logical* = (fd: usize, use_or: bool, left: bool, succeed: bool) bool {
+    needs_read = (left && !use_or) || (!left && use_or);
+    expected = use_or || left;
+    read_logical(fd, use_or, left, succeed) ?
+        | .Ok(value) => (!needs_read || succeed) && value.accepted == expected
+        | .Err(error) => needs_read && !succeed && error.code == ReadFixture.read_count &&
+                         error.detail == ReadFixture.error_detail
+}
+
+read_selected = (fd: usize, selected: bool, succeed: bool) Res<ReadPair, ReadError> {
+    selected ?
+        | true => { finish_pair("M", fd, true, read_once(fd, succeed, ReadFixture.read_count).try(),
+                                true, ReadFixture.second_count) }
+        | false => Res.Ok(ReadPair(first: 0, second: 0))
+}
+
+check_try_match* = (fd: usize, selected: bool, succeed: bool) bool {
+    read_selected(fd, selected, succeed) ?
+        | .Ok(pair) => (selected && succeed && pair.first == ReadFixture.read_count &&
+                       pair.second == ReadFixture.second_count) ||
+                      (!selected && pair.first == 0 && pair.second == 0)
+        | .Err(error) => selected && !succeed && error.code == ReadFixture.read_count &&
+                         error.detail == ReadFixture.error_detail
+}

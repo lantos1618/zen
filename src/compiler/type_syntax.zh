@@ -1,0 +1,23 @@
+{Cst, CstNodeId, Span} = syntax
+
+TypeApplication* = { name*: Span, first*: CstNodeId }
+TypeSyntax* = | Named: Span | Unit | Self | Applied: TypeApplication | Unsupported
+NamedTypeApplication* = { name*: Span, argument*: Span }
+
+TypeSpelling* = {
+    | slice = "Slice"
+    | byte = "u8"
+    | word = "u16"
+    | usize = "usize"
+    | shared = "Ptr"
+    | mutable = "MutPtr"
+    | result = "Res"
+    | owned = "OwnedPtr"
+}
+
+read_type_syntax*: (tree: Ptr<Cst>, node: CstNodeId) TypeSyntax
+read_type_at*: (tree: Ptr<Cst>, row: usize) TypeSyntax
+has_single_type_argument*: (tree: Ptr<Cst>, application: TypeApplication) bool
+single_named_argument*: (tree: Ptr<Cst>, application: TypeApplication) Res<NamedTypeApplication>
+read_named_application_node*: (tree: Ptr<Cst>, node: CstNodeId) Res<NamedTypeApplication>
+read_named_type_application*: (rows: Slice<u8>, row: usize) Res<NamedTypeApplication>

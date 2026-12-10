@@ -1,0 +1,5 @@
+bad_assignment = (start: usize) usize {
+    offset ::= start;
+    offset = false;
+    offset
+}

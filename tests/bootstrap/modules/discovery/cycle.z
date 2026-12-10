@@ -1,0 +1,2 @@
+{CycleA} = cycle_a
+probe* = () u8 { 1 }

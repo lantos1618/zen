@@ -1,0 +1,8 @@
+View = { bytes: Slice<u8> }
+
+view = (bytes: Slice<u8>) View { View(bytes: bytes) }
+
+bad = () View {
+    bytes = Vec<u8, 2>(1, 2);
+    view(bytes.slice())
+}

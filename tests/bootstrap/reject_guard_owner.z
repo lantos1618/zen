@@ -1,0 +1,6 @@
+{Block} = mem
+
+skip_release = (stop: bool, block: Block) () {
+    stop ? ()
+    block.release()
+}

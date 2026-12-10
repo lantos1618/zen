@@ -1,0 +1,8 @@
+{CompileError} = diagnostic
+{VerifiedLinearBody} = ir_validate
+{CheckedSignature, SignatureTable} = signature_table
+{TextWriter} = text_writer
+
+start_ir_output*: (signatures: Ptr<SignatureTable>) Res<TextWriter, CompileError>
+write_linear_ir*: (writer: TextWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>,
+                   signature: CheckedSignature, body: VerifiedLinearBody) TextWriter

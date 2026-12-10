@@ -1,0 +1,1 @@
+byte_less_zero* = (byte: u8) bool { byte < 0 }

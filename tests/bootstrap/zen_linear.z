@@ -1,0 +1,10 @@
+answer* = () u8 { identity(0xff) }
+
+identity = (value: u8) u8 { value }
+
+two_locals* = (value: u8) u8 {
+    first = value;
+    second = first;
+    second
+}
+

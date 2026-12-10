@@ -1,0 +1,2 @@
+{CycleA} = alias_a
+CycleB* = { value*: CycleA }

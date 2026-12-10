@@ -1,0 +1,17 @@
+// Build recipe for the planned std.build API. The bootstrap uses Package.z.
+{Builder} = std.build
+{package} = packages
+
+build* = (b: Builder) () {
+    target = b.standard_target_options();
+    optimize = b.standard_optimize_option();
+
+    starter = b.add_static_library(
+        name: package.name,
+        source: b.path("src/main.z"),
+        header: b.path("src/main.zh"),
+        target: target,
+        optimize: optimize,
+    );
+    b.install_artifact(starter);
+}

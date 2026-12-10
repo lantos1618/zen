@@ -1,0 +1,69 @@
+{AppendError, DynVec, SystemAllocator, dyn_vec, system_allocator} = mem
+
+WriteError* = { accepted*: usize, code*: u8 }
+ByteWriter* = { buffer: DynVec<SystemAllocator>, descriptor: usize, is_file: bool }
+
+Writable* = {
+    // None means all bytes were accepted. On failure, accepted is the prefix length for this call.
+    write: (self: MutPtr<@Self>, bytes: Slice<u8>) Res<WriteError>
+}
+
+ByteWriter.impl(Writable, { write = writer_write })
+
+write_some: (fd: usize, begin: usize, source: Slice<u8>) usize
+ffi.bind(write_some, .Posix, c.symbol("zen_host_writer.h", "zen_host_write_some"))
+
+write_capacity_overflow* = () u8 { 1 }
+write_allocation_failed* = () u8 { 2 }
+write_would_block* = () u8 { 3 }
+write_file_failed* = () u8 { 4 }
+
+host_write_failed = () usize { 0 }
+host_write_blocked = () usize { 1 }
+host_write_count_offset = () usize { 2 }
+
+buffer_writer* = (allocator: SystemAllocator) ByteWriter {
+    ByteWriter(buffer: dyn_vec(allocator), descriptor: 0, is_file: false)
+}
+
+// The caller owns the descriptor and sets the process's SIGPIPE policy.
+file_writer* = (descriptor: usize) ByteWriter {
+    ByteWriter(buffer: dyn_vec(system_allocator()), descriptor: descriptor, is_file: true)
+}
+
+memory_error = (error: AppendError) WriteError {
+    code = error.capacity_overflow ?
+        | true => write_capacity_overflow()
+        | false => write_allocation_failed();
+    WriteError(accepted: 0, code: code)
+}
+
+write_buffer = (self: MutPtr<ByteWriter>, bytes: Slice<u8>) Res<WriteError> {
+    current = self.replace(buffer_writer(system_allocator()));
+    buffer ::= current.buffer;
+    result = buffer.append(bytes);
+    empty = self.replace(ByteWriter(buffer: buffer, descriptor: 0, is_file: false));
+    empty.buffer.release();
+    result ? .Some(error) => Res.Some(memory_error(error))
+    Res.None()
+}
+
+write_file = (fd: usize, bytes: Slice<u8>) Res<WriteError> {
+    accepted :: usize = 0;
+    while(accepted < bytes.len(), {
+        progress = write_some(fd, accepted, bytes);
+        (progress == host_write_failed()) ? Res.Some(WriteError(accepted: accepted, code: write_file_failed()))
+        (progress == host_write_blocked()) ? Res.Some(WriteError(accepted: accepted, code: write_would_block()))
+        accepted = accepted + (progress - host_write_count_offset());
+    });
+    Res.None()
+}
+
+writer_write* = (self: MutPtr<ByteWriter>, bytes: Slice<u8>) Res<WriteError> {
+    self.is_file ? write_file(self.descriptor, bytes)
+    write_buffer(self, bytes)
+}
+
+writer_into_buffer* = (self: ByteWriter) DynVec<SystemAllocator> { self.buffer }
+
+writer_release* = (self: ByteWriter) () { self.buffer.release() }

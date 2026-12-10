@@ -1,2 +1,0 @@
-// Grandfathered: today's C backend reads sema directly.
-{ Checker } = sema.sema_check

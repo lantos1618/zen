@@ -1,0 +1,4 @@
+write_slice: (fd: usize, source: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+probe* = (fd: usize) bool { write_slice(fd, 0) }

@@ -1,0 +1,6 @@
+Cst = { rows: Slice<u8> }
+CstList = { tree: Cst }
+
+overwrite_cst* = (target: MutPtr<CstList>, rows: Slice<u8>) CstList {
+    target.replace(CstList(tree: Cst(rows: rows)))
+}

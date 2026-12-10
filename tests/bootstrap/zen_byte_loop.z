@@ -1,0 +1,19 @@
+raise_to_limit* = (limit: u8) u8 {
+    value :: u8 = 0;
+    while(value < limit, {
+        next = limit;
+        while(value < next, {
+            value = next;
+        });
+    });
+    next = value;
+    next
+}
+
+count_to_limit* = (limit: u8) u8 {
+    value :: u8 = 0;
+    while(value < limit, {
+        value = value + 1;
+    });
+    value
+}

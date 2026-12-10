@@ -1,0 +1,49 @@
+{TypeId} = primitives
+{Arguments, CheckedArgument, CheckedBody, CheckedExpr, CheckedExprNode, CheckedStmt, ExprId, StmtId} = checked_body
+{CompileError} = diagnostic
+{ImplSource} = impls
+{Parameters, CheckedSignature, SignatureTable} = signature_table
+{Vector} = storage
+{Span} = syntax
+
+CheckedExpression* = { row*: usize, id*: ExprId, result_type*: TypeId }
+LocalMode* = | Immutable | Mutable | AnnotatedUsize
+LocalBinding* = { name*: Span, result_type*: TypeId, mode*: LocalMode }
+Binding* = | Parameter: usize | Local: LocalBinding | Missing
+CheckedCallInput* = { argument*: CheckedArgument, span*: Span }
+ResCase* = { | some = "Some" | none = "None" | ok = "Ok" | error = "Err" }
+
+ExpressionChecker* = {
+    input: ImplSource,
+    parameters: Parameters,
+    in_template: bool,
+    template_argument: TypeId,
+    template_parameter: Span,
+    expressions:: Vector<CheckedExpr>,
+    arguments:: Vector<CheckedArgument>,
+    locals:: Vector<LocalBinding>,
+}
+
+expression_checker*: (input: ImplSource, signature: CheckedSignature, binder: Span) ExpressionChecker
+finish_checked_body*: (self: ExpressionChecker, statements: Vector<CheckedStmt>, first: StmtId) CheckedBody
+release_checker*: (self: ExpressionChecker) ()
+scope_mark*: (self: MutPtr<ExpressionChecker>) usize
+rewind_scope*: (self: MutPtr<ExpressionChecker>, mark: usize) ()
+bind_local*: (self: MutPtr<ExpressionChecker>, local: LocalBinding) Res<CompileError>
+lookup_binding*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span) Binding
+binding_exists*: (binding: Binding) bool
+check_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize, hint: TypeId) Res<CheckedExpression, CompileError>
+check_typed_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId) Res<CheckedExpression, CompileError>
+check_statement_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                              expected: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError>
+check_usize_assignment*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, try_return: TypeId) Res<CheckedExpression, CompileError>
+check_try*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId,
+             return_type: TypeId) Res<CheckedExpression, CompileError>
+check_bound_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId,
+                          binding: LocalBinding, try_return: TypeId) Res<CheckedExpression, CompileError>
+store_expression*: (self: MutPtr<ExpressionChecker>, row: usize, result_type: TypeId,
+                    node: CheckedExprNode) Res<CheckedExpression, CompileError>
+append_checked_arguments*: (self: MutPtr<ExpressionChecker>, values: Vector<CheckedArgument>, span: Span) Res<Arguments, CompileError>
+append_checked_argument*: (values: MutPtr<Vector<CheckedArgument>>, input: Res<CheckedCallInput, CompileError>) Res<CompileError>
+has_argument_slot*: (arguments: Ptr<Vector<CheckedArgument>>, index: usize) bool
+local_writability*: (mode: LocalMode) u8

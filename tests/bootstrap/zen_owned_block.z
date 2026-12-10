@@ -1,0 +1,47 @@
+empty_block = (size: usize) Block { Block(address: Res.None(), size: size) }
+
+try_empty_block = (align: usize) Res<Block> {
+    (align == 0) ? Res.None()
+    ((align & (align - 1)) != 0) ? Res.None()
+    Res.Some(empty_block(0))
+}
+
+forward_result = (result: Res<Block>) Res<Block> {
+    moved = result;
+    moved
+}
+
+wrap_block = (block: Block) Res<Block> { forward_result(Res.Some(block)) }
+
+Block.impl(BlockInfo, {
+    size_with = (self: Ptr<Block>, extra: usize) usize { self.size + extra }
+})
+
+round_trip_block = (block: Block, expected: usize) Block {
+    (block.size_with(1) == expected) ? block
+    forwarded = block;
+    forwarded
+}
+
+reassign_block = (block: Block, repeats: usize) Block {
+    owner ::= block;
+    remaining ::= repeats;
+    while(remaining != 0, {
+        owner = (remaining == repeats) ?
+            | true => round_trip_block(owner, 0)
+            | false => owner;
+        remaining = remaining - 1;
+    });
+    owner
+}
+
+choose_block = (block: Block, requested: usize) Res<Block, RejectedBlock> {
+    !(block.size < requested) ? Res.Ok(block)
+    Res.Err(RejectedBlock(block: block, requested: requested))
+}
+
+take_block = (result: Res<Block, RejectedBlock>) Block {
+    result ?
+        | .Ok(value) => value
+        | .Err(value) => value.block
+}

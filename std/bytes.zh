@@ -1,0 +1,5 @@
+// Both reads accept unaligned offsets and return None if two bytes do not fit at the offset.
+read_u16_be*: (bytes: Slice<u8>, offset: usize) Res<u16>
+read_u16_le*: (bytes: Slice<u8>, offset: usize) Res<u16>
+
+is_valid_utf8*: (bytes: Slice<u8>) bool

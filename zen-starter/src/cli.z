@@ -1,0 +1,11 @@
+{ticket, triage_ticket} = starter
+
+write_slice: (fd: usize, bytes: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+main = () u8 {
+    action = triage_ticket(ticket(false, true));
+    action != 1 ? 1
+    write_slice(1, "Queue for support\n") ? 0
+    1
+}

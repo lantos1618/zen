@@ -1,0 +1,6 @@
+{Block} = mem
+
+double_release = (block: Block) () {
+    block.release();
+    block.release()
+}

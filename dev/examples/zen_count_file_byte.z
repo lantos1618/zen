@@ -1,0 +1,32 @@
+FileReader = { fd: usize }
+
+FileReader.impl(ByteCounter, {
+    count = count_from_file,
+})
+
+read_chunk: (fd: usize, dst: MutSlice<u8>) usize
+ffi.bind(read_chunk, .Posix, c.symbol("zen_host_file.h", "zen_host_read_chunk"))
+
+count_from_file = (self: FileReader, needle: u8) Res<usize> {
+    buffer ::= Vec<u8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    count :: usize = 0;
+    // The host returns one plus the bytes read, or zero for an error.
+    result :: usize = read_chunk(self.fd, buffer);
+    while(1 < result, {
+        length = result - 1;
+        offset :: usize = 0;
+        while(offset < length, {
+            count = (buffer[offset] == needle) ?
+                | true => count + 1
+                | false => count;
+            offset = offset + 1;
+        });
+        result = read_chunk(self.fd, buffer);
+    });
+    (result == 1) ? Res.Some(count)
+    Res.None()
+}
+
+count_file_byte = (fd: usize, needle: u8) Res<usize> {
+    FileReader.count(FileReader(fd: fd), needle)
+}

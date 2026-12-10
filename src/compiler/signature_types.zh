@@ -1,0 +1,29 @@
+{TypeId} = primitives
+{NamedTypeApplication} = type_syntax
+{CompileError} = diagnostic
+{Specialization} = generics
+{SignatureRows} = signature_entries
+{ModuleSources, Parameters, SignatureBuilder} = signature_table
+{CstList, Span} = syntax
+
+ParameterDeclaration* = { source: Slice<u8>, list: CstList }
+ParameterMode* = | Definition | Header | Template | Catalog
+parameter_declaration*: (source: Slice<u8>, cst: Slice<u8>, function: usize) ParameterDeclaration
+find_record_in*: (self: Ptr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, spelling: Span) TypeId
+resolved_result_type*: (self: MutPtr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, sources: ModuleSources,
+                        annotation: usize, mode: ParameterMode) Res<TypeId, CompileError>
+template_argument_type*: (table: Ptr<SignatureBuilder>, sources: ModuleSources, binding: Specialization) TypeId
+specialized_record_type*: (table: Ptr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources,
+                            application: NamedTypeApplication, mode: ParameterMode) TypeId
+record_instance_type*: (table: Ptr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, name: Span,
+                        argument_type: TypeId, mode: ParameterMode) TypeId
+collect_parameters*: (self: MutPtr<SignatureBuilder>, declaration: Ptr<ParameterDeclaration>,
+                      body: Ptr<ParameterDeclaration>, mode: ParameterMode, sources: ModuleSources) Res<Parameters, CompileError>
+read_signature_rows*: (signatures: MutPtr<SignatureBuilder>, sources: ModuleSources, declaration: usize) Res<SignatureRows, CompileError>
+template_spelling*: (sources: ModuleSources, binding: Specialization) Slice<u8>
+argument_spelling*: (sources: ModuleSources, binding: Specialization) Slice<u8>
+has_declaration*: (source: Slice<u8>, cst: Slice<u8>, name_source: Slice<u8>, name: Span, kind: u8) bool
+check_module_header*: (sources: ModuleSources) Res<CompileError>
+method_receiver_matches*: (table: Ptr<SignatureBuilder>, parameters: Parameters, owner: TypeId) bool
+catalog_record_type*: (storage: Ptr<SignatureBuilder>, sources: ModuleSources, name: Span) TypeId
+collect_methods*: (storage: SignatureBuilder, sources: ModuleSources, first: usize) Res<SignatureBuilder, CompileError>

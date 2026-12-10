@@ -1,0 +1,13 @@
+count_byte* = (bytes: Slice<u8>, needle: u8) usize {
+    limit = bytes.len();
+    offset :: usize = 0;
+    count :: usize = 0;
+    while(offset < limit, {
+        byte = bytes[offset];
+        count = (byte == needle) ?
+            | true => count + 1
+            | false => count;
+        offset = offset + 1;
+    });
+    count
+}

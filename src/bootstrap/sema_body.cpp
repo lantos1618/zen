@@ -1,0 +1,198 @@
+#include "sema_body.hpp"
+
+#include "overloaded.hpp"
+#include "sema_generics.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+
+namespace zen::sema_detail {
+
+BodyChecker::BodyChecker(const Ast& ast, const Function& function,
+                         const FunctionNames& names, const RecordNames& records, CheckedModule& module,
+                         const MethodNames& methods, std::uint32_t first_native, GenericFunctions& generics,
+                         const TypeBindings* types, const GenericFunctionScope* generic_scope)
+    : ast_(ast), source_(ast.source), function_(function), names_(names), records_(records), module_(module),
+      methods_(methods), first_native_(first_native), generics_(generics), types_(types),
+      generic_scope_(generic_scope) {}
+
+bool BodyChecker::owns_record(RecordType type) const {
+    if (!generic_scope_) return module_.owns_record_declaration(type);
+    if (const auto& instance = module_.records.at(type.index).instance) {
+        return module_.templates.at(instance->declaration).source.get() == &ast_;
+    }
+    return type.index >= generic_scope_->first_record && type.index < generic_scope_->end_record;
+}
+
+bool BodyChecker::can_call_bound_method(RecordType type, const RecordMethod& method) const {
+    if (!method.trait || !generic_scope_ || !types_) return false;
+    for (const auto& parameter : function_.type_parameters) {
+        if (!parameter.trait) continue;
+        const auto trait = generic_scope_->traits.find(source_text(source_, *parameter.trait));
+        if (trait == generic_scope_->traits.end() || trait->second != *method.trait) continue;
+        const auto bound = types_->find(source_text(source_, parameter.name));
+        if (bound != types_->end() && bound->second == GenericType{type}) return true;
+    }
+    return false;
+}
+
+void BodyChecker::check(FunctionId id) {
+    scopes_.emplace_back();
+    bind_parameters(module_.functions.at(id.index).parameters);
+    pending_.reserve(function_.expressions.size());
+    // A generic call can append a signature and move the function table.
+    return_type_ = module_.functions.at(id.index).result_type;
+    const auto& result = return_type_;
+    const auto* scalar = std::get_if<ScalarType>(&result);
+    const auto default_integer = scalar && *scalar != ScalarType::Bool ? *scalar : ScalarType::U16;
+    auto statements = check_statements(function_.body.value(), result, default_integer);
+    check_return(function_.body->tail.value(), result);
+
+    auto& checked = module_.functions.at(id.index);
+    checked.statements = std::move(statements);
+    checked.mutable_local_count = mutable_local_count_;
+
+    checked.expressions.reserve(pending_.size());
+    for (std::size_t i = 0; i < pending_.size(); ++i) {
+        auto& expr = pending_[i];
+        const auto span = function_.expressions[i].span;
+        if (expr.requires_immediate_use) throw Diagnostic{DiagnosticCode::ScopedSliceRequiresCall, span};
+        checked.expressions.push_back({span, expr.type.value(), std::move(expr.node)});
+    }
+}
+
+const BodyChecker::Binding* BodyChecker::find_binding(std::string_view name) const {
+    for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+        const auto binding = scope->find(name);
+        if (binding != scope->end()) return &binding->second;
+    }
+    return nullptr;
+}
+
+void BodyChecker::bind_parameters(const std::vector<ValueType>& types) {
+    // Parameter indices fit in 32 bits because Tree-sitter child counts use that width.
+    for (std::uint32_t index = 0; index < function_.parameters.size(); ++index) {
+        const auto name = function_.parameters[index].name;
+        const Binding binding{ParameterRef{index}, types[index]};
+        if (!scopes_.back().emplace(source_text(source_, name), binding).second) {
+            throw Diagnostic{DiagnosticCode::DuplicateParameter, name};
+        }
+    }
+}
+
+std::vector<CheckedStmt> BodyChecker::check_statements(const Block& block, const ValueType& result,
+                                                       ScalarType default_integer) {
+    std::vector<CheckedStmt> statements;
+    statements.reserve(block.statements.size());
+    for (const auto& stmt : block.statements) {
+        statements.push_back(std::visit(Overloaded{
+            [&](const LetStmt& local) {
+                return check_let(local, check_initializer(local.value, default_integer));
+            },
+            [&](const MutableLetStmt& local) {
+                return check_mutable_let(local, check_initializer(local.value, default_integer));
+            },
+            [&](const ExprStmt& expr) -> CheckedStmt {
+                constrain(expr.value, check_initializer(expr.value, default_integer));
+                return {expr.value};
+            },
+            [&](ReturnGuard guard) -> CheckedStmt {
+                check_through(guard.condition);
+                const auto& type = pending_.at(guard.condition).type;
+                const auto span = function_.expressions.at(guard.condition).span;
+                if (guard.pattern) {
+                    if (!type) throw Diagnostic{DiagnosticCode::ExpectedTaggedSubject, span};
+                    const auto index = tag_index(*type, guard.pattern->tag, true);
+                    if (tagged_case_count(*type, module_.variants) != 2 ||
+                        tagged_payload(*type, module_.variants, 1 - index)) {
+                        throw Diagnostic{DiagnosticCode::PatternGuardNeedsEmptyFallback, guard.pattern->tag};
+                    }
+                    guard.pattern->case_index = index;
+                } else if (type != ValueType{ScalarType::Bool}) {
+                    throw Diagnostic{DiagnosticCode::ExpectedGuardCondition, span};
+                }
+                check_return(guard.value, result);
+                return {guard};
+            },
+            [&](const LoopStmt& loop) { return check_loop(loop, result, default_integer); },
+        }, stmt.node));
+    }
+    return statements;
+}
+
+ValueType BodyChecker::check_initializer(ExprId id, ScalarType default_integer) {
+    check_through(id);
+    const auto& expr = pending_.at(id);
+    return expr.type.value_or(default_numeric_type(expr.numeric_hint, default_integer));
+}
+
+void BodyChecker::constrain_local_value(ExprId value, const ValueType& type, bool accepts_bool_widening) {
+    if (accepts_bool_widening && pending_.at(value).type == ValueType{ScalarType::Bool}) return;
+    constrain(value, type);
+}
+
+CheckedStmt BodyChecker::check_let(const LetStmt& local, const ValueType& inferred) {
+    const auto name = source_text(source_, local.name);
+    const auto* binding = find_binding(name);
+    if (!binding) {
+        constrain(local.value, inferred);
+        scopes_.back().emplace(name, Binding{LocalRef{local.value}, inferred,
+                                            pending_.at(local.value).borrows_local});
+        return {CheckedLet{local.value}};
+    }
+    const auto* target = std::get_if<MutableLocalRef>(&binding->node);
+    if (!target) throw Diagnostic{DiagnosticCode::ImmutableRebind, local.name};
+    constrain_local_value(local.value, binding->type, binding->accepts_bool_widening);
+    return {CheckedAssignment{*target, local.value, binding->type}};
+}
+
+CheckedStmt BodyChecker::check_mutable_let(const MutableLetStmt& local, const ValueType& inferred) {
+    const auto name = source_text(source_, local.name);
+    std::optional<ValueType> type;
+    if (local.annotation) {
+        if (const auto scalar = named_scalar(ast_, *local.annotation, types_)) type = *scalar;
+        else if (const auto vec = applied_vec_type(ast_, *local.annotation, types_)) type = *vec;
+    } else if (std::holds_alternative<ScalarType>(inferred) || std::holds_alternative<VecType>(inferred) ||
+               std::holds_alternative<RecordType>(inferred)) {
+        type = inferred;
+    }
+    if (!type) {
+        const auto span = local.annotation ? ast_.type_syntax.at(local.annotation->index).span : local.name;
+        throw Diagnostic{DiagnosticCode::UnsupportedMutableLocalType, span};
+    }
+    const bool accepts_bool_widening = local.annotation && *type == ScalarType::USize;
+    constrain_local_value(local.value, *type, accepts_bool_widening);
+    const MutableLocalRef target{mutable_local_count_++, local.value};
+    if (!scopes_.back().emplace(name, Binding{target, *type, false, accepts_bool_widening}).second) {
+        throw Diagnostic{DiagnosticCode::DuplicateLocal, local.name};
+    }
+    return {CheckedLocalDecl{target, local.value, *type}};
+}
+
+CheckedStmt BodyChecker::check_loop(const LoopStmt& loop, const ValueType& result, ScalarType default_integer) {
+    check_through(loop.condition);
+    const auto& condition = pending_.at(loop.condition).type;
+    if (!condition || *condition != ScalarType::Bool) {
+        throw Diagnostic{DiagnosticCode::ExpectedLoopCondition, function_.expressions.at(loop.condition).span};
+    }
+    scopes_.emplace_back();
+    auto body = check_statements(loop.body, result, default_integer);
+    scopes_.pop_back();
+    return {CheckedLoop{loop.condition, std::move(body)}};
+}
+
+void BodyChecker::check_return(ExprId value, const ValueType& result) {
+    check_through(value);
+    const auto type = pending_.at(value).type;
+    const auto span = function_.expressions.at(value).span;
+    if (type ? *type != result : !can_infer_from(result)) {
+        throw Diagnostic{DiagnosticCode::ReturnTypeMismatch, span};
+    }
+    constrain(value, result);
+    if (pending_.at(value).borrows_local) {
+        throw Diagnostic{DiagnosticCode::SliceEscapesLocal, span};
+    }
+}
+
+}

@@ -1,0 +1,6 @@
+Ticket* = { customer_blocked: bool, has_repro_steps: bool }
+
+ticket*: (customer_blocked: bool, has_repro_steps: bool) Ticket
+
+// Action codes: 0 = ask for repro steps, 1 = queue for support, 2 = page on-call.
+triage_ticket*: (ticket: Ticket) u8

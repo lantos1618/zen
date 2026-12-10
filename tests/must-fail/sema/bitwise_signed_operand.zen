@@ -1,4 +1,0 @@
-main = () {
-    count: i32 = 6;
-    low        = count & 1;
-}

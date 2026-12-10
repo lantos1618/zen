@@ -1,3 +1,0 @@
-// One listed edge and one new one.
-{ Checker } = sema.sema_check
-{ Inst } = sema.sema_inst

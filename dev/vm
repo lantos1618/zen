@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+limactl=${ZEN_LIMACTL:-"$HOME/.local/share/zen-v3/lima-2.3.0/bin/limactl"}
+instance=zen-v3
+
+if [ ! -x "$limactl" ]; then
+    printf '%s\n' "Lima is missing. Set ZEN_LIMACTL to the path of limactl." >&2
+    exit 1
+fi
+
+action=${1:-shell}
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+case "$action" in
+    start)
+        if [ -f "${LIMA_HOME:-$HOME/.lima}/$instance/lima.yaml" ]; then
+            exec "$limactl" start --tty=false "$instance"
+        fi
+        exec "$limactl" start --tty=false --name="$instance" \
+            --param "workspace=$project" "$project/dev/vm.yaml"
+        ;;
+    stop)
+        exec "$limactl" stop "$instance"
+        ;;
+    status)
+        exec "$limactl" list "$instance"
+        ;;
+    shell)
+        exec "$limactl" shell --workdir=/workspace/zen "$instance" "$@"
+        ;;
+    *)
+        printf '%s\n' "Usage: dev/vm [start|stop|status|shell [command ...]]" >&2
+        exit 2
+        ;;
+esac

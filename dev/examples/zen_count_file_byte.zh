@@ -1,0 +1,5 @@
+ByteCounter* = {
+    count: (self: @Self, needle: u8) Res<usize>
+}
+
+count_file_byte*: (fd: usize, needle: u8) Res<usize>

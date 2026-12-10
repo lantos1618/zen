@@ -1,0 +1,2 @@
+Node = { next: Link }
+Link = { parent: Node }

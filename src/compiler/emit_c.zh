@@ -1,0 +1,16 @@
+{CompileError} = diagnostic
+{LoweredBody} = ir
+{SignatureTable, CheckedSignature} = signature_table
+{TextWriter} = text_writer
+
+CWriter* = { text: TextWriter, helpers_written: u16 }
+
+start_c_output*: (source: Slice<u8>, signatures: Ptr<SignatureTable>) CWriter
+check_output_symbols*: (signatures: Ptr<SignatureTable>) Res<CompileError>
+
+CWriter.impl({
+    write_body*: (writer: CWriter, signatures: Ptr<SignatureTable>,
+                  signature: CheckedSignature, body: LoweredBody) CWriter
+    finish*: (writer: CWriter, fd: usize) Res<CompileError>
+    release*: (writer: CWriter) ()
+})

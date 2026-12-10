@@ -1,0 +1,22 @@
+{Span} = syntax
+
+TypeId* = { index*: usize }
+
+TypeCode* = {
+    | byte: usize = 1
+    | word: usize = 2
+    | bool: usize = 3
+    | usize: usize = 4
+    | slice: usize = 5
+    | owned_address: usize = 6
+    | unit: usize = 7
+    | first_arena_type: usize = 8
+    | optional_word: usize = 8
+    | optional_address: usize = 9
+    | optional_usize: usize = 10
+    | first_record: usize = 11
+}
+
+no_type*: () TypeId
+read_scalar_type*: (source: Slice<u8>, span: Span) TypeId
+scalar_c_type*: (type_id: TypeId) Slice<u8>

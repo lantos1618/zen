@@ -1,0 +1,211 @@
+{CstLayout, CstField, CstKind, child, next_child, span_at, is_kind, same_name_in} = syntax
+{error_at, header_error_at} = diagnostic
+
+find_interface_public = (source: Slice<u8>, name: Span, interface_source: Slice<u8>,
+                         interface_cst: Slice<u8>, start: usize) usize {
+    declaration ::= start;
+    while(declaration < interface_cst.len(), {
+        interface_cst.is_kind(declaration, CstKind.interface_boundary) ? interface_cst.len()
+        declared = child(interface_cst, declaration, CstField.name);
+        exported = child(interface_cst, declared, CstField.export_marker) != interface_cst.len();
+        declared_name = span_at(interface_cst, child(interface_cst, declared, CstField.name));
+        is_kind(interface_cst, declaration, CstKind.declaration) && exported &&
+            same_name_in(source, name, interface_source, declared_name) ? declaration
+        declaration = next_top_level(interface_cst, declaration);
+    });
+    interface_cst.len()
+}
+
+find_import = (cst: Slice<u8>, start: usize) usize {
+    declaration ::= start;
+    while(declaration < cst.len(), {
+        cst.is_kind(declaration, CstKind.interface_boundary) ? cst.len()
+        cst.is_kind(declaration, CstKind.import_declaration) ? declaration
+        declaration = next_top_level(cst, declaration);
+    });
+    cst.len()
+}
+
+next_source_import = (cst: Slice<u8>, start: usize) Res<SourceImport> {
+    declaration = find_import(cst, start);
+    (declaration == cst.len()) ? Res.None()
+    module = cst.child(declaration, CstField.module);
+    name = import_module_name_row(cst, module);
+    next = next_top_level(cst, declaration);
+    (name == cst.len()) ? Res.Some(SourceImport(module: cst.span_at(module), next: next, sibling: false))
+    Res.Some(SourceImport(module: cst.span_at(name), next: next, sibling: true))
+}
+
+selected_name = (cst: Slice<u8>, source: Slice<u8>, declaration: usize, first: usize,
+                 spelling: Slice<u8>, name: Span) bool {
+    row ::= first;
+    while(row < cst.len(), {
+        same_name_in(source, cst.span_at(cst.child(row, CstField.name)), spelling, name) ? true
+        row = cst.next_child(declaration, row + CstLayout.row_width, CstField.name);
+    });
+    false
+}
+
+has_interface_catalog = (cst: Slice<u8>) bool {
+    cst.is_kind(CstLayout.row_width, CstKind.interface_boundary)
+}
+
+next_top_level = (cst: Slice<u8>, row: usize) usize {
+    cst.next_child(0, row + CstLayout.row_width, CstField.any)
+}
+
+catalog_module = (interface: Ptr<ImplSource>, source: Slice<u8>, name: Span) usize {
+    cst = interface.cst;
+    row ::= cst.child(0, CstField.any);
+    while(row < cst.len(), {
+        cst.is_kind(row, CstKind.interface_boundary) &&
+            same_name_in(source, name, interface.text, cst.span_at(row)) ? row
+        row = next_top_level(cst, row);
+    });
+    cst.len()
+}
+
+catalog_module_of = (cst: Slice<u8>, name: Span) usize {
+    row ::= cst.child(0, CstField.any);
+    module ::= cst.len();
+    while(row < cst.len() && cst.span_at(row).begin < name.begin, {
+        module = catalog_boundary(cst, row, module);
+        row = next_top_level(cst, row);
+    });
+    module
+}
+
+catalog_error_module = (cst: Slice<u8>, error: Span) Res<Span> {
+    row = catalog_module_of(cst, error);
+    (row == cst.len() || error.end < error.begin || cst.span_at(0).end < error.end) ? Res.None()
+    module = cst.span_at(row);
+    (module.end < module.begin || error.begin < module.end) ? Res.None()
+    Res.Some(module)
+}
+
+catalog_boundary = (cst: Slice<u8>, row: usize, previous: usize) usize {
+    cst.is_kind(row, CstKind.interface_boundary) ? row
+    previous
+}
+
+catalog_record_selected = (sources: ModuleSources, row: usize, name: Span) bool {
+    interface = sources.interface;
+    cst = interface.cst;
+    declared = cst.child(row, CstField.name);
+    (cst.child(declared, CstField.export_marker) == cst.len()) ? false
+    marker = catalog_module_of(cst, name);
+    (marker == cst.len()) ? false
+    module = cst.span_at(marker);
+    header = sources.header;
+    local = sources.local;
+    catalog_selects(header, interface.text, module, name, CstLayout.row_width) ||
+        catalog_selects(local, interface.text, module, name, CstLayout.row_width)
+}
+
+find_catalog_import = (caller: Ptr<ImplSource>, spelling: Slice<u8>, module: Span, start: usize) usize {
+    cst = caller.cst;
+    declaration ::= find_import(cst, start);
+    while(declaration < cst.len(), {
+        module_row = cst.child(declaration, CstField.module);
+        name = import_module_name_row(cst, module_row);
+        name != cst.len() && same_name_in(caller.text, cst.span_at(name), spelling, module) ? declaration
+        declaration = find_import(cst, next_top_level(cst, declaration));
+    });
+    cst.len()
+}
+
+catalog_selects = (caller: Ptr<ImplSource>, spelling: Slice<u8>, module: Span, name: Span, start: usize) bool {
+    cst = caller.cst;
+    declaration ::= find_catalog_import(caller, spelling, module, start);
+    while(declaration < cst.len(), {
+        selected_name(cst, caller.text, declaration, cst.child(declaration, CstField.name), spelling, name) ? true
+        declaration = find_catalog_import(caller, spelling, module, next_top_level(cst, declaration));
+    });
+    false
+}
+
+is_record_node = (tree: Ptr<Cst>, node: Res<CstNodeId>) bool { matches_struct_node(tree, node, false) }
+
+is_trait_node = (tree: Ptr<Cst>, node: Res<CstNodeId>) bool { matches_struct_node(tree, node, true) }
+
+matches_struct_node = (tree: Ptr<Cst>, node: Res<CstNodeId>, trait: bool) bool {
+    node ? .Some(declaration) => matches_declaration_body(tree, declaration, trait)
+    false
+}
+
+matches_declaration_body = (tree: Ptr<Cst>, node: CstNodeId, trait: bool) bool {
+    !tree.is_kind(node, CstKind.declaration) ? false
+    tree.child(node, CstField.value) ? .Some(body) =>
+        tree.is_kind(body, CstKind.record) && has_trait_members(tree, tree.child(body, CstField.any)) == trait
+    false
+}
+
+has_trait_members = (tree: Ptr<Cst>, first: Res<CstNodeId>) bool {
+    first ? .Some(member) => scan_trait_members(tree, member)
+    false
+}
+
+scan_trait_members = (tree: Ptr<Cst>, first: CstNodeId) bool {
+    cursor ::= first;
+    more ::= true;
+    while(more, {
+        tree.child_has_kind(cursor, CstField.type, CstKind.signature) ? true
+        more = cursor.advance_sibling(tree);
+    });
+    false
+}
+
+record_member_name = (cst: Slice<u8>, member: usize) usize {
+    child(cst, child(cst, member, CstField.name), CstField.name)
+}
+
+import_module_name_row = (cst: Slice<u8>, module_row: usize) usize {
+    name = cst.child(module_row, CstField.any);
+    cst.is_kind(name, CstKind.identifier) &&
+        cst.next_child(module_row, name + CstLayout.row_width, CstField.any) == cst.len() ? name
+    cst.len()
+}
+
+resolve_catalog_module = (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, declaration: usize,
+                          from_header: bool) Res<ImportRow, CompileError> {
+    cst = caller.cst;
+    module = cst.child(declaration, CstField.module);
+    name = import_module_name_row(cst, module);
+    spelling = cst.span_at(name);
+    marker = catalog_module(interface, caller.text, spelling);
+    (name == cst.len() || marker == interface.cst.len()) ?
+        Res.Err(import_error(from_header, DiagnosticCode.MissingInterface(), cst.span_at(module)))
+    duplicate = find_catalog_import(caller, caller.text, spelling, next_top_level(cst, declaration));
+    (duplicate != cst.len()) ?
+        Res.Err(import_error(from_header, DiagnosticCode.DuplicateImportModule(), cst.span_at(duplicate)))
+    Res.Ok(ImportRow(index: marker))
+}
+
+import_error = (from_header: bool, code: DiagnosticCode, span: Span) CompileError {
+    from_header ? header_error_at(code, span)
+    error_at(code, span)
+}
+
+resolve_import_export = (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, declaration: usize,
+                        selected: usize, first: usize, from_header: bool) Res<ImportRow, CompileError> {
+    cst = caller.cst;
+    (cst.child(selected, CstField.export_marker) != cst.len()) ?
+        Res.Err(import_error(from_header, DiagnosticCode.UnsupportedSyntax(), cst.span_at(selected)))
+    name = cst.span_at(cst.child(selected, CstField.name));
+    row = find_interface_public(caller.text, name, interface.text, interface.cst, first);
+    (row == interface.cst.len()) ? Res.Err(import_error(from_header, DiagnosticCode.UnknownImport(), name))
+    next = cst.next_child(declaration, selected + CstLayout.row_width, CstField.name);
+    after = next_top_level(interface.cst, row);
+    (find_interface_public(caller.text, name, interface.text, interface.cst, after) != interface.cst.len() ||
+        selected_name(cst, caller.text, declaration, next, caller.text, name)) ?
+        Res.Err(import_error(from_header, DiagnosticCode.DuplicateImport(), name))
+    Res.Ok(ImportRow(index: row))
+}
+
+catalog_type_visible = (interface: Ptr<ImplSource>, definition: Span, use: Span) bool {
+    defined = catalog_module_of(interface.cst, definition);
+    used = catalog_module_of(interface.cst, use);
+    defined == used || catalog_selects(interface, interface.text, interface.cst.span_at(defined),
+        use, next_top_level(interface.cst, used))
+}
+

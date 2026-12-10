@@ -1,555 +1,316 @@
-# Zen. See docs/PLAN.md for what each target gates.
+CC ?= cc
+CXX ?= c++
+PKG_CONFIG ?= pkg-config
+NM ?= nm
+CFLAGS ?= -O2 -Wall -Wextra
+CXXFLAGS ?= -O2 -Wall -Wextra
 
-# BASH, AND `-o pipefail`, FOR EVERY RECIPE. A pipeline's exit status is its
-# LAST command's, so a failing gate on the left of a pipe can otherwise leave
-# the build green.
-# /bin/sh here is dash, which has no `pipefail` at all, so this cannot be a
-# `set -o pipefail` line inside a recipe; it has to be the shell make invokes.
-# The same trap is waiting in every terminal an agent works in -- docs/STYLE.md,
-# "a pipeline reports the wrong exit status", has the incantation for that side.
-SHELL       := /bin/bash
-.SHELLFLAGS := -o pipefail -c
+C11 = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11
+CXX17 = $(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17
+TREE_SITTER_CFLAGS = $(shell $(PKG_CONFIG) --cflags tree-sitter)
+TREE_SITTER_LIBS = $(shell $(PKG_CONFIG) --libs tree-sitter)
+BOOTSTRAP = src/bootstrap
+BOOTSTRAP_TESTS = tests/bootstrap
+EXAMPLES = dev/examples
+IR_TO_C = experiments/ir-to-c
+ZEN_COMPILER = src/compiler
+ZEN_COMPILER_MODULES = syntax diagnostic storage primitives type_syntax ast impls generics signature_table record_layouts imports \
+                       signature_entries signature_types signature_records signature_imports signatures \
+                       checked_body sema_expr sema ir_validate ownership ir text_writer emit_c ir_write main
+ZEN_COMPILER_INTERFACES = build/compiler-interfaces
+ZEN_COMPILER_HEADERS = $(addprefix $(ZEN_COMPILER_INTERFACES)/,$(addsuffix .zh,$(ZEN_COMPILER_MODULES) mem))
+ZEN_COMPILER_C = $(addprefix build/zen-compiler-,$(addsuffix .c,$(ZEN_COMPILER_MODULES)))
+ZEN_COMPILER_OBJECTS = $(patsubst build/%.c,$(OBJ)/%.o,$(ZEN_COMPILER_C))
+ZEN_ACCEPTANCE_MODULES = syntax diagnostic storage ast impls generics imports signature_table record_layouts signature_entries \
+                         primitives type_syntax
+zen_self_c = $(addprefix build/zen-,$(addsuffix -self.c,$(1)))
+ZEN_ACCEPTANCE_MODULE_C = $(call zen_self_c,$(ZEN_ACCEPTANCE_MODULES))
+ZEN_RELINKED_ACCEPTANCE_MODULE_C = $(addprefix build/relinked/,$(notdir $(ZEN_ACCEPTANCE_MODULE_C)))
+ZEN_RELINK_C = $(call zen_self_c,$(ZEN_COMPILER_MODULES))
+ZEN_RELINK_OBJECTS = $(patsubst build/%.c,$(OBJ)/%.o,$(ZEN_RELINK_C))
+MODULES = $(BOOTSTRAP_TESTS)/modules
+HOST = src/host
+OBJ = build/obj
+FRONTEND = $(wildcard $(BOOTSTRAP)/*.cpp)
+HEADERS = $(wildcard $(BOOTSTRAP)/*.hpp) $(HOST)/tree_sitter_error.hpp
 
-CC      ?= cc
-CFLAGS  ?= -O2 -std=c99
-PROFILE_CFLAGS ?= -O2 -std=c99 -g -fno-omit-frame-pointer
-SYMBOL_MAP ?=
-PY      ?= python3
-TREE_SITTER ?= npx tree-sitter
-ROOT    ?= src
-# The compiler and its standard library are versioned together, so the seed
-# builds build.zen against this checkout's `src/std` whatever ZEN_STD the shell
-# exports for other work. `make ZEN_STD=<dir>` still selects another tree.
-ZEN_STD := $(CURDIR)/src
+zen_acceptance_paths = $(addprefix build/,$(1)) $(addprefix build/relinked/,$(1))
+zen_acceptance_compiler = ./build/$(if $(filter build/relinked/%,$@),zen-relinked,zen-compiler)
+ZEN_ACCEPTANCE_PROGRAMS = zen-linear.c zen-return-guard.c \
+                          zen-byte-loop.c zen-ffi-write.c zen-ir-ordered-calls.c zen-slice-access.c zen-usize-arithmetic.c \
+                          zen-payload-variant.c zen-mutable-field.c zen-import-call.c
+ZEN_ACCEPTANCE_PAIRED = zen-low-nibble.c zen-optional-word.c zen-span-record.c zen-record-layout.c zen-owned-block.c \
+                       zen-std-bytes.c zen-std-mem.c zen-imported-allocator.c
+ZEN_ACCEPTANCE_C = $(ZEN_ACCEPTANCE_PROGRAMS) $(ZEN_ACCEPTANCE_PAIRED)
+ZEN_ACCEPTANCE_BINS = $(call zen_acceptance_paths,check-zen-compiler)
 
-# Development lanes isolate generated C and the compiler output.
-# Canonical build/verify paths remain fixed; lane variables affect dev-* only.
-DEV_DIR ?= build/dev
-DEV_ZEN ?= $(DEV_DIR)/zen
-FILTER ?=
-TEST_J ?= $(J)
-TEST_ARGS ?=
-TEST_RESULTS ?= build/test-results
-TEST_CACHE_ARGS ?= --result-cache "$(TEST_RESULTS)"
+build/zen: $(FRONTEND) $(HEADERS) $(OBJ)/parser.o | build
+	$(CXX17) $(TREE_SITTER_CFLAGS) $(FRONTEND) $(OBJ)/parser.o $(LDFLAGS) $(TREE_SITTER_LIBS) -o $@
 
-# Worker count for tests and the split-C fixpoint gate. The Zen project
-# builder currently compiles each native target as one translation unit.
-J       ?= $(shell nproc 2>/dev/null || echo 4)
+build build/relinked $(OBJ) $(ZEN_COMPILER_INTERFACES):
+	mkdir -p $@
 
-# Optional ccache for the seed, tests, and split-C verification. Project
-# builds currently compile and link together and do not use object caching.
-# `make CACHE=` turns it off.
-CACHE   ?= $(shell command -v ccache 2>/dev/null)
-ZCC      = $(CACHE) $(CC)
+.PHONY: check-primitives check-host-file check-host-buffer check-host-writer \
+        check-host-parse check-package-link check-numbers check-zen-compiler \
+        check-byte-writer check-airlock check-mailbox check-zen-self-build check-interface-discovery check-zen-ir
 
-.PHONY: jscheck stdcheck archcheck reviewcheck projectcheck lspcheck all check build dev-build dev-check dev-run bootstrap buildcheck runnercheck editorcheck seed test verify differential runtimecheck warnings lint parse cap dupcomments faults lextile determinism fixpoint grammar fmt asan ubsan leak profile clean clean-obj clean-reports clean-all help
+check-zen-self-build: build/relinked/zen-ffi-write.c build/zen-ffi-write.c
+	cmp $^
+	@set -eu; generated=$$(mktemp build/zen-fixed-point.XXXXXX); \
+	    trap 'rm -f -- "$$generated"' EXIT; \
+	    for module in $(ZEN_COMPILER_MODULES); do \
+	        ./build/zen-relinked --emit=c "$(ZEN_COMPILER)/$$module.z" --interfaces $(ZEN_COMPILER_INTERFACES) > "$$generated"; \
+	        cmp "build/zen-$$module-self.c" "$$generated"; \
+	    done; \
+	    ./build/zen-relinked --emit=c std/mem.z > "$$generated"; \
+	    cmp build/zen-std-mem.c "$$generated"
 
-# These gates share ./zen, build/, and grammar/zen.so. Keep their dependency
-# graphs serial even when an operator invokes `make -j verify`.
-.NOTPARALLEL: verify test fmt determinism fixpoint differential warnings ubsan
+check-interface-discovery: build/zen build/zen-compiler build/zen-relinked
+	CC="$(CC)" sh $(BOOTSTRAP_TESTS)/check-interface-discovery.sh $^
 
-all: check
+check-zen-ir: build/zen build/zen-compiler build/zen-relinked
+	@set -eu; output=$$(mktemp -d build/zen-ir-check.XXXXXX); \
+	    trap 'rm -rf -- "$$output"' EXIT; \
+	    for source in $(BOOTSTRAP_TESTS)/zen_linear.z $(BOOTSTRAP_TESTS)/zen_ir_ordered_calls.z; do \
+	        ./build/zen --emit=ir "$$source" > "$$output/expected"; \
+	        for compiler in ./build/zen-compiler ./build/zen-relinked; do \
+	            "$$compiler" --emit=ir "$$source" > "$$output/actual"; \
+	            cmp "$$output/expected" "$$output/actual"; \
+	        done; \
+	    done; \
+	    cat $(BOOTSTRAP_TESTS)/zen_linear.z $(BOOTSTRAP_TESTS)/zen_byte_loop.z > "$$output/general.z"; \
+	    for compiler in ./build/zen-compiler ./build/zen-relinked; do \
+	        status=0; "$$compiler" --emit=ir "$$output/general.z" > "$$output/actual" 2> "$$output/error" || status=$$?; \
+	        test "$$status" -eq 1; test ! -s "$$output/actual"; \
+	        grep -Fq 'IR output requires a supported linear function' "$$output/error"; \
+	    done
 
-# Only this first C compilation is outside Zen. Every compiler-source build
-# thereafter is the ordinary Zen project command reading the root build.zen.
-BOOTSTRAP_ZEN := build/bootstrap/zen-seed
+check-zen-compiler: $(ZEN_ACCEPTANCE_BINS)
+	@set -eu; output=$$(mktemp -d build/zen-compiler-check.XXXXXX); \
+	    trap 'rm -rf "$$output"' EXIT; \
+	    ulimit -c 0; \
+	    reject() { \
+	        input=$$1; diagnostic=$$2; shift 2; \
+	        status=0; "$$compiler" "$$@" < "$(BOOTSTRAP_TESTS)/$$input" \
+	            > "$$output/generated.c" 2> "$$output/error" || status=$$?; \
+	        test "$$status" -eq 1; test ! -s "$$output/generated.c"; \
+	        grep -Fx "$$diagnostic" "$$output/error"; \
+	    }; \
+	    for harness in $^; do \
+	        directory=$${harness%/*}; \
+	        compiler=./build/zen-compiler; \
+	        if [ "$$directory" = build/relinked ]; then compiler=./build/zen-relinked; fi; \
+	        printf 'Checking %s\n' "$$compiler"; \
+	        "./$$harness"; \
+	        reject reject_forward_arity.z '26-28: wrong number of arguments'; \
+	        reject reject_missing_return_type.z '0-19: expected a return type'; \
+	        reject reject_forward_local.z '26-32: unknown name'; \
+	        reject reject_assignment_type.z '75-80: expected usize'; \
+	        reject reject_byte_loop_scope.z '82-88: unknown name'; \
+	        reject reject_match_arm_scope.z '128-135: unknown name'; \
+	        reject reject_ffi_slice_argument.z '177-178: expected Slice<u8>'; \
+	        reject reject_record_field.z '72-78: unknown record field'; \
+	        reject reject_recursive_layout.z '0-4: record has a recursive by-value layout'; \
+	        reject reject_block_use_after_move.z '106-111: use of a value after ownership was moved'; \
+	        reject reject_live_owner_overwrite.z '146-157: assignment would overwrite a live owner'; \
+	        reject reject_loop_owner_move.z '166-180: ownership cannot change across this control-flow path'; \
+	        reject reject_match_owner_selection.z '187-248: ownership cannot change across this control-flow path'; \
+	        reject reject_block_borrow_and_move.z '144-149: use of a value after ownership was moved'; \
+	        reject reject_optional_owner_move.z '105-111: use of a value after ownership was moved'; \
+	        reject reject_owned_result_ok.z '110-115: owned storage must be returned or released'; \
+	        reject reject_owned_result_err.z '141-146: owned storage must be returned or released'; \
+	        reject reject_cst_escape.z '464-481: use this borrowed byte view directly'; \
+	        reject reject_cst_replace.z '125-131: cannot replace a record with borrowed byte fields through a pointer'; \
+	        reject reject_constant_overflow.z '29-34: expected an integer literal that fits the declared u8, u16, or usize type'; \
+	        reject modules/reject_private.z '1-9: interface has no exported declaration with this name' --interfaces build; \
+	        reject modules/reject_unselected.z '33-38: unknown function' --interfaces build; \
+	    done
 
-$(BOOTSTRAP_ZEN): seed/zen.c Makefile
-	@mkdir -p "$(@D)"
-	@set -eu; object="$@.o.$$$$"; candidate="$@.tmp.$$$$"; \
-	  trap 'rm -f "$$object" "$$candidate"' EXIT; \
-	  $(ZCC) $(CFLAGS) -c seed/zen.c -o "$$object"; \
-	  $(CC) "$$object" -o "$$candidate"; \
-	  mv -f "$$candidate" "$@"
+build/check-zen-compiler: $(addprefix build/,$(ZEN_ACCEPTANCE_C)) $(ZEN_ACCEPTANCE_MODULE_C)
+build/relinked/check-zen-compiler: $(addprefix build/relinked/,$(ZEN_ACCEPTANCE_C)) $(ZEN_RELINKED_ACCEPTANCE_MODULE_C)
+$(ZEN_ACCEPTANCE_BINS): build/zen-import-masks.c $(BOOTSTRAP_TESTS)/check-zen-compiler.c \
+                       $(OBJ)/zen-host-file.o $(OBJ)/zen-host-memory.o
+	$(C11) -Werror -I$(HOST) $^ $(LDFLAGS) -o $@
 
-## build: seed compiler executes build.zen and atomically publishes ./zen.
-## Requires a C compiler and POSIX shell tools; Python is only used by tests.
-build: export CC := $(CC)
-build: export CFLAGS := $(CFLAGS)
-build: export ZEN_SYMBOL_MAP := $(SYMBOL_MAP)
-build dev-build profile: export ZEN_STD := $(ZEN_STD)
-build: $(BOOTSTRAP_ZEN)
-	@test "$(ROOT)" = src || { echo 'build.zen owns the compiler source entry; ROOT overrides are unsupported'; exit 1; }
-	$(BOOTSTRAP_ZEN) build .
+$(call zen_acceptance_paths,zen-linear.c): $(BOOTSTRAP_TESTS)/zen_linear.z
+$(call zen_acceptance_paths,zen-low-nibble.c): $(MODULES)/low_nibble.z $(MODULES)/low_nibble.zh
+$(call zen_acceptance_paths,zen-return-guard.c): $(BOOTSTRAP_TESTS)/zen_guarded_byte_equals.z
+$(call zen_acceptance_paths,zen-byte-loop.c): $(BOOTSTRAP_TESTS)/zen_byte_loop.z
+$(call zen_acceptance_paths,zen-ffi-write.c): $(BOOTSTRAP_TESTS)/zen_ffi_write.z
+$(call zen_acceptance_paths,zen-ir-ordered-calls.c): $(BOOTSTRAP_TESTS)/zen_ir_ordered_calls.z
+$(call zen_acceptance_paths,zen-slice-access.c): $(BOOTSTRAP_TESTS)/zen_slice_access.z
+$(call zen_acceptance_paths,zen-usize-arithmetic.c): $(BOOTSTRAP_TESTS)/zen_usize_arithmetic.z
+$(call zen_acceptance_paths,zen-payload-variant.c): $(BOOTSTRAP_TESTS)/zen_payload_variant.z
+$(call zen_acceptance_paths,zen-mutable-field.c): $(BOOTSTRAP_TESTS)/zen_mutable_field.z
+$(call zen_acceptance_paths,zen-import-call.c): $(MODULES)/caller.z build/masks.zh
+$(call zen_acceptance_paths,zen-imported-allocator.c): $(BOOTSTRAP_TESTS)/zen_imported_allocator.z $(BOOTSTRAP_TESTS)/zen_imported_allocator.zh std/mem.zh
+$(call zen_acceptance_paths,zen-optional-word.c): $(MODULES)/optional_word.z $(MODULES)/optional_word.zh
+$(call zen_acceptance_paths,zen-span-record.c): $(BOOTSTRAP_TESTS)/zen_span_record.z $(BOOTSTRAP_TESTS)/zen_span_record.zh
+$(call zen_acceptance_paths,zen-record-layout.c): $(BOOTSTRAP_TESTS)/zen_record_layout.z $(BOOTSTRAP_TESTS)/zen_record_layout.zh
+$(call zen_acceptance_paths,zen-owned-block.c): $(BOOTSTRAP_TESTS)/zen_owned_block.z $(BOOTSTRAP_TESTS)/zen_owned_block.zh
+$(call zen_acceptance_paths,zen-std-bytes.c): std/bytes.z std/bytes.zh
+$(call zen_acceptance_paths,zen-std-mem.c): std/mem.z std/mem.zh
+$(ZEN_RELINK_C): build/zen-%-self.c: $(ZEN_COMPILER)/%.z $(ZEN_COMPILER_HEADERS) build/zen-compiler
+$(ZEN_RELINKED_ACCEPTANCE_MODULE_C): build/relinked/zen-%-self.c: $(ZEN_COMPILER)/%.z $(ZEN_COMPILER_HEADERS) build/zen-relinked | build/relinked
+$(ZEN_RELINK_C) $(ZEN_RELINKED_ACCEPTANCE_MODULE_C):
+	$(zen_acceptance_compiler) --emit=c $< --interfaces $(ZEN_COMPILER_INTERFACES) > $@.tmp
+	mv $@.tmp $@
 
-## check: self-hosted build and cached tests; the default development command.
-## FILTER selects test IDs; TEST_ARGS='--no-result-cache' forces execution.
-## The corpus runners delete a passing test's binary and generated C and keeps a
-## failing one's under build/test-failures (docs/TEST_ITERATION.md);
-## KEEP_ARTIFACTS=1 keeps everything.
-check: build
-	$(PY) tests/run.py --zen ./zen --cc "$(CC)" --cc-cache "$(CACHE)" --jobs "$(TEST_J)" \
-	  $(TEST_CACHE_ARGS) --cache-executables $(if $(strip $(FILTER)),--filter "$(FILTER)") $(TEST_ARGS)
+zen_entry_source = $(firstword $(filter %.z,$^))
 
-## dev-build: the same build.zen graph with isolated artifacts and output.
-dev-build: export CC := $(CC)
-dev-build: export CFLAGS := $(CFLAGS)
-dev-build: export ZEN_BUILD_DIR := $(DEV_DIR)
-dev-build: export ZEN_BUILD_OUTPUT := $(DEV_ZEN)
-dev-build: $(BOOTSTRAP_ZEN)
-	$(BOOTSTRAP_ZEN) build .
+$(addprefix build/,$(ZEN_ACCEPTANCE_C)): build/zen-compiler
+$(addprefix build/relinked/,$(ZEN_ACCEPTANCE_C)): build/zen-relinked | build/relinked
+$(call zen_acceptance_paths,zen-import-call.c): acceptance_interfaces = build
+$(call zen_acceptance_paths,zen-imported-allocator.c): acceptance_interfaces = std
+$(call zen_acceptance_paths,$(ZEN_ACCEPTANCE_C)):
+	$(zen_acceptance_compiler) --emit=c $(zen_entry_source) $(if $(acceptance_interfaces),--interfaces $(acceptance_interfaces)) -o $@
 
-## dev-check: build the development compiler, then run FILTER-selected tests.
-## TEST_J controls test workers; TEST_ARGS forwards runner options such as timings.
-dev-check: dev-build
+$(ZEN_COMPILER_INTERFACES)/mem.zh: std/mem.zh
+$(addprefix $(ZEN_COMPILER_INTERFACES)/,$(addsuffix .zh,$(ZEN_COMPILER_MODULES))): \
+    $(ZEN_COMPILER_INTERFACES)/%.zh: $(ZEN_COMPILER)/%.zh
+$(ZEN_COMPILER_HEADERS): | $(ZEN_COMPILER_INTERFACES)
+	cp $< $@
 
-## dev-run: run FILTER-selected tests with an existing DEV_ZEN, without rebuilding.
-## An empty FILTER runs the corpus; make verify remains the complete required gate.
-dev-check dev-run:
-	$(PY) tests/run.py --zen "$(DEV_ZEN)" --cc "$(CC)" --cc-cache "$(CACHE)" --jobs "$(TEST_J)" \
-	  $(TEST_CACHE_ARGS) --cache-executables $(if $(strip $(FILTER)),--filter "$(FILTER)") $(TEST_ARGS)
+$(ZEN_COMPILER_C): build/zen-compiler-%.c: $(ZEN_COMPILER)/%.z $(ZEN_COMPILER_HEADERS)
+$(ZEN_COMPILER_C): seed_interfaces = $(ZEN_COMPILER_INTERFACES)
 
-## buildcheck: native project builds, toolchain settings and atomic publication.
-buildcheck: build
-	$(PY) tests/quality/build_selfhost.py --zen ./zen
-	$(PY) tests/quality/native_bindings.py --zen ./zen
-	$(PY) tests/quality/native_callbacks.py --zen ./zen
+check-byte-writer: build/check-byte-writer
 
-## runnercheck: selection/report checks and optional real-C cache regressions.
-runnercheck:
-	$(PY) tests/quality/test_runner_parallel.py
+build/byte-writer.c: experiments/byte-writer/writer.z std/mem.zh
 
-## reviewcheck: regression tests for local source-review artifact tooling.
-## Generated snapshots stay local; fresh checkouts need no pre-existing reports.
-reviewcheck:
-	$(PY) -m unittest discover -s tests/quality -p 'test_review_scripts.py'
+build/check-byte-writer: experiments/byte-writer/check.c $(HOST)/zen_host_writer.c $(OBJ)/mem.o \
+                         $(OBJ)/zen-host-memory.o $(HOST)/zen_host_writer.h build/byte-writer.c
+	$(C11) -Werror -I$(HOST) -Ibuild $(filter-out %.h build/byte-writer.c,$^) $(LDFLAGS) -o $@
 
-## projectcheck: real CLI execution, selection, and failure propagation for test targets.
-projectcheck: build
-	$(PY) tests/quality/project_tests.py --zen ./zen
+check-airlock: build/check-airlock
 
-## editorcheck: compile the extension and execute its nonempty lifecycle suites.
-editorcheck: editors/vscode/node_modules/.zen-dependencies
-	$(PY) tests/quality/editor_check.py
+build/check-airlock: experiments/airlock/airlock.cpp | build
+	$(CXX17) -Werror $< $(LDFLAGS) -o $@
 
-editors/vscode/node_modules/.zen-dependencies: editors/vscode/package.json editors/vscode/package-lock.json
-	npm ci --prefix editors/vscode --include=dev --no-audit --no-fund
-	@touch $@
+check-mailbox: build/check-mailbox
+	./$<
 
-## bootstrap: build from the C seed through build.zen, with no existing ./zen.
-bootstrap: build
+build/check-mailbox: experiments/packet-mailbox/cpp_packet_mailbox.cpp experiments/packet-mailbox/cpp_packet_mailbox.hpp \
+                     src/runtime/mailbox.hpp | build
+	$(CXX17) -Werror -pthread $< $(LDFLAGS) -o $@
 
-## seed: regenerate from the just-built compiler, leaving Git staging to the caller.
-## Depends on `build`, not `zen`: there
-## is no `zen` rule — `build` is what produces ./zen, and a name with
-## no rule fails after `make clean` and goes stale while it exists.
-seed: build
-	./zen build $(ROOT) --emit-c -o seed/zen.c
+check-primitives: build/check-primitives build/spans.zh
+	./build/check-primitives
+	sh $(BOOTSTRAP_TESTS)/check-primitives.sh ./build/zen
+	cmp $(MODULES)/spans.expected.zh build/spans.zh
 
-## test: the corpus, must-fail and example suites, against the built ./zen.
-##
-## It depends on `build` because there is no second implementation any more:
-## the Python bootstrapper was deleted once `--toolchain zen` carried the whole
-## corpus (528/528), and with it went `refmap`, whose only job was to keep
-## docs/GENC_REFERENCE_MAP.md pointing into bootstrap/gen_c.py.
-##
-test: build lint parse cap dupcomments faults lextile
-	$(PY) tests/run.py --zen ./zen --cc "$(CC)" --cc-cache "$(CACHE)" --jobs "$(TEST_J)" $(TEST_CACHE_ARGS)
+check-numbers: build/numbers.c $(BOOTSTRAP_TESTS)/check-numbers.c
+	@set -eu; ulimit -c 0; \
+	    for opt in O0 O2; do \
+	        $(C11) -$$opt -Werror $^ $(LDFLAGS) -o build/check-numbers-$$opt; \
+	        ./build/check-numbers-$$opt; \
+	    done
 
-## jscheck: every corpus program through --backend js under Node must match the
-## C oracle, except the shrink-only list in tests/js/known_gaps.txt. The Zen
-## runner prints a notice and passes when node is not on PATH.
-jscheck: build
-	./zen run tests/js -- ./zen --gaps tests/js/known_gaps.txt
+check-host-file: build/check-host-file
+check-byte-writer check-airlock check-host-file:
+	./$<
 
-## lspcheck: real-process protocol, document, and lifecycle regressions.
-lspcheck: build
-	$(PY) tests/quality/lsp_protocol.py --zen ./zen
+check-host-buffer: build/zen
+	CC="$(CC)" CXX="$(CXX)" AR="$(AR)" ./build/zen test std/Package.z \
+	    -- $(CPPFLAGS) $(CFLAGS) -- $(LDFLAGS) -- $(CPPFLAGS) $(CXXFLAGS)
 
-## verify: the authoritative repository-green door used by CI and releases.
-##
-## Keep this target as the single list of required gates. Shared prerequisites
-## are built once per invocation, then formatting and determinism inspect the
-## same compiler that ran the test suite.
-## VERIFY_JIT= drops jitcorpus from verify; CI runs it as its own job.
-VERIFY_JIT ?= jitcorpus
-verify: override TEST_CACHE_ARGS := --result-cache "$(TEST_RESULTS)" --refresh-result-cache
-verify: warnings nativecheck $(VERIFY_JIT) jscheck test stdcheck archcheck fmt determinism fixpoint mutatecheck differential runtimecheck ownershipcheck actorcheck actorseedcheck tracecheck poolcheck ubsan buildcheck runnercheck reviewcheck editorcheck lspcheck projectcheck ctcheck
+check-host-writer: build/check-written-mask
+	./build/check-written-mask
+	sh $(BOOTSTRAP_TESTS)/check-writer-masks.sh ./build/emit-mask $(EXAMPLES)/zen_tag_flags.z \
+	    $(BOOTSTRAP_TESTS)/reject_mask_u8.z $(BOOTSTRAP_TESTS)/zen_byte_equals.z \
+	    $(BOOTSTRAP_TESTS)/zen_guarded_byte_equals.z $(BOOTSTRAP_TESTS)/tag_flags_equivalent.z
 
-.PHONY: ctcheck
-## ctcheck: the constant-time tooling's self-test (tools/ct/check.zen): the
-## static assembly check on tools/ct/controls at -O2 and -O3 with every
-## compiler in CT_CC, and the valgrind (ctgrind) cases where valgrind exists.
-## The timing test (build/ct-timing) is not here: it needs a quiet core.
-ctcheck: build
-	ZEN_STD=$(ZEN_STD) ./zen test tools/ct
+check-host-parse: build/check-host-parse
+	./$< $(EXAMPLES)/zen_tag_flags.z
 
-## jitcorpus: every corpus program run by the jit (`--backend jit`) under
-## tests/native. Only the jit's documented refusals (`refused_by_jit`) are
-## UNSUPPORTED; a FAIL listed with its exact first error line in
-## tests/native/jit-known-failures.txt is KNOWN; any other FAIL, FLAKY or
-## BROKEN shard fails the target. Each test
-## importing compiler modules needs several GB, so JIT_SHARDS stays small.
-JIT_SHARDS ?= 4
-.PHONY: jitcorpus
-jitcorpus: build
-	$(PY) tests/quality/jit_ffi.py --zen ./zen
-	ZEN_STD="$(CURDIR)/src" ./zen build tests/native
-	mkdir -p build
-	pids=""; for s in $$(seq 0 $$(($(JIT_SHARDS) - 1))); do \
-	  ZEN_STD="$(CURDIR)/src" tests/native/build/linux-x86_64/native-corpus ./zen jit "" $$s $(JIT_SHARDS) \
-	    > build/jitcorpus-$$s.out 2>&1 & pids="$$pids $$!"; \
-	done; status=0; for p in $$pids; do wait $$p || status=1; done; \
-	grep -h "^FAIL\|^FLAKY\|^BROKEN\|^native-corpus jit:" build/jitcorpus-*.out; exit $$status
+check-package-link: build/zen
+	@set -eu; output=$$(mktemp -d build/package-check.XXXXXX); \
+	    trap 'rm -rf "$$output"' EXIT; \
+	    CC="$(CC)" AR="$(AR)" ./$< test $(BOOTSTRAP_TESTS)/Package.z -o "$$output" -- $(CPPFLAGS) $(CFLAGS) -- $(LDFLAGS); \
+	    $(NM) -u "$$output"/zen-package.*/obj/check_spans.o | grep -Eq '[[:space:]]_?zen_make_span$$'; \
+	    starter=$$(CC="$(CC)" CXX="$(CXX)" AR="$(AR)" ./$< build zen-starter/Package.z -o "$$output" \
+	        -- $(CPPFLAGS) $(CFLAGS) -- $(LDFLAGS) -- $(CPPFLAGS) $(CXXFLAGS)); \
+	    "$$starter/targets/triage/triage" > "$$output/triage.out"; \
+	    printf '%s\n' 'Queue for support' | cmp - "$$output/triage.out"; \
+	    $(NM) -u "$$starter/obj/triage.o" | grep -Eq '[[:space:]]_?zen_triage_ticket$$'
 
-.PHONY: nativecheck
-nativecheck: build
-	$(PY) tests/quality/jit_native.py --zen ./zen
-	$(PY) tests/library/native-bindings/run.py --zen ./zen
-	$(PY) tests/library/native-socket/run.py --zen ./zen --ubsan
-	$(PY) tests/library/readiness/run.py --zen ./zen --ubsan
-	$(PY) tests/library/entropy/run.py --zen ./zen --ubsan
+build/check-primitives: build/primitives.c build/bytes.c build/expr-len.c build/byte-check.c build/count-byte.c \
+                        build/name-start.c build/import-call.c $(BOOTSTRAP_TESTS)/check-primitives.c
+WRITTEN_C = build/zen-written-mask.c build/zen-written-equality.c \
+            build/zen-written-less-zero.c build/zen-written-guard.c
+build/check-written-mask: $(WRITTEN_C) $(BOOTSTRAP_TESTS)/check-written-mask.c
 
-.PHONY: poolcheck
-poolcheck: build
-	$(PY) tests/quality/pool_alloc.py --zen ./zen --ubsan
-	ZEN="$(CURDIR)/zen" ZEN_STD="$(CURDIR)/src" $(PY) tests/library/allocation-limits/run.py
+build/check-primitives build/check-written-mask:
+	$(C11) $^ $(LDFLAGS) -o $@
 
-.PHONY: ownershipcheck
-ownershipcheck: build
-	$(PY) tests/quality/ownership_lookup.py --zen ./zen
-	$(PY) tests/quality/ownership_sanitizers.py --zen ./zen --cc "$(CC)"
+build/check-host-file: $(OBJ)/count-file-byte.o $(OBJ)/scoped-borrow.o $(OBJ)/check-host-file.o $(OBJ)/zen-host-file.o
+ZEN_HOST_OBJECTS = $(addprefix $(OBJ)/, zen-host-memory.o zen-host-file.o zen-host-parse.o parser.o)
+ZEN_RUNTIME_OBJECTS = $(OBJ)/mem.o $(ZEN_HOST_OBJECTS)
+build/emit-mask: $(OBJ)/compile-u8-binary.o $(OBJ)/ir-to-c-u8-binary.o $(OBJ)/emit-mask.o $(ZEN_RUNTIME_OBJECTS)
+build/zen-compiler: $(OBJ)/zen-compiler-entry.o $(ZEN_COMPILER_OBJECTS) $(ZEN_RUNTIME_OBJECTS)
+build/zen-relinked: $(OBJ)/zen-compiler-entry.o $(ZEN_RELINK_OBJECTS) $(OBJ)/zen-std-mem.o $(ZEN_HOST_OBJECTS)
 
-## mutatecheck: zen-mutate (tools/mutate) names exactly the survivors of its
-## deliberately hollow fixture, in a fixed order, and leaves the fixture intact.
-.PHONY: mutatecheck
-mutatecheck: build
-	cd tools/mutate && ZEN_STD="$(CURDIR)/src" ../../zen build .
-	rm -rf build/mutatecheck
-	status=0; tools/mutate/build/zen-mutate --root tools/mutate/example --file classify.zen \
-	  --build '"$(CURDIR)/zen" build . --std "$(CURDIR)/src" --emit-c -o t.c && $(CC) -w t.c -o t' \
-	  --test ./t --work build/mutatecheck > build/mutatecheck.out || status=$$?; \
-	  test $$status -eq 1 || { cat build/mutatecheck.out; echo "zen-mutate exited $$status, expected 1"; exit 1; }
-	diff -u tools/mutate/example.expected build/mutatecheck.out
+build/check-host-file:
+	$(CXX) $(LDFLAGS) $^ -o $@
 
-## fixpoint: rebuilding the whole compiler preserves C and reproduces the seed.
-fixpoint: build
-	$(PY) -m unittest discover -s tests/determinism -p 'test_*.py'
-	$(PY) tests/determinism/fixpoint.py --zen ./zen --source "$(ROOT)" \
-	  --cc "$(CC)" --cflags="$(CFLAGS)" --cache "$(CACHE)" --jobs "$(J)"
+build/check-host-parse: $(OBJ)/parse-file.o $(OBJ)/check-host-parse.o $(OBJ)/zen-host-file.o $(OBJ)/zen-host-parse.o $(OBJ)/parser.o
+build/check-host-parse build/emit-mask build/zen-compiler build/zen-relinked:
+	$(CXX) $(LDFLAGS) $^ $(TREE_SITTER_LIBS) -o $@
 
-## differential: classify maintained programs at the Zen, C, and process
-## boundaries. Zen-accepted C rejection is always red; the manifest cannot
-## bless it as an expected result.
-differential: build
-	$(PY) tests/differential/run.py --zen ./zen
-	$(PY) tests/differential/randomized.py --zen ./zen --cc "$(CC)"
-	$(PY) tests/differential/generic_literals.py --zen ./zen --cc "$(CC)"
-	$(PY) -m unittest discover -s tests/quality -p 'test_differential_controls.py'
+# List the entry source before its Zen dependencies.
+build/expr-len.c: $(EXAMPLES)/zen_expr_len.z
+build/byte-check.c: $(EXAMPLES)/zen_byte_check.z
+build/count-byte.c: $(EXAMPLES)/zen_count_byte.z
+build/name-start.c: $(BOOTSTRAP_TESTS)/zen_nested_record.z
+build/import-call.c: $(MODULES)/caller.z $(MODULES)/masks.z
+build/scoped-borrow.c: $(BOOTSTRAP_TESTS)/zen_scoped_borrow.z
+build/parse-file.c: $(BOOTSTRAP_TESTS)/zen_parse_file.z
+build/numbers.c: $(BOOTSTRAP_TESTS)/numbers.z
+build/zen-import-masks.c: $(MODULES)/masks.z
 
-runtimecheck: build
-	$(PY) tests/quality/comparison_operands.py --zen ./zen
-	$(PY) tests/bench/runtime/run.py --zen ./zen --cc "$(CC)" \
-	  --out build/source_health/runtime-check --quick --enforce-map-budget
+build/bytes.c build/mem.c: build/%.c: std/%.z std/%.zh
+build/count-file-byte.c: $(EXAMPLES)/zen_count_file_byte.z $(EXAMPLES)/zen_count_file_byte.zh
+build/primitives.c: $(BOOTSTRAP_TESTS)/zen_primitives.z std/bytes.zh
+build/ir-to-c-u8-binary.c: $(IR_TO_C)/u8_binary.z $(IR_TO_C)/u8_binary.zh std/mem.zh
+build/compile-u8-binary.c: $(IR_TO_C)/compile_u8_binary.z $(IR_TO_C)/compile_u8_binary.zh $(IR_TO_C)/u8_binary.zh
+build/byte-writer.c build/primitives.c build/ir-to-c-u8-binary.c: seed_interfaces = std
+build/compile-u8-binary.c: seed_interfaces = $(IR_TO_C)
 
-## warnings: ratchet generated-C warnings under GCC and Clang. The gate proves
-## both compilers diagnose its positive control before trusting recorded
-## warning counts for the seed and a representative emitted program.
-warnings: build
-	tests/quality/generated_c_warnings.sh
+SEED_C = $(addprefix build/, expr-len.c byte-check.c count-byte.c name-start.c \
+                            import-call.c scoped-borrow.c parse-file.c numbers.c zen-import-masks.c bytes.c mem.c \
+                            count-file-byte.c primitives.c byte-writer.c ir-to-c-u8-binary.c compile-u8-binary.c)
+$(SEED_C) $(ZEN_COMPILER_C): build/zen
+	./build/zen --emit=c $(zen_entry_source) $(if $(seed_interfaces),--interfaces $(seed_interfaces)) -o $@
 
-## faults: every fault the compiler declares must have a site that raises
-## it. Green here does NOT mean every diagnostic works — it means none is
-## silently absent. Any that are absent are written down in the script's
-## OWED ledger, so the debt can shrink and cannot quietly grow; the
-## ledger currently records ComptimeBudget, and a name in it that gains a
-## raise site is an error too, so it cannot drift back into fiction.
-##
-## A Zen gate — tests/gates/faults_reachable.zen; see `gate` above. It reads
-## the variant list off `std.parse`, where the python it replaced matched a
-## regex demanding a leading `|`: that missed the FIRST variant of every enum,
-## so `SemaFault.UndefinedName` and `GenFault.Unsupported` were exempt from
-## this check for its whole life. Proved by mutation -- delete every
-## construction of `UndefinedName` and the python stays green.
-faults: build
-	@mkdir -p build/gates
-	@$(call gate,faults_reachable)
-	@$(call nonempty,faults,$(ROOT) -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  build/gates/faults_reachable "$${files[@]}"
+build/zen-written-mask.c: $(EXAMPLES)/zen_tag_flags.z
+build/zen-written-equality.c: $(BOOTSTRAP_TESTS)/zen_byte_equals.z
+build/zen-written-less-zero.c: $(BOOTSTRAP_TESTS)/byte_less_zero.z
+build/zen-written-guard.c: $(BOOTSTRAP_TESTS)/zen_guarded_byte_equals.z
 
-## A GATE IS A ZEN PROGRAM. `$(call gate,name)` compiles
-## tests/gates/<name>.zen with ./zen and leaves the binary in build/gates/.
-## The compilation root is tests/gates, whose `std` is a SYMLINK to src/std:
-## a module path is COMPUTED (`<folder>/<folder>.zen`), never searched for, so
-## a program importing `std.lex` needs `std` under its own root and the
-## symlink is what puts it there without copying the tree.
-##
-## Gates are Zen programs, compiled with the compiler they check.
-gate = ./zen build tests/gates --entry $(1).zen --emit-c -o build/gates/$(1).c \
-	&& $(ZCC) $(CFLAGS) -c build/gates/$(1).c -o build/gates/$(1).o \
-	&& $(CC) build/gates/$(1).o -o build/gates/$(1)
+$(WRITTEN_C): build/emit-mask
+	./build/emit-mask < $(zen_entry_source) > $@.tmp
+	mv $@.tmp $@
 
-# THE ONE DOOR FOR "a gate over a file set must have files". Six targets
-# carried hand-copies of this assertion and the copies drifted (#799): a
-# find that matches nothing hands a gate zero inputs and reads exit 0,
-# which is this repo's recorded shape for a check that cannot fail --
-# "checked everything, clean" and "checked nothing" may not be the same
-# answer. Expands to a shell fragment that fills `files` from the find(1)
-# spelled verbatim by the second argument (paths, predicates, an optional
-# `| LC_ALL=C sort -z`) and exits 2 naming the gate if it matched nothing.
-# Semicolon-join it to the consumer ON THE SAME LINE so `files` stays in
-# one shell:
-##
-##     @$(call nonempty,cap,$(ROOT) -name '*.zen' -print0 | LC_ALL=C sort -z); \
-##       build/gates/line_cap "$${files[@]}"
-define nonempty
-files=(); while IFS= read -r -d '' file; do files+=("$$file"); done < <(find $(2)); test $${#files[@]} -gt 0 || { echo "$(1): found no .zen files — this gate is checking nothing" >&2; exit 2; }
-endef
+build/masks.zh: $(MODULES)/masks.z
+build/spans.zh: $(MODULES)/spans.z
+build/masks.zh build/spans.zh: build/zen
+	./build/zen --emit=zh $(zen_entry_source) -o $@
 
-## cap: a structural-review prompt. Long files print notes but do not fail:
-## line count finds candidates, while STYLE.md names the architectural smells
-## that decide whether a split is useful. No-input and read failures stay red,
-## because a review that inspected nothing is not a successful review.
-##
-## THE FILE LIST COMES FROM `find` AND NOT FROM THE GATE. `std.env.Fs` has no
-## listing, on purpose ("no open handle, seek, listing, or permission
-## surface"), so a gate over a file SET cannot compute its own inputs. Same
-## shape as `fmt` and `parse` below, and the same assertion for the same
-## reason: an empty list must not read as a clean report. `LC_ALL=C` because the
-## report is ordered by path and a locale-dependent order is a diff nobody
-## asked for.
-cap: build
-	@mkdir -p build/gates
-	@$(call gate,line_cap)
-	@$(call nonempty,cap,$(ROOT) -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  build/gates/line_cap "$${files[@]}"
+C_GENERATED_OBJECTS = $(addprefix $(OBJ)/,count-file-byte.o scoped-borrow.o ir-to-c-u8-binary.o mem.o \
+                                        parse-file.o compile-u8-binary.o) $(ZEN_COMPILER_OBJECTS) $(ZEN_RELINK_OBJECTS)
+C_CHECK_OBJECTS = $(addprefix $(OBJ)/,check-host-file.o check-host-parse.o emit-mask.o)
 
-## stdcheck: every standard-library module checks when a program imports it.
-## The test suites check only the modules their programs import, so a module
-## nothing imports can break under a language rule change and stay green;
-## std.net.url did. A Zen gate — tests/gates/std_modules.zen; see `gate`
-## above. It checks one module per program, importing one of the module's
-## own exports, and the checker covers every declaration of an imported
-## module, not only the names used.
-## The fixture library runs first and must report exactly
-## tests/gates/std_fixtures/expected (the gate's own lines and its exit
-## status), so a gate that stopped finding a broken module fails here before
-## it can pass the real tree.
-stdcheck: build
-	@mkdir -p build/gates/std_modules.d
-	@$(call gate,std_modules)
-	@$(call nonempty,stdcheck,tests/gates/std_fixtures/std -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  status=0; build/gates/std_modules ./zen tests/gates/std_fixtures build/gates/std_modules.d \
-	    "$${files[@]}" > build/gates/std_fixtures.out || status=$$?; \
-	  { grep '^std_modules:' build/gates/std_fixtures.out; echo "exit $$status"; } \
-	    | diff -u tests/gates/std_fixtures/expected - \
-	    || { cat build/gates/std_fixtures.out; echo 'stdcheck: the fixture library no longer reports as expected'; exit 1; }
-	@$(call nonempty,stdcheck,$(ROOT)/std -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  build/gates/std_modules ./zen $(ROOT) build/gates/std_modules.d "$${files[@]}"
+$(addprefix $(OBJ)/,count-file-byte.o scoped-borrow.o zen-compiler-emit_c.o ir-to-c-u8-binary.o parse-file.o): $(HOST)/zen_host_file.h
+$(OBJ)/compile-u8-binary.o $(OBJ)/parse-file.o $(OBJ)/zen-compiler-entry.o: $(HOST)/zen_host_parse.h
+$(OBJ)/mem.o: $(HOST)/zen_host_memory.h
+$(OBJ)/parser.o: src/parser.c src/tree_sitter/parser.h
+$(OBJ)/zen-compiler-entry.o: $(ZEN_COMPILER)/main.c $(ZEN_COMPILER)/main.hpp
+$(C_GENERATED_OBJECTS): $(OBJ)/%.o: build/%.c
+$(C_CHECK_OBJECTS): $(OBJ)/%.o: $(BOOTSTRAP_TESTS)/%.c
+$(C_GENERATED_OBJECTS) $(C_CHECK_OBJECTS) $(OBJ)/parser.o $(OBJ)/zen-compiler-entry.o: | $(OBJ)
+	$(C11) -I$(HOST) -c $(filter %.c,$^) -o $@
 
-## archcheck: backends consume gen_ir plus a Target, never the AST or sema.
-## docs/IR_ARCHITECTURE.md §3 is the rule; tests/gates/arch_boundary.zen says
-## how roles follow from paths and why taint is transitive inside src/gen.
-## Today's AST-driven gen_c is grandfathered edge by edge in
-## tests/gates/arch_boundary.allow, a ratchet: the list must match the tree
-## exactly and hold ARCH_GEN_C_CEILING edges, so it can shrink and cannot grow.
-## The fixture cases run first, so a gate that stopped detecting violations
-## fails here before it can pass the real tree.
-##
-## DO NOT RAISE THIS NUMBER. Lower it when an import migrates to gen_ir.
-## ONE-TIME EXCEPTION (user-approved 2026-09-29): the merge train raised the
-## ceiling from 306 for the gen_c edges that lang-gaps, cgen-opt, simd-u128,
-## constant-time and match-safety added; zen-tracker issue #49 ("archcheck
-## ratchet paydown") tracks migrating them to gen_ir and lowering it back.
-ARCH_GEN_C_CEILING := 0
-archcheck: build
-	@mkdir -p build/gates
-	@$(call gate,arch_boundary)
-	@tests/gates/arch_fixtures/run.sh build/gates/arch_boundary
-	@$(call nonempty,archcheck,$(ROOT)/gen -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  build/gates/arch_boundary $(ROOT) tests/gates/arch_boundary.allow $(ARCH_GEN_C_CEILING) "$${files[@]}"
-
-## dupcomments: no comment block may sit immediately above a copy of itself.
-## A merge or a bad paste leaves that behind and it survives review, because
-## a reader who has already read the paragraph does not notice reading it
-## again — gen_c_inline.zen held twelve such pairs and gen_c_settle.zen six.
-## ADJACENT only: the same explanation above two sibling helpers is somebody's
-## judgement about where a reader needs it, and this gate does not overrule it.
-## A Zen gate — tests/gates/dup_comments.zen; see `gate` above.
-dupcomments: build
-	@mkdir -p build/gates
-	@$(call gate,dup_comments)
-	@$(call nonempty,dupcomments,$(ROOT) -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  build/gates/dup_comments "$${files[@]}"
-
-## lextile: the tokens tile the file, and every line:col in them is right.
-##
-## THE ONE PROPERTY NOTHING ELSE CHECKS. `make fmt` proves the formatter
-## reprints a file, but the formatter reads the TEXT a span slices — so a span
-## whose line:col is wrong reprints perfectly and points the editor's squiggle
-## at the wrong character. Positions were unmeasured in this tree until this
-## gate: 664 files, both ends of every token, against a second walk over the
-## bytes that shares no line with lex_cursor.zen.
-##
-## It also proves the token stream RECONSTRUCTS the file: tokens in order,
-## never overlapping, nothing but whitespace between two of them, and the last
-## one ending at the last byte. A dropped byte has nowhere to hide.
-##
-## must-fail/ and tests/parse/errors are excluded for the reason `parse`
-## excludes them: those files exist NOT to lex, and their faults are the
-## must-fail suite's assertion, not this one's.
-##
-## Proved non-vacuous by mutation — stop `bump` counting the newline and the
-## position check goes red on the first file with two lines in it.
-## A Zen gate — tests/gates/lex_tiling.zen; see `gate` above.
-lextile: build
-	@mkdir -p build/gates
-	@$(call gate,lex_tiling)
-	@$(call nonempty,lextile,$(ROOT) example tests/corpus tests/gates -name '*.zen' -print0 | LC_ALL=C sort -z); \
-	  files+=(build.zen); \
-	  build/gates/lex_tiling "$${files[@]}"
-
-## parse: every .zen the tree claims is valid must parse, and every
-## tests/parse/errors fixture must fail to parse. cheap, and example/ is also
-## compiled by `tests/run.py`. must-fail/ is excluded because the compiler's
-## rejection -- not tree-sitter's -- is what those tests assert.
-##
-## THE FILE COUNT IS ASSERTED. A find that matches nothing leaves xargs
-## with no work and exits 0, which is this repo's own recorded shape for
-## a gate that cannot fail; one renamed directory would have retired
-## this check in silence.
-##
-## `-l`/`--lang-name` ARE MANDATORY. The CLI otherwise resolves the
-## language through ~/.cache/tree-sitter/lib/<name>.so, a cache keyed by
-## language NAME and shared with every other checkout of this grammar on
-## the box -- so a parse gate could execute whichever tree regenerated
-## last rather than the one being gated (that divergence is exactly how
-## the #770 ruling was briefly "disproven"). `-l` names THIS tree's
-## zen.so and bypasses the cache; `--lang-name zen` tells the CLI which
-## symbol to load from it.
-parse: grammar
-	@$(call nonempty,parse,$(ROOT) example tests/corpus -name '*.zen' -print0); \
-	  files+=(build.zen); \
-	  cd grammar && $(TREE_SITTER) parse --quiet --stat -l "$$(pwd)/zen.so" --lang-name zen "$${files[@]/#/../}"
-	@$(call nonempty,parse-errors,tests/parse/errors -name '*.zen' -print0); \
-	  cd grammar; \
-	  set +e; report="$$($(TREE_SITTER) parse --quiet --stat -l "$$(pwd)/zen.so" --lang-name zen "$${files[@]/#/../}" 2>&1)"; rc=$$?; set -e; \
-	  printf '%s\n' "$$report"; \
-	  test $$rc -eq 1; \
-	  grep -Fq "Total parses: $${#files[@]}; successful parses: 0; failed parses: $${#files[@]};" <<<"$$report"
-
-## lint: every test conforms to the format in docs/TESTING.md.
-##
-## Pure Python over the test tree, about one second.
-lint:
-	$(PY) tests/lint.py
-
-## determinism: five checks that gen_c is a pure function of input
-determinism: build
-	ZEN=./zen tests/determinism/check.sh
-
-## grammar: regenerate the parser and build the shared object cst.py loads.
-## --abi 14 is not optional: the CLI defaults to 15, and py-tree-sitter
-## rejects anything above 14 with "Incompatible Language version".
-grammar: grammar/zen.so
-
-grammar/zen.so: grammar/grammar.js grammar/tree-sitter.json
-	cd grammar && $(TREE_SITTER) generate --abi 14
-	@mkdir -p build/obj
-	$(ZCC) -fPIC -I grammar/src -c grammar/src/parser.c -o build/obj/grammar-parser.o
-	$(CC) -shared -o grammar/zen.so build/obj/grammar-parser.o
-
-## fmt: the whole tree must already be formatted.
-##
-## `find`, and not a directory argument, because `zen fmt` takes FILES.
-## std.env.Fs has no listing on purpose, and unlike a build a format
-## cannot compute its own file set from an entry's imports: a file
-## nobody imports still has to be formatted. Same shape as `parse`
-## above, for the same reason. This said `--check src example tests`,
-## which named three directories at a command that has never been able
-## to open one.
-##
-## THREE EXCLUSIONS, and each is a suite whose BYTES are the test.
-## must-fail/ and tests/parse/ exist to not parse, and a formatter
-## refuses a file it cannot parse. tests/corpus/lex/ carries a BOM, a
-## CRLF, a missing final newline and trailing whitespace on purpose --
-## formatting those files would delete the seven tests in them.
-##
-## `tests/gates` IS IN THE LIST because the gates are Zen programs now and
-## a gate nothing formats drifts like any other file -- all three landed
-## unformatted the day they were written. `find` does not follow symlinks,
-## so `tests/gates/std` (the symlink `gate` compiles against) contributes
-## nothing here and src/std is not counted twice.
-##
-## THE FILE COUNT IS ASSERTED, for the reason `parse` gives above, and
-## more sharply here: this recipe used to end `xargs --no-run-if-empty`,
-## which is an instruction to do nothing and succeed when the find comes
-## up empty.
-fmt: build
-	@$(call nonempty,fmt,$(ROOT) example tests/corpus tests/gates -name '*.zen' \
-	  -not -path 'tests/corpus/lex/*' -print0); \
-	  files+=(build.zen); \
-	  ./zen fmt --check "$${files[@]}"
-
-## asan: the compiler under AddressSanitizer + LeakSanitizer, built as
-## zen-asan (./zen is never clobbered), running one representative compile.
-## The deliberate argv-rows allocation is suppressed BY NAME in
-## tests/bench/lsan.supp -- widen that file and real leaks go quiet.
-asan: seed/zen.c
-	@mkdir -p build/obj
-	$(ZCC) -std=c99 -O1 -g -fsanitize=address,leak -c seed/zen.c -o build/obj/seed-asan.o
-	$(CC) -fsanitize=address,leak build/obj/seed-asan.o -o zen-asan
-	tests/bench/asan.sh ./zen-asan
-
-## ubsan: the compiler under UndefinedBehaviorSanitizer. A signed-overflow
-## canary must report before a clean representative compile can pass.
-ubsan: seed/zen.c
-	@mkdir -p build/obj
-	$(ZCC) -std=c99 -O1 -g -fno-omit-frame-pointer -fsanitize=undefined -fno-sanitize-recover=undefined -c seed/zen.c -o build/obj/seed-ubsan.o
-	$(CC) -fsanitize=undefined -fno-sanitize-recover=undefined build/obj/seed-ubsan.o -o zen-ubsan
-	tests/bench/ubsan.sh ./zen-ubsan
-
-## leak: valgrind's answer to the same question. definite leaks only --
-## still-reachable memory is where the deliberate argv rows land, and
-## reporting them would fail every run on a known-non-bug.
-leak: profile
-	tests/bench/leak.sh ./zen-fp
-
-## profile: build.zen produces an isolated compiler with native debug frames.
-profile: export CC := $(CC)
-profile: export CFLAGS := $(PROFILE_CFLAGS)
-profile: export ZEN_BUILD_OUTPUT := zen-fp
-profile: export ZEN_BUILD_DIR := build/profile
-profile: export ZEN_SYMBOL_MAP := build/zen.symbols.tsv
-profile: $(BOOTSTRAP_ZEN)
-	$(BOOTSTRAP_ZEN) build .
-
-## clean: remove all build products, generated compiler outputs, and test outputs.
-clean:
-	rm -f zen zen-new zen-asan zen-ubsan zen-fp grammar/zen.so
-	rm -rf build/ tests/bench/out/
-
-## clean-obj: remove compiler objects while preserving reports and review data.
-clean-obj:
-	rm -rf build/obj build/dev/obj build/bootstrap/obj
-	rm -f grammar/zen.so
-
-## clean-reports: remove generated test, profile, review, and source-health reports.
-clean-reports:
-	rm -rf build/test-results build/test-failures build/profiles build/review build/reviews build/source_health
-	rm -rf build/*.log build/*.json build/*.tsv
-
-## clean-all: remove the complete local build workspace and generated executables.
-clean-all: clean
-
-help:
-	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/^## //'
-
-.PHONY: actorcheck actorseedcheck tracecheck
-actorcheck: build
-	$(PY) tests/quality/page_allocation.py --zen ./zen
-	$(PY) tests/run.py --zen ./zen --cc "$(CC)" --jobs "$(TEST_J)" --no-result-cache --filter actor/
-
-## actorseedcheck: the actor corpus again on the seeded schedule of each of
-## ACTOR_SEEDS (docs/ACTOR_RUNTIME.md), so a test whose output depends on one
-## interleaving fails here. A test's own .env still overrides the seed.
-ACTOR_SEEDS ?= 1 2 3
-actorseedcheck: build
-	@set -e; for seed in $(ACTOR_SEEDS); do \
-	  echo "ZEN_ACTOR_SEED=$$seed"; \
-	  ZEN_ACTOR_SEED=$$seed $(PY) tests/run.py --zen ./zen --cc "$(CC)" --jobs "$(TEST_J)" \
-	    --no-result-cache --filter actor/; \
-	done
-
-tracecheck: build
-	$(PY) tests/library/trace/run.py --zen ./zen
+$(OBJ)/zen-host-parse.o: host_cflags = $(TREE_SITTER_CFLAGS)
+$(OBJ)/zen-host-parse.o: $(HOST)/tree_sitter_error.hpp
+$(addprefix $(OBJ)/zen-host-,file.o memory.o parse.o): $(OBJ)/zen-host-%.o: $(HOST)/zen_host_%.cpp $(HOST)/zen_host_%.h | $(OBJ)
+	$(CXX17) $(host_cflags) -c $< -o $@

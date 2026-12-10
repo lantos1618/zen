@@ -1,0 +1,32 @@
+alloc_aligned: (size: usize, align: usize, min_align: usize) Res<OwnedPtr<u8>>
+free_aligned: (address: OwnedPtr<u8>) ()
+
+ffi.bind(alloc_aligned, .Posix, c.symbol("zen_host_memory.h", "zen_host_alloc_aligned"))
+ffi.bind(free_aligned, .Posix, c.symbol("zen_host_memory.h", "zen_host_free_aligned"))
+
+system_allocator = () SystemAllocator {
+    SystemAllocator(min_alignment: 1)
+}
+
+empty_block = (align: usize) Res<Block> {
+    (align == 0) ? Res.None()
+    ((align & (align - 1)) != 0) ? Res.None()
+    Res.Some(Block(address: Res.None(), size: 0))
+}
+
+SystemAllocator.impl(Allocator, {
+    allocate = (self: MutPtr<SystemAllocator>, layout: Layout) Res<Block> {
+        (layout.size == 0) ? empty_block(layout.align)
+        alloc_aligned(layout.size, layout.align, self.min_alignment) ? .Some(address) =>
+            Res.Some(Block(address: Res.Some(address), size: layout.size))
+        Res.None()
+    }
+})
+
+Block.impl(Releasable, {
+    release = (self: Block) () {
+        self.address ? .Some(address) => free_aligned(address)
+        ()
+    }
+})
+

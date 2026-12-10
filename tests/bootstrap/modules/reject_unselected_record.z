@@ -1,0 +1,3 @@
+{make_span} = spans
+
+probe* = (begin: usize, end: usize) Span { make_span(begin, end) }

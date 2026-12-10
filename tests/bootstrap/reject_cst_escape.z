@@ -1,0 +1,20 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+Cst = { rows: Slice<u8> }
+
+free_aligned: (address: OwnedPtr<u8>) ()
+ffi.bind(free_aligned, .Posix, c.symbol("zen_host_memory.h", "zen_host_free_aligned"))
+
+release_block = (block: Block) () {
+    block.address ? .Some(address) => free_aligned(address)
+    ()
+}
+
+block_rows = (block: Ptr<Block>) Slice<u8> {
+    block.address.slice_unchecked(block.size)
+}
+
+escape_cst* = (owner: Block) Cst {
+    tree = Cst(rows: block_rows(owner));
+    release_block(owner);
+    tree
+}

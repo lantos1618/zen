@@ -1,0 +1,15 @@
+{CompileError} = diagnostic
+{CstList, Span} = syntax
+{ImplSource} = impls
+
+SpecializationParameter* = { name*: Span, trait*: Span }
+ArgumentSource* = | Header | Interface | Local
+Specialization* = {
+    record*: Span, parameter*: Span, trait*: Span, argument*: Span,
+    imported*: bool, argument_source*: ArgumentSource,
+}
+
+no_specialization*: () Specialization
+select_specialization*: (header: Ptr<ImplSource>) Res<Specialization, CompileError>
+read_specialization_parameter*: (cst: Slice<u8>, declaration: usize) Res<SpecializationParameter>
+read_specialization_parameters*: (parameters: Ptr<CstList>) Res<SpecializationParameter>

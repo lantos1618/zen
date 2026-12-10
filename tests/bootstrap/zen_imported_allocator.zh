@@ -1,0 +1,14 @@
+LimitedAllocator* = { max_size*: usize, backing*: SystemAllocator }
+
+LimitedAllocator.impl(Allocator, {
+    allocate*: (self: MutPtr<LimitedAllocator>, layout: Layout) Res<Block>
+})
+
+make_limited_vec*: (max_size: usize, backing: SystemAllocator) DynVec<LimitedAllocator>
+limited_vec_capacity*: (vec: Ptr<DynVec<LimitedAllocator>>) usize
+limited_vec_reserve*: (vec: DynVec<LimitedAllocator>, capacity: usize) Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>>
+limited_vec_push*: (vec: DynVec<LimitedAllocator>, byte: u8) Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>>
+limited_vec_reserve_then_push*: (vec: DynVec<LimitedAllocator>, capacity: usize, fd: usize, byte: u8) Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>>
+limited_vec_append*: (vec: MutPtr<DynVec<LimitedAllocator>>, bytes: Slice<u8>) Res<AppendError>
+limited_vec_recover*: (result: Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>>) DynVec<LimitedAllocator>
+limited_vec_release*: (vec: DynVec<LimitedAllocator>) ()

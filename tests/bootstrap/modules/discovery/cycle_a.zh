@@ -1,0 +1,2 @@
+{CycleB} = cycle_b
+CycleA* = { value*: CycleB }

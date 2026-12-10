@@ -1,0 +1,30 @@
+{SpecializationParameter} = generics
+{Cst, CstNodeId, Span} = syntax
+{NamedTypeApplication} = type_syntax
+
+NestedTypeApplication* = { name*: Span, argument*: NamedTypeApplication }
+RecordFieldAnnotation* = | Absent | Named | Applied: NamedTypeApplication | Nested: NestedTypeApplication | Other
+RecordFieldKind* = | Field | Variant | Invalid: Span
+RecordFieldAst* = {
+    name*: Span, annotation*: RecordFieldAnnotation, type_span*: Span, kind*: RecordFieldKind,
+    exported*: bool, writable*: bool,
+}
+RecordFieldReader* = { tree: Cst, cursor:: CstNodeId }
+
+RecordFieldReader.impl({
+    advance*: (self: MutPtr<RecordFieldReader>) bool
+    read*: (self: Ptr<RecordFieldReader>) RecordFieldAst
+})
+
+RecordSpecialization* = | Unsupported | Parameter: SpecializationParameter
+RecordDeclarationAst* = {
+    name*: Span, span*: Span, declarator*: Span, exported*: bool,
+    generic*: bool, parameter*: Span, specialization*: RecordSpecialization,
+    field_count*: usize, fields: RecordFieldReader,
+}
+
+read_record_declaration*: (tree: Ptr<Cst>, node: CstNodeId) RecordDeclarationAst
+
+RecordDeclarationAst.impl({
+    read_fields*: (self: Ptr<RecordDeclarationAst>) RecordFieldReader
+})

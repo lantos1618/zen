@@ -1,0 +1,604 @@
+{no_type} = primitives
+{NamedTypeApplication, read_named_type_application} = type_syntax
+{DiagnosticCode, error_at, header_error_at, source_error_at} = diagnostic
+{ImplSource} = impls
+{ArgumentSource, Specialization, SpecializationParameter, read_specialization_parameter} = generics
+{ImportRow, catalog_module_of, catalog_record_selected, catalog_type_visible, find_import, find_interface_public, has_interface_catalog, import_error,
+ is_record_node, is_trait_node, next_top_level,
+ record_member_name, resolve_catalog_module, resolve_import_export} = imports
+{SignatureRows, append_constant_group, append_signature, catalog_entry_registered,
+ catalog_function_origin, discard_signatures, empty_parameters, function_rows,
+ is_constant_group, is_variant_declaration} = signature_entries
+{TypeDeclarationLookup, catalog_bound_error, collect_catalog_declaration_types, find_type_declaration,
+ interface_record_type, is_generic_header_record, matches_specialization_parameter,
+ record_is_applied, selected_template_record} = signature_records
+{DeclarationOrigin, Parameters, declaration_source, find_nominal_type, lookup_signature, SignatureLookup,
+ interface_record_origin, is_interface_template, is_nominal_signature, storage_value_type} = signature_table
+{ParameterMode, argument_spelling, collect_parameters, method_receiver_matches, parameter_declaration,
+ resolved_result_type, template_argument_type, template_spelling} = signature_types
+{Cst, CstField, CstKind, CstLayout, CstNodeId, child, child_list, cst_view, empty_span, is_kind, next_child,
+ same_name, same_name_in, span_at, type_name_is} = syntax
+
+specialized_argument = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) Span {
+    (signature.generic != 0) ? signatures.specialization().argument
+    empty_span()
+}
+
+matches_constructor_argument = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, source: Slice<u8>,
+                                argument: Span, in_template: bool) bool {
+    selected = is_interface_template(signature) ?
+        | true => signatures.specialization().argument
+        | false => specialized_argument(signatures, signature);
+    (selected.end == 0) ? false
+    sources = signatures.sources();
+    binding = signatures.specialization();
+    same_name_in(source, argument, argument_spelling(sources, binding), selected) ? true
+    in_template && same_name_in(source, argument, template_spelling(sources, binding), binding.parameter)
+}
+
+ImportScope = { caller: ImplSource, unit: RecordUnit, from_header: bool, pass: ImportPass }
+
+collect_catalog_imports = (storage: SignatureBuilder, sources: ModuleSources, pass: ImportPass) Res<SignatureBuilder, CompileError> {
+    unit = RecordUnit(sources: sources, origin: catalog_origin(pass));
+    header = ImportScope(caller: sources.header, unit: unit, from_header: true, pass: pass);
+    local = ImportScope(caller: sources.local, unit: unit, from_header: false, pass: pass);
+    collect_catalog_scope(storage, header, CstLayout.row_width) ?
+        | .Ok(updated) => collect_catalog_scope(updated, local, CstLayout.row_width)
+        | .Err(error) => Res.Err(error)
+}
+
+catalog_origin = (pass: ImportPass) DeclarationOrigin {
+    pass ? | .Types => DeclarationOrigin.InterfaceDependency() | _ => DeclarationOrigin.InterfaceConstant()
+}
+
+collect_catalog_scope = (storage: SignatureBuilder, scope: Ptr<ImportScope>, start: usize) Res<SignatureBuilder, CompileError> {
+    caller = scope.caller;
+    cst = caller.cst;
+    declaration = find_import(cst, start);
+    (declaration == cst.len()) ? Res.Ok(storage)
+    interface = scope.unit.sources.interface;
+    resolve_catalog_module(caller, interface, declaration, scope.from_header) ?
+        | .Ok(marker) => collect_catalog_exports(storage, scope, declaration, next_top_level(interface.cst, marker.index))
+        | .Err(error) => discard_signatures(storage, error)
+}
+
+collect_catalog_exports = (storage: SignatureBuilder, scope: Ptr<ImportScope>, declaration: usize,
+                           first: usize) Res<SignatureBuilder, CompileError> {
+    cst = scope.caller.cst;
+    collect_selected_imports(storage, scope, declaration, cst.child(declaration, CstField.name), first) ?
+        | .Ok(updated) => collect_catalog_scope(updated, scope, next_top_level(cst, declaration))
+        | .Err(error) => Res.Err(error)
+}
+
+collect_selected_imports = (storage: SignatureBuilder, scope: Ptr<ImportScope>, declaration: usize,
+                            selected: usize, first: usize) Res<SignatureBuilder, CompileError> {
+    caller = scope.caller;
+    cst = caller.cst;
+    (selected == cst.len()) ? Res.Ok(storage)
+    interface = scope.unit.sources.interface;
+    resolve_import_export(caller, interface, declaration, selected, first, scope.from_header) ?
+        | .Ok(row) => continue_imports(register_import(storage, scope, selected, row.index), scope, declaration, selected, first)
+        | .Err(error) => discard_signatures(storage, error)
+}
+
+continue_imports = (registered: Res<SignatureBuilder, CompileError>, scope: Ptr<ImportScope>, declaration: usize,
+                    selected: usize, first: usize) Res<SignatureBuilder, CompileError> {
+    cst = scope.caller.cst;
+    next = cst.next_child(declaration, selected + CstLayout.row_width, CstField.name);
+    registered ?
+        | .Ok(updated) => collect_selected_imports(updated, scope, declaration, next, first)
+        | .Err(error) => Res.Err(error)
+}
+
+register_import = (storage: SignatureBuilder, scope: Ptr<ImportScope>, selected: usize,
+                   row: usize) Res<SignatureBuilder, CompileError> {
+    unit = scope.unit;
+    scope.pass ?
+        | .Constants => register_import_constant(storage, unit, row)
+        | .Types => collect_catalog_declaration_types(storage, unit, row)
+        | .Functions => register_catalog_function(storage, scope, selected, row)
+}
+
+register_import_constant = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    is_constant_group(unit.file().cst, row) ? append_constant_group(storage, unit, row)
+    Res.Ok(storage)
+}
+
+register_catalog_function = (storage: SignatureBuilder, scope: Ptr<ImportScope>,
+                             selected: usize, row: usize) Res<SignatureBuilder, CompileError> {
+    unit = scope.unit;
+    cst = unit.file().cst;
+    function = cst.child(row, CstField.value);
+    structure = cst.is_kind(row, CstKind.declaration) && cst.is_kind(function, CstKind.record);
+    (structure || is_constant_group(cst, row) || is_variant_declaration(cst, row)) ? Res.Ok(storage)
+    caller = scope.caller;
+    name = caller.cst.span_at(caller.cst.child(selected, CstField.name));
+    cst.is_kind(function, CstKind.function) && cst.child(function, CstField.type_parameters) != cst.len() ? Res.Ok(storage)
+    !(cst.is_kind(function, CstKind.signature) && cst.child(function, CstField.type_parameters) == cst.len()) ?
+        discard_signatures(storage, import_error(scope.from_header, DiagnosticCode.UnsupportedSyntax(), name))
+    lookup_signature(storage, unit.sources, caller.text, name, SignatureLookup.Unqualified()) ? .Some(_) =>
+        discard_signatures(storage, import_error(scope.from_header, DiagnosticCode.DuplicateImport(), name))
+    append_catalog_function(storage, unit, row, DeclarationOrigin.InterfaceFunction(),
+        import_error(scope.from_header, DiagnosticCode.UnsupportedHeaderSignature(), name))
+}
+
+append_catalog_function = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                           origin: DeclarationOrigin, unsupported: CompileError) Res<SignatureBuilder, CompileError> {
+    append_imported_callable(storage, unit, row,
+        CallableImport(origin: origin, mode: ParameterMode.Catalog(), owner: no_type(),
+            diagnostic: CallableDiagnostic.Selection(unsupported)))
+}
+
+catalog_parameter_error = (imported: CompileError, checked: CompileError) CompileError {
+    checked.code ?
+        | .AllocationFailed =>
+            source_error_at(checked.code, imported.source, Span(begin: imported.begin, end: imported.end))
+        | _ => imported
+}
+
+collect_requested_template = (storage: SignatureBuilder, header: Ptr<RecordUnit>,
+                              imported: Ptr<RecordUnit>) Res<SignatureBuilder, CompileError> {
+    collect_templates(storage, header, header.file().cst.child(0, CstField.any)) ?
+        | .Ok(registered) => begin_imported_templates(registered, imported, imported.file().cst.child(0, CstField.any))
+        | .Err(error) => Res.Err(error)
+}
+
+template_receiver_application = (unit: Ptr<RecordUnit>, parameter: usize) Res<NamedTypeApplication> {
+    file = unit.file();
+    cst = file.cst;
+    annotation = cst.child(parameter, CstField.type);
+    outer = cst.span_at(cst.child(annotation, CstField.name));
+    (file.text.type_name_is(outer, "Ptr") || file.text.type_name_is(outer, "MutPtr")) ?
+        read_named_type_application(cst, cst.child(cst.child(annotation, CstField.arguments), CstField.any))
+    read_named_type_application(cst, annotation)
+}
+
+calls_in = (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, name: Span, start: usize,
+                    end: usize, member: bool, foreign: bool) bool {
+    cst = caller.cst;
+    row ::= start;
+    while(row < cst.len() && cst.span_at(row).begin < end, {
+        cst.is_kind(row, CstKind.call) && call_matches(caller, interface, name, row, member, foreign) ? true
+        row = row + CstLayout.row_width;
+    });
+    false
+}
+
+call_matches = (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, name: Span,
+                        call: usize, member: bool, foreign: bool) bool {
+    cst = caller.cst;
+    callee = cst.child(call, CstField.callee);
+    expected = member ? | true => CstKind.member | false => CstKind.identifier;
+    !cst.is_kind(callee, expected) ? false
+    name_row = member ? | true => cst.child(callee, CstField.property) | false => callee;
+    use = cst.span_at(name_row);
+    same_name_in(caller.text, use, interface.text, name) &&
+        (member || !foreign || catalog_type_visible(interface, name, use))
+}
+
+called_from_template = (storage: Ptr<SignatureBuilder>, interface: Ptr<ImplSource>, name: Span,
+                                member: bool) bool {
+    index :: usize = 0;
+    while(index < storage.len(), {
+        signature = storage.at(index);
+        is_interface_template(signature) && template_body_calls(interface, name, signature.body, member) ? true
+        index = index + 1;
+    });
+    false
+}
+
+template_body_calls = (interface: Ptr<ImplSource>, name: Span, body: usize, member: bool) bool {
+    end = interface.cst.span_at(body).end;
+    calls_in(interface, interface, name, body, end, member, true)
+}
+
+requested_catalog_template = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, row: usize,
+                              member: bool, family: usize) bool {
+    file = unit.file();
+    name = file.cst.span_at(record_member_name(file.cst, row));
+    local = unit.sources.local;
+    interface = unit.sources.interface;
+    declared = file.cst.child(row, CstField.name);
+    exported = file.cst.child(declared, CstField.export_marker) != file.cst.len();
+    visible = member ?
+        | true => exported && catalog_record_selected(unit.sources, family, file.cst.span_at(record_member_name(file.cst, family)))
+        | false => catalog_record_selected(unit.sources, row, name);
+    visible &&
+        calls_in(local, interface, name, CstLayout.row_width, local.text.len(), member, false) ? true
+    called_from_template(storage, interface, name, member) ||
+        (member && called_from_template(storage, interface, name, false))
+}
+
+catalog_call_target = (signatures: Ptr<SignatureTable>, source: Slice<u8>, name: Span,
+                       argument: TypeId, hint: TypeId, foreign: bool) Res<FunctionId> {
+    sources = signatures.sources();
+    !has_interface_catalog(sources.interface.cst) ? Res.None()
+    index :: usize = 0;
+    while(index < signatures.len(), {
+        entry = signatures.at(index);
+        catalog_callable_matches(sources, source, name, entry, argument, hint, foreign) ? Res.Some(FunctionId(index: index))
+        index = index + 1;
+    });
+    Res.None()
+}
+
+catalog_callable_matches = (sources: ModuleSources, source: Slice<u8>, name: Span, entry: CheckedSignature,
+                            argument: TypeId, hint: TypeId, foreign: bool) bool {
+    (entry.result_type.index == 0 || (entry.method_owner.index != 0 && (!foreign || argument.index == 0))) ? false
+    !(interface_record_origin(entry.origin) || catalog_function_origin(entry.origin)) ? false
+    interface = sources.interface;
+    !same_name_in(source, name, interface.text, entry.name) ? false
+    applied = entry.argument_type.index != 0;
+    (argument.index != 0 && entry.argument_type.index != argument.index) ? false
+    (argument.index == 0 && applied && (hint.index == 0 || hint.index != entry.result_type.index)) ? false
+    foreign ? catalog_type_visible(interface, entry.name, name)
+    !applied ? false
+    row = catalog_export_row(interface, entry.name);
+    (row != interface.cst.len()) && catalog_record_selected(sources, row, entry.name)
+}
+
+catalog_export_row = (interface: Ptr<ImplSource>, name: Span) usize {
+    cst = interface.cst;
+    definition = next_top_level(cst, catalog_module_of(cst, name));
+    find_interface_public(interface.text, name, interface.text, cst, definition)
+}
+
+catalog_method_visible = (signatures: Ptr<SignatureTable>, method: CheckedSignature, use: Span, foreign: bool) bool {
+    method.argument_type.index == 0 ? true
+    interface = signatures.sources().interface;
+    foreign && catalog_module_of(interface.cst, method.name) == catalog_module_of(interface.cst, use) ? true
+    row = catalog_export_row(interface, method.name);
+    row != interface.cst.len() && interface.cst.span_at(record_member_name(interface.cst, row)).begin == method.name.begin
+}
+
+catalog_argument_type = (signatures: Ptr<SignatureTable>, source: Slice<u8>, name: Span, foreign: bool) TypeId {
+    interface = signatures.sources().interface;
+    index :: usize = 0;
+    while(index < signatures.len(), {
+        entry = signatures.at(index);
+        entry.argument_type.index == 0 && is_nominal_signature(entry) &&
+            same_name_in(source, name, declaration_source(signatures, entry), entry.name) &&
+            visible_argument_type(interface, entry, name, foreign) ? entry.result_type
+        index = index + 1;
+    });
+    no_type()
+}
+
+visible_argument_type = (interface: Ptr<ImplSource>, entry: CheckedSignature, name: Span, foreign: bool) bool {
+    foreign ? interface_record_origin(entry.origin) && catalog_type_visible(interface, entry.name, name)
+    entry.origin ? | .InterfaceDependency => false | _ => true
+}
+
+collect_catalog_callable = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    cst = unit.file().cst;
+    function = cst.child(row, CstField.value);
+    cst.is_kind(function, CstKind.function) ? collect_catalog_generic(storage, unit, row, function)
+    !cst.is_kind(function, CstKind.signature) ? Res.Ok(storage)
+    name = cst.span_at(record_member_name(cst, row));
+    (catalog_entry_registered(storage, name, no_type(), no_type()) || !called_from_template(storage, unit.sources.interface, name, false)) ?
+        Res.Ok(storage)
+    append_catalog_function(storage, unit, row, DeclarationOrigin.InterfaceSupport(),
+        error_at(DiagnosticCode.UnsupportedHeaderSignature(), name))
+}
+
+collect_catalog_generic = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                           function: usize) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    cst = file.cst;
+    first = cst.child(cst.child(function, CstField.parameters), CstField.any);
+    receiver = file.text.type_name_is(cst.span_at(cst.child(first, CstField.name)), "self");
+    applied = receiver ?
+        | true => template_receiver_application(unit, first)
+        | false => read_named_type_application(cst, cst.child(function, CstField.result));
+    applied ? .Some(application) =>
+        specialize_catalog_family(storage, unit, row, application, receiver)
+    Res.Ok(storage)
+}
+
+specialize_catalog_family = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                             application: NamedTypeApplication, receiver: bool) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    tree = cst_view(file.cst);
+    find_type_declaration(unit, tree, file.text, application.name, tree.child(tree.root(), CstField.any),
+        TypeDeclarationLookup.ImportedNominal()) ? .Some(family) =>
+        specialize_catalog_record(storage, unit, row, application, receiver, family.offset)
+    Res.Ok(storage)
+}
+
+specialize_catalog_record = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                             application: NamedTypeApplication, receiver: bool, family: usize) Res<SignatureBuilder, CompileError> {
+    !requested_catalog_template(storage, unit, row, receiver, family) ? Res.Ok(storage)
+    cst = unit.file().cst;
+    read_specialization_parameter(cst, cst.child(row, CstField.value)) ? .Some(parameter) =>
+        specialize_matching_family(storage, unit, row, cst.span_at(record_member_name(cst, family)), application.argument,
+                                   parameter, receiver)
+    Res.Ok(storage)
+}
+
+specialize_matching_family = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize, family: Span, argument: Span,
+                             parameter: SpecializationParameter, receiver: bool) Res<SignatureBuilder, CompileError> {
+    !same_name(unit.file().text, argument, parameter.name) ? Res.Ok(storage)
+    specialize_catalog_instances(storage, unit, row, family, parameter, receiver, 0)
+}
+
+specialize_catalog_instances = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                                family: Span, parameter: SpecializationParameter,
+                                receiver: bool, index: usize) Res<SignatureBuilder, CompileError> {
+    (index == storage.len()) ? Res.Ok(storage)
+    record = storage.at(index);
+    !(interface_record_origin(record.origin) && record.name.begin == family.begin && record.argument_type.index != 0) ?
+        specialize_catalog_instances(storage, unit, row, family, parameter, receiver, index + 1)
+    instantiate_catalog_template(storage, unit, row, record, parameter, receiver) ?
+        | .Ok(updated) => specialize_catalog_instances(updated, unit, row, family, parameter, receiver, index + 1)
+        | .Err(error) => Res.Err(error)
+}
+
+instantiate_catalog_template = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                               record: CheckedSignature, parameter: SpecializationParameter,
+                               receiver: bool) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    name = file.cst.span_at(record_member_name(file.cst, row));
+    owner = receiver ? | true => record.result_type | false => no_type();
+    catalog_entry_registered(storage, name, record.argument_type, owner) ? Res.Ok(storage)
+    find_nominal_type(storage, record.argument_type) ? .Some(argument) =>
+        append_catalog_template(storage, unit, row, record, parameter, argument)
+    discard_signatures(storage, error_at(DiagnosticCode.MissingSpecialization(), name))
+}
+
+append_catalog_template = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                           record: CheckedSignature, parameter: SpecializationParameter,
+                           argument: CheckedSignature) Res<SignatureBuilder, CompileError> {
+    catalog_bound_error(unit, argument, parameter.trait) ? .Some(error) => discard_signatures(storage, error)
+    previous = storage.specialization();
+    binding = Specialization(record: record.name, parameter: parameter.name, trait: parameter.trait,
+        argument: argument.name, imported: true, argument_source: record_argument_source(argument));
+    builder ::= storage;
+    builder.set_specialization(binding);
+    updated ::= append_instantiated_template(builder, unit, row).try();
+    updated.set_specialization(previous);
+    Res.Ok(updated)
+}
+
+record_argument_source = (argument: CheckedSignature) ArgumentSource {
+    interface_record_origin(argument.origin) ? ArgumentSource.Interface()
+    argument.origin ?
+        | .Implementation => ArgumentSource.Local()
+        | _ => ArgumentSource.Header()
+}
+
+begin_imported_templates = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, first: usize) Res<SignatureBuilder, CompileError> {
+    count = storage.len();
+    collect_imported_templates(storage, imported, first, count)
+}
+
+collect_imported_templates = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, row: usize,
+                              count: usize) Res<SignatureBuilder, CompileError> {
+    cst = imported.file().cst;
+    (row == cst.len()) ? finish_imported_templates(storage, imported, count)
+    next = next_top_level(cst, row);
+    updated = collect_catalog_callable(storage, imported, row).try();
+    collect_imported_templates(updated, imported, next, count)
+}
+
+finish_imported_templates = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, count: usize) Res<SignatureBuilder, CompileError> {
+    first = imported.file().cst.child(0, CstField.any);
+    (storage.len() != count) ? begin_imported_templates(storage, imported, first)
+    collect_imported_impls(storage, imported, first)
+}
+
+CallableDiagnostic = | Declaration | Selection: CompileError
+
+CallableImport = { origin: DeclarationOrigin, mode: ParameterMode, owner: TypeId, diagnostic: CallableDiagnostic }
+
+append_instantiated_template = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    origin = interface_record_origin(unit.origin) ?
+        | true => DeclarationOrigin.InterfaceTemplate()
+        | false => DeclarationOrigin.HeaderTemplate();
+    append_imported_callable(storage, unit, row,
+        CallableImport(origin: origin, mode: ParameterMode.Template(), owner: no_type(),
+            diagnostic: CallableDiagnostic.Declaration()))
+}
+
+append_imported_callable = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                             imported: CallableImport) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    cst = file.cst;
+    function = cst.child(row, CstField.value);
+    result = cst.child(function, CstField.result);
+    updated ::= storage;
+    resolved_result_type(updated, file.text, cst, unit.sources, result, imported.mode) ?
+        | .Ok(type_id) => collect_imported_parameters(updated, unit, row, imported, function, type_id)
+        | .Err(error) => discard_signatures(updated, import_callable_error(imported, error))
+}
+
+collect_imported_parameters = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                               imported: CallableImport, function: usize, type_id: TypeId) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    cst = file.cst;
+    (type_id.index == 0) ? discard_signatures(storage, import_callable_error(imported,
+        header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), cst.span_at(cst.child(function, CstField.result)))))
+    params = parameter_declaration(file.text, cst, function);
+    updated ::= storage;
+    collect_parameters(updated, params, params, imported.mode, unit.sources) ?
+        | .Ok(parameters) => append_callable_signature(updated, unit, row, imported, type_id, parameters)
+        | .Err(error) => discard_signatures(updated, import_callable_error(imported, error))
+}
+
+import_callable_error = (imported: CallableImport, error: CompileError) CompileError {
+    imported.diagnostic ?
+        | .Selection(site) => catalog_parameter_error(site, error)
+        | .Declaration => error
+}
+
+append_callable_signature = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize, imported: CallableImport,
+                             type_id: TypeId, parameters: Parameters) Res<SignatureBuilder, CompileError> {
+    cst = unit.file().cst;
+    function = cst.child(row, CstField.value);
+    name = record_member_name(cst, row);
+    cst.is_kind(function, CstKind.function) ?
+        append_template_body(storage, unit, name, function, imported.origin, type_id, parameters)
+    (imported.owner.index != 0 && !method_receiver_matches(storage, parameters, imported.owner)) ?
+        discard_signatures(storage, header_error_at(DiagnosticCode.InvalidImplReceiver(), cst.span_at(name)))
+    rows = function_rows(cst, name, parameters, true, type_id, 0, imported.owner);
+    append_signature(storage, cst, cst, rows, imported.origin)
+}
+
+append_template_body = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, name: usize, function: usize,
+                        origin: DeclarationOrigin, type_id: TypeId, parameters: Parameters) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    cst = file.cst;
+    owner = template_method_owner(storage, file.text, parameters);
+    binding = storage.specialization();
+    argument_type = binding.imported ? | true => template_argument_type(storage, unit.sources, binding) | false => no_type();
+    rows = SignatureRows(name: name, parameters: parameters, exported: false, result_type: type_id,
+        header: cst.len(), symbol: cst.len(), generic: false, argument_type: argument_type,
+        method_owner: owner, body: cst.child(function, CstField.body));
+    append_signature(storage, cst, cst, rows, origin)
+}
+
+template_method_owner = (storage: Ptr<SignatureBuilder>, source: Slice<u8>, parameters: Parameters) TypeId {
+    (parameters.count == 0) ? no_type()
+    first = storage.parameter_at(parameters.start);
+    owner = storage_value_type(storage, first.type_id);
+    source.type_name_is(first.name, "self") && record_is_applied(storage, owner) ? owner
+    no_type()
+}
+
+collect_imported_impls = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    cst = imported.file().cst;
+    (row == cst.len()) ? Res.Ok(storage)
+    next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
+    !cst.is_kind(row, CstKind.impl) ? collect_imported_impls(storage, imported, next)
+    target = cst.span_at(cst.child(row, CstField.target));
+    owner = interface_record_type(storage, imported, target);
+    (owner.index == 0) ? collect_imported_impls(storage, imported, next)
+    body = cst.child(row, CstField.body);
+    collect_impl_imports(storage, imported, body, cst.child(body, CstField.any), owner) ?
+        | .Ok(updated) => collect_imported_impls(updated, imported, next)
+        | .Err(error) => Res.Err(error)
+}
+
+collect_impl_imports = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, body: usize,
+                        row: usize, owner: TypeId) Res<SignatureBuilder, CompileError> {
+    cst = imported.file().cst;
+    (row == cst.len()) ? Res.Ok(storage)
+    next = cst.next_child(body, row + CstLayout.row_width, CstField.any);
+    name = cst.span_at(record_member_name(cst, row));
+    called = catalog_impl_is_called(storage, imported.sources, owner, name);
+    !cst.is_kind(row, CstKind.impl_signature) || !called ?
+        collect_impl_imports(storage, imported, body, next, owner)
+    append_impl_import(storage, imported, row, owner) ?
+        | .Ok(updated) => collect_impl_imports(updated, imported, body, next, owner)
+        | .Err(error) => Res.Err(error)
+}
+
+catalog_impl_is_called = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, owner: TypeId, name: Span) bool {
+    called_from_template(storage, sources.interface, name, true) ? true
+    find_nominal_type(storage, owner) ? .Some(record) => local_catalog_impl_call(sources, record.origin, name)
+    false
+}
+
+local_catalog_impl_call = (sources: ModuleSources, origin: DeclarationOrigin, name: Span) bool {
+    origin ?
+        | .InterfaceRecord => calls_in(sources.local, sources.interface, name, CstLayout.row_width,
+            sources.local.text.len(), true, false)
+        | _ => false
+}
+
+append_impl_import = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, row: usize,
+                      owner: TypeId) Res<SignatureBuilder, CompileError> {
+    append_imported_callable(storage, imported, row,
+        CallableImport(origin: DeclarationOrigin.InterfaceMethod(), mode: ParameterMode.Catalog(), owner: owner,
+            diagnostic: CallableDiagnostic.Declaration()))
+}
+
+collect_template = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
+                    function: usize) Res<SignatureBuilder, CompileError> {
+    !matches_specialization_parameter(unit, function, storage.specialization()) || !is_specialization_constructor(storage, unit, function) ?
+        discard_signatures(storage, header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), unit.file().cst.span_at(row)))
+    append_instantiated_template(storage, unit, row)
+}
+
+collect_templates = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    cst = header.file().cst;
+    (row == cst.len()) ? Res.Ok(storage)
+    next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
+    function = cst.child(row, CstField.value);
+    is_generic_header_record(header, row) && !selected_template_record(header, row, storage.specialization()) ?
+        collect_template_declaration(storage, header, row, cst.child(row, CstField.name), next)
+    !cst.is_kind(function, CstKind.function) ? collect_templates(storage, header, next)
+    register_template_function(storage, header, row, function) ?
+        | .Ok(updated) => collect_templates(updated, header, next)
+        | .Err(error) => Res.Err(error)
+}
+
+register_template_function = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize,
+                              function: usize) Res<SignatureBuilder, CompileError> {
+    requests_constructor(storage, header, function) ? collect_template(storage, header, row, function)
+    register_template(storage, header, row, function)
+}
+
+requests_constructor = (storage: Ptr<SignatureBuilder>, header: Ptr<RecordUnit>, function: usize) bool {
+    binding = storage.specialization();
+    binding.record.end != 0 && !binding.imported && is_specialization_constructor(storage, header, function)
+}
+
+is_specialization_constructor = (storage: Ptr<SignatureBuilder>, header: Ptr<RecordUnit>, function: usize) bool {
+    binding = storage.specialization();
+    file = header.file();
+    cst = file.cst;
+    parameters = cst.child_list(function, CstField.parameters);
+    (parameters.count != 1) ? false
+    node = parameters.first.offset;
+    !same_name(file.text, cst.span_at(cst.child(node, CstField.type)), binding.parameter) ? false
+    read_named_type_application(cst, cst.child(function, CstField.result)) ? .Some(applied) =>
+        same_name(file.text, applied.name, binding.record) && same_name(file.text, applied.argument, binding.parameter)
+    false
+}
+
+collect_template_declaration = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize, owner: usize,
+                                next: usize) Res<SignatureBuilder, CompileError> {
+    register_template(storage, header, row, owner) ?
+        | .Ok(updated) => collect_templates(updated, header, next)
+        | .Err(error) => Res.Err(error)
+}
+
+register_template = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize, owner: usize) Res<SignatureBuilder, CompileError> {
+    cst = header.file().cst;
+    has_unbound_type_parameters(cst, owner) ? register_template_name(storage, header, row)
+    read_specialization_parameter(cst, owner) ? .Some(parameter) =>
+        register_bounded_name(storage, header, row, parameter.trait)
+    discard_signatures(storage, header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), cst.span_at(owner)))
+}
+
+has_unbound_type_parameters = (cst: Slice<u8>, owner: usize) bool {
+    list = cst.child(owner, CstField.type_parameters);
+    parameter ::= cst.child(list, CstField.any);
+    (parameter == cst.len()) ? false
+    while(parameter < cst.len(), {
+        (cst.child(parameter, CstField.bound) != cst.len()) ? false
+        parameter = cst.next_child(list, parameter + CstLayout.row_width, CstField.any);
+    });
+    true
+}
+
+register_bounded_name = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize, trait: Span) Res<SignatureBuilder, CompileError> {
+    file = header.file();
+    cst = file.cst;
+    text = file.text;
+    declaration = find_interface_public(text, trait, text, cst, cst.child(0, CstField.any));
+    tree = cst_view(cst);
+    !is_trait_node(tree, tree.node_at(declaration)) ? discard_signatures(storage, header_error_at(DiagnosticCode.UnknownImplTrait(), trait))
+    register_template_name(storage, header, row)
+}
+
+register_template_name = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    file = header.file();
+    cst = file.cst;
+    text = file.text;
+    name = record_member_name(cst, row);
+    lookup_signature(storage, header.sources, text, cst.span_at(name), SignatureLookup.Unqualified()) ? .Some(_) =>
+        discard_signatures(storage, header_error_at(DiagnosticCode.DuplicateFunction(), cst.span_at(name)))
+    rows = function_rows(cst, name, empty_parameters(), false, no_type(), 0, no_type());
+    append_signature(storage, cst, cst, rows, DeclarationOrigin.HeaderGeneric())
+}

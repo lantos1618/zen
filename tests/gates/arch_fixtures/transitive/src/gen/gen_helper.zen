@@ -1,2 +1,0 @@
-// Shared, so unchecked itself, but it reaches sema in two hops.
-{ spell } = gen.gen_name

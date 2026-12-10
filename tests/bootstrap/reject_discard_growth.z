@@ -1,0 +1,6 @@
+{DynVec, SystemAllocator} = mem
+
+discard_growth* = (vec: DynVec<SystemAllocator>) () {
+    vec.push(7);
+    ()
+}

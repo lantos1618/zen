@@ -1,0 +1,8 @@
+{CompileError} = diagnostic
+
+CompileOutput* = | C | Ir
+
+// The snapshot comes from zen_host_snapshot_cst for the same source.
+compile_module_with_headers*: (fd: usize, output: CompileOutput, source: Slice<u8>, cst: Slice<u8>,
+                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
+                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError>

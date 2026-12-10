@@ -1,0 +1,62 @@
+{DiagnosticCode, error_at} = diagnostic
+{GrowFailure, dyn_vec, system_allocator} = mem
+{append_growing_range} = storage
+{empty_span} = syntax
+
+write_slice: (fd: usize, bytes: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+Text = { | decimal_digits = "0123456789" }
+
+empty_text_writer = () TextWriter {
+    TextWriter(bytes: dyn_vec(system_allocator()), failed: false)
+}
+
+write_text_bytes = (fd: usize, bytes: Slice<u8>) bool { write_slice(fd, bytes) }
+
+append_decimal_bytes = (bytes: DynVec<SystemAllocator>, value: usize) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
+    (value < 10) ? append_growing_range(bytes, Text.decimal_digits, value, 1)
+    append_decimal_bytes(bytes, value / 10) ?
+        | .Ok(prefix) => append_growing_range(prefix, Text.decimal_digits, value % 10, 1)
+        | .Err(failure) => Res.Err(failure)
+}
+
+text_append_result = (result: Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>) TextWriter {
+    result ?
+        | .Ok(bytes) => TextWriter(bytes: bytes, failed: false)
+        | .Err(failure) => TextWriter(bytes: failure.recover(), failed: true)
+}
+
+TextWriter.impl({
+    append_range = (self: TextWriter, source: Slice<u8>, begin: usize, count: usize) TextWriter {
+        self.failed ? self
+        text_append_result(append_growing_range(self.bytes, source, begin, count))
+    }
+
+    append_text = (self: TextWriter, text: Slice<u8>) TextWriter { self.append_range(text, 0, text.len()) }
+
+    append_span = (self: TextWriter, source: Slice<u8>, span: Span) TextWriter {
+        self.append_range(source, span.begin, span.end - span.begin)
+    }
+
+    append_unsigned = (self: TextWriter, value: usize) TextWriter {
+        self.failed ? self
+        text_append_result(append_decimal_bytes(self.bytes, value))
+    }
+
+    fail = (self: TextWriter) TextWriter { TextWriter(bytes: self.bytes, failed: true) }
+
+    len = (self: Ptr<TextWriter>) usize { self.bytes.len() }
+    into_bytes = (self: TextWriter) DynVec<SystemAllocator> { self.bytes }
+
+    finish = (self: TextWriter, fd: usize) Res<CompileError> {
+        failed = self.failed;
+        written = !failed && write_text_bytes(fd, self.bytes.slice());
+        self.release();
+        failed ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+        !written ? Res.Some(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+        Res.None()
+    }
+
+    release = (self: TextWriter) () { self.bytes.release() }
+})

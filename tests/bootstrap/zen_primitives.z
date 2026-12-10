@@ -1,0 +1,68 @@
+{read_u16_be} = bytes
+
+primitive_U16* = () bool { high_byte(0xffff) == 0xff00 }
+high_byte = (word: u16) u16 { word & 0xff00 }
+
+primitive_BorrowSlice* = () bool {
+    bytes = Vec<u8, 2>(0xab, 0xcd);
+    view = bytes.slice();
+    view[0] == 0xab
+}
+
+pick_word* = (index: usize) u16 {
+    words = Vec<u16, 2>(0x1234, 0xabcd);
+    words[index]
+}
+
+middle = <A, B, C>(a: A, b: B, c: C) B {
+    b
+}
+
+demo* = () u16 {
+    middle<u8, u16, bool>(1, 0x1234, true)
+}
+
+usize_add* = (left: usize, right: usize) usize { left + right }
+usize_sub* = (left: usize, right: usize) usize { left - right }
+
+static_literal* = (multiline: bool) Slice<u8> {
+    multiline ?
+        | true => """a
+b"""
+        | false => "a\n\0\"\\é"
+}
+
+empty_literal* = () Slice<u8> { "" }
+
+read_u16_be_or_zero* = (bytes: Slice<u8>, offset: usize) u16 {
+    read_u16_be(bytes, offset) ? .Some(word) => word
+    0
+}
+
+in_bounds* = (bytes: Slice<u8>, offset: usize) bool {
+    offset < bytes.len()
+}
+
+Span = {
+    begin: usize,
+    end: usize,
+}
+
+span_len* = (begin: usize, end: usize) usize {
+    span = Span(begin: begin, end: end);
+    span.end - span.begin
+}
+
+advance* = (start: usize) usize {
+    offset :: usize = start;
+    offset = offset + 1;
+    offset
+}
+
+advance_from_snapshot* = (start: usize) usize {
+    offset ::= start;
+    before = offset;
+    offset = offset + 1;
+    offset = offset + 1;
+    offset - before
+}

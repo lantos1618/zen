@@ -1,0 +1,322 @@
+{TypeCode, read_scalar_type, no_type} = primitives
+{DiagnosticCode, error_at} = diagnostic
+{TypeSpelling} = type_syntax
+{CheckedConstant, ConstantMembers, ConstantValue, NativeBinding, RecordFields, SourceFile, constant_in_range, declaration_file,
+ declaration_error, lookup_signature, SignatureLookup, interface_record_origin} = signature_table
+{Cst, CstField, CstKind, CstLayout, child, cst_view, empty_span, has_node, is_kind, next_child, read_string_literal, same_name, span_at, type_name_is} = syntax
+
+RecordUnit.impl({
+    file = (self: Ptr<RecordUnit>) ImplSource {
+        sources = self.sources;
+        declaration_file(self.origin) ?
+            | .Header => sources.header
+            | .Interface => sources.interface
+            | _ => sources.local
+    }
+})
+
+empty_parameters = () Parameters { Parameters(start: 0, count: 0) }
+
+find_ffi_binding = (source: Slice<u8>, cst: Slice<u8>, name: Span, start: usize) usize {
+    row ::= start;
+    while(row < cst.len(), {
+        bound = span_at(cst, child(cst, row, CstField.callee));
+        is_kind(cst, row, CstKind.ffi) && same_name(source, name, bound) ? row
+        row = next_child(cst, 0, row + CstLayout.row_width, CstField.any);
+    });
+    cst.len()
+}
+
+quoted_content = (span: Span) Span {
+    Span(begin: span.begin + 1, end: span.end - 1)
+}
+
+ascii_letter = (byte: u8) bool {
+    lower = byte | 0x20;
+    0x60 < lower && lower < 0x7b
+}
+
+ascii_digit = (byte: u8) bool { 0x2f < byte && byte < 0x3a }
+
+ascii_lower = (byte: u8) u8 { byte | 0x20 }
+
+digit_value = (byte: u8) usize {
+    digit = byte.as_usize();
+    (0x2f < digit && digit < 0x3a) ? digit - 0x30
+    lower = ascii_lower(byte).as_usize();
+    (0x60 < lower && lower < 0x67) ? lower - 0x61 + 10
+    16
+}
+
+is_hex_literal = (source: Slice<u8>, spelling: Span) bool {
+    prefix = "0x";
+    1 < spelling.end - spelling.begin && source[spelling.begin] == prefix[0] &&
+        ascii_lower(source[spelling.begin + 1]) == prefix[1]
+}
+
+parse_literal = (source: Slice<u8>, spelling: Span, max_value: usize) Res<usize> {
+    is_hex_literal(source, spelling) ? parse_digits(source, spelling.begin + 2, spelling.end, 16, max_value)
+    parse_digits(source, spelling.begin, spelling.end, 10, max_value)
+}
+
+parse_digits = (source: Slice<u8>, begin: usize, end: usize, radix: usize, max_value: usize) Res<usize> {
+    (begin == end) ? Res.None()
+    offset ::= begin;
+    value :: usize = 0;
+    while(offset < end, {
+        digit = digit_value(source[offset]);
+        !(digit < radix) ? Res.None()
+        (max_value < digit || (max_value - digit) / radix < value) ? Res.None()
+        value = value * radix + digit;
+        offset = offset + 1;
+    });
+    Res.Some(value)
+}
+
+valid_native_text = (source: Slice<u8>, cst: Slice<u8>, row: usize, is_header: bool) bool {
+    !is_kind(cst, row, CstKind.string) ? false
+    spelling = quoted_content(span_at(cst, row));
+    (spelling.begin == spelling.end) ? false
+    offset ::= spelling.begin;
+    while(offset < spelling.end, {
+        byte = source[offset];
+        name_byte = ascii_letter(byte) || byte == 0x5f ||
+            (ascii_digit(byte) && (is_header || offset != spelling.begin));
+        path_byte = is_header && (byte == 0x2e || byte == 0x2f || byte == 0x2d);
+        !(name_byte || path_byte) ? false
+        offset = offset + 1;
+    });
+    true
+}
+
+valid_native_signature = (self: Ptr<SignatureBuilder>, rows: SignatureRows) bool {
+    rows.exported ? false
+    parameters = rows.parameters;
+    start = parameters.start;
+    rows.result_type.index == TypeCode.bool ?
+        parameters.count == 2 && self.parameter_at(start).type_id.index == TypeCode.usize &&
+            self.parameter_at(start + 1).type_id.index == TypeCode.slice
+    rows.result_type.index == TypeCode.optional_address ?
+        parameters.count == 3 && self.parameter_at(start).type_id.index == TypeCode.usize &&
+            self.parameter_at(start + 1).type_id.index == TypeCode.usize && self.parameter_at(start + 2).type_id.index == TypeCode.usize
+    rows.result_type.index == TypeCode.unit && parameters.count == 1 && self.parameter_at(start).type_id.index == TypeCode.owned_address
+}
+
+read_native_binding = (self: Ptr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, rows: SignatureRows) Res<SignatureRows, CompileError> {
+    name = span_at(cst, rows.name);
+    !valid_native_signature(self, rows) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
+    binding = find_ffi_binding(source, cst, name, child(cst, 0, CstField.any));
+    (binding == cst.len()) ? Res.Err(error_at(DiagnosticCode.MissingFFIBinding(), name))
+    after = next_child(cst, 0, binding + CstLayout.row_width, CstField.any);
+    duplicate = find_ffi_binding(source, cst, name, after);
+    (duplicate != cst.len()) ? Res.Err(error_at(DiagnosticCode.DuplicateFFIBinding(), span_at(cst, duplicate)))
+    host = span_at(cst, child(cst, binding, CstField.host));
+    adapter = child(cst, binding, CstField.adapter);
+    !(type_name_is(source, host, "Posix") && is_kind(cst, adapter, CstKind.c_symbol)) ?
+        Res.Err(error_at(DiagnosticCode.UnsupportedFFIAdapter(), span_at(cst, binding)))
+    header = child(cst, adapter, CstField.header);
+    symbol = child(cst, adapter, CstField.symbol);
+    !valid_native_text(source, cst, header, true) ? Res.Err(error_at(DiagnosticCode.InvalidFFIHeader(), span_at(cst, header)))
+    !valid_native_text(source, cst, symbol, false) ? Res.Err(error_at(DiagnosticCode.InvalidFFISymbol(), span_at(cst, symbol)))
+    Res.Ok(SignatureRows(name: rows.name, parameters: rows.parameters, exported: rows.exported,
+                         result_type: rows.result_type, header: header, symbol: symbol,
+                         generic: rows.generic, argument_type: rows.argument_type, method_owner: no_type(), body: 0))
+}
+
+function_rows = (cst: Slice<u8>, name: usize, parameters: Parameters, exported: bool, result_type: TypeId, body: usize, owner: TypeId) SignatureRows {
+    SignatureRows(name: name, parameters: parameters, exported: exported, result_type: result_type,
+                  header: cst.len(), symbol: cst.len(), generic: false,
+                  argument_type: no_type(), method_owner: owner, body: body)
+}
+
+discard_signatures = (signatures: SignatureBuilder, error: CompileError) Res<SignatureBuilder, CompileError> {
+    signatures.release();
+    Res.Err(error)
+}
+
+append_signature = (signatures: SignatureBuilder, source_cst: Slice<u8>, declaration_cst: Slice<u8>,
+                    rows: SignatureRows, origin: DeclarationOrigin) Res<SignatureBuilder, CompileError> {
+    name = span_at(source_cst, rows.name);
+    entry = CheckedSignature(
+        name: name,
+        parameters: rows.parameters,
+        exported: byte_flag(rows.exported),
+        result_type: rows.result_type,
+        origin: origin,
+        native: NativeBinding(header: span_at(declaration_cst, rows.header),
+                              symbol: span_at(declaration_cst, rows.symbol)),
+        record: RecordFields(start: 0, count: 0),
+        constants: ConstantMembers(start: 0, count: 0),
+        generic: byte_flag(rows.generic),
+        argument_type: rows.argument_type,
+        method_owner: rows.method_owner,
+        body: rows.body,
+    );
+    append_checked_signature(signatures, entry, CstNodeId(offset: 0))
+}
+
+append_checked_signature = (signatures: SignatureBuilder, entry: CheckedSignature, node: CstNodeId) Res<SignatureBuilder, CompileError> {
+    builder ::= signatures;
+    builder.append_entry(entry, node) ? .Some(error) => discard_signatures(builder, error)
+    Res.Ok(builder)
+}
+
+byte_flag = (enabled: bool) u8 {
+    enabled ? 1
+    0
+}
+
+is_variant_declaration = (cst: Slice<u8>, row: usize) bool {
+    cst.is_kind(row, CstKind.declaration) && cst.is_kind(cst.child(row, CstField.value), CstKind.variant)
+}
+
+is_constant_group = (cst: Slice<u8>, row: usize) bool {
+    cst.is_kind(row, CstKind.declaration) && cst.is_kind(cst.child(row, CstField.value), CstKind.constant_group)
+}
+
+collect_header_constants = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    cst = header.file().cst;
+    (row == cst.len()) ? Res.Ok(storage)
+    next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
+    !is_constant_group(cst, row) ? collect_header_constants(storage, header, next)
+    append_constant_group(storage, header, row) ?
+        | .Ok(updated) => collect_header_constants(updated, header, next)
+        | .Err(error) => Res.Err(error)
+}
+
+append_constant_group = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+    append_member_group(storage, unit, CstNodeId(offset: row), no_type())
+}
+
+append_member_group = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, node: CstNodeId,
+                       type_id: TypeId) Res<SignatureBuilder, CompileError> {
+    file = unit.file();
+    tree = cst_view(file.cst);
+    declared = tree.child(node, CstField.name);
+    valid = tree.child_has_kind(node, CstField.operator, CstKind.assignment) &&
+        !has_node(tree.child(node, CstField.type)) && !has_node(tree.child_of(declared, CstField.type_parameters));
+    !valid ? discard_signatures(storage, declaration_error(unit.origin, DiagnosticCode.UnsupportedSyntax(), tree.span_at(node)))
+    name = tree.span_of(tree.child_of(declared, CstField.name));
+    variant = type_id.index != 0;
+    duplicate = variant ? | true => DiagnosticCode.DuplicateRecordName() | false => DiagnosticCode.DuplicateConstantGroup();
+    error = declaration_error(unit.origin, duplicate, name);
+    !variant && (read_scalar_type(file.text, name).index != 0 || file.text.type_name_is(name, TypeSpelling.slice) ||
+        file.text.type_name_is(name, TypeSpelling.result)) ? discard_signatures(storage, error)
+    lookup_signature(storage, unit.sources, file.text, name, SignatureLookup.Unqualified()) ? .Some(_) =>
+        discard_signatures(storage, error)
+    exported = variant && has_node(tree.child_of(declared, CstField.export_marker));
+    append_constant_members(storage, unit, tree, node, name, type_id, exported)
+}
+
+append_constant_members = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, tree: Ptr<Cst>, node: CstNodeId,
+                           name: Span, type_id: TypeId, exported: bool) Res<SignatureBuilder, CompileError> {
+    start = storage.constant_count();
+    first = tree.child_of(tree.child(node, CstField.value), CstField.any);
+    cursor ::= first ? | .Some(member) => member | .None => tree.root();
+    more ::= has_node(first);
+    payloads ::= false;
+    builder ::= storage;
+    variant = type_id.index != 0;
+    while(more, {
+        members = ConstantMembers(start: start, count: builder.constant_count() - start);
+        value = read_distinct_member(builder, unit, tree, cursor, type_id, members);
+        append_checked_constant(builder, value, unit.origin) ? .Some(error) => discard_signatures(builder, error)
+        payloads = payloads || (variant && has_node(tree.child(cursor, CstField.payload)));
+        more = cursor.advance_sibling(tree);
+    });
+    members = ConstantMembers(start: start, count: builder.constant_count() - start);
+    field_start :: usize = variant ? | true => next_field_start(builder) | false => 0;
+    field_count :: usize = payloads ? | true => members.count | false => 0;
+    empty = empty_span();
+    entry = CheckedSignature(name: name, parameters: empty_parameters(), exported: byte_flag(exported),
+        result_type: type_id, origin: unit.origin, native: NativeBinding(header: empty, symbol: empty),
+        record: RecordFields(start: field_start, count: field_count), constants: members, generic: 0,
+        argument_type: no_type(), method_owner: no_type(), body: 0);
+    append_checked_signature(builder, entry, node)
+}
+
+read_member = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, node: CstNodeId, type_id: TypeId, tag: usize) Res<CheckedConstant, CompileError> {
+    (type_id.index == 0) ? read_constant(unit, tree, node)
+    !(tree.is_kind(node, CstKind.variant_case) && !has_node(tree.child(node, CstField.discriminant))) ?
+        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedVariantCase(), tree.span_at(node)))
+    name = tree.span_of(tree.child(node, CstField.name));
+    Res.Ok(CheckedConstant(name: name, type_id: type_id, value: ConstantValue.Integer(tag)))
+}
+
+constant_limit = (type_id: TypeId) usize {
+    (type_id.index == TypeCode.byte) ? 255
+    (type_id.index == TypeCode.word) ? 65535
+    (type_id.index == TypeCode.usize) ? 0xffffffffffffffff
+    0
+}
+
+read_constant = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, node: CstNodeId) Res<CheckedConstant, CompileError> {
+    file = unit.file();
+    annotation = tree.child(node, CstField.payload);
+    name = tree.span_of(tree.child(node, CstField.name));
+    span = tree.span_of(tree.child(node, CstField.discriminant));
+    !tree.is_kind(node, CstKind.constant_member) ?
+        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
+    !has_node(annotation) && tree.child_has_kind(node, CstField.discriminant, CstKind.string) ? read_string_constant(unit, name, span)
+    type_id = read_scalar_type(file.text, tree.span_of(annotation));
+    max_value = constant_limit(type_id);
+    !(tree.child_has_kind(node, CstField.discriminant, CstKind.number) && max_value != 0) ?
+        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
+    parse_literal(file.text, span, max_value) ? .Some(value) =>
+        Res.Ok(CheckedConstant(name: name, type_id: type_id, value: ConstantValue.Integer(value)))
+    Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), span))
+}
+
+read_string_constant = (unit: Ptr<RecordUnit>, name: Span, token: Span) Res<CheckedConstant, CompileError> {
+    read_string_literal(unit.file().text, token) ? .Some(literal) =>
+        Res.Ok(CheckedConstant(name: name, type_id: TypeId(index: TypeCode.slice), value: ConstantValue.Bytes(literal)))
+    Res.Err(declaration_error(unit.origin, DiagnosticCode.InvalidStringEscape(), token))
+}
+
+read_distinct_member = (builder: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, tree: Ptr<Cst>, node: CstNodeId,
+                        type_id: TypeId, members: ConstantMembers) Res<CheckedConstant, CompileError> {
+    member = read_member(unit, tree, node, type_id, members.count).try();
+    file = unit.file();
+    constant_in_range(builder, file.text, members, file.text, member.name) ? .Some(_) =>
+        Res.Err(declaration_error(unit.origin, duplicate_member(member.type_id), member.name))
+    Res.Ok(member)
+}
+
+append_checked_constant = (builder: MutPtr<SignatureBuilder>, value: Res<CheckedConstant, CompileError>,
+                           origin: DeclarationOrigin) Res<CompileError> {
+    value ?
+        | .Ok(member) => builder.append_constant(member, origin)
+        | .Err(error) => Res.Some(error)
+}
+
+duplicate_member = (type_id: TypeId) DiagnosticCode {
+    (type_id.index < TypeCode.first_record) ? DiagnosticCode.DuplicateConstantMember()
+    DiagnosticCode.DuplicateVariantCase()
+}
+
+next_field_start = (signatures: Ptr<SignatureBuilder>) usize {
+    count = signatures.len();
+    (count == 0) ? 0
+    fields = signatures.at(count - 1).record;
+    fields.start + fields.count
+}
+
+catalog_entry_registered = (storage: Ptr<SignatureBuilder>, name: Span, argument_type: TypeId, owner: TypeId) bool {
+    index :: usize = 0;
+    while(index < storage.len(), {
+        entry = storage.at(index);
+        entry.name.begin == name.begin && entry.argument_type.index == argument_type.index && entry.method_owner.index == owner.index &&
+            (interface_record_origin(entry.origin) || catalog_function_origin(entry.origin)) ? true
+        index = index + 1;
+    });
+    false
+}
+
+catalog_function_origin = (origin: DeclarationOrigin) bool {
+    origin ?
+        | .InterfaceTemplate => true
+        | .InterfaceFunction => true
+        | .InterfaceSupport => true
+        | .InterfaceMethod => true
+        | _ => false
+}

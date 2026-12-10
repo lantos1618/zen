@@ -1,0 +1,20 @@
+literal_i8* = () i8 { -128 }
+literal_i16* = () i16 { -32768 }
+literal_i32* = () i32 { -2147483648 }
+literal_i64* = () i64 { -9223372036854775808 }
+literal_isize* = () isize { -9223372036854775808 }
+literal_u64* = () u64 { 0xffffffffffffffff }
+
+add_u32* = (a: u32, b: u32) u32 { a + b }
+sub_u8* = (a: u8, b: u8) u8 { a - b }
+mul_u16* = (a: u16, b: u16) u16 { a * b }
+divide_i64* = (a: i64, b: i64) i64 { a / b }
+remainder_i64* = (a: i64, b: i64) i64 { a % b }
+divide_u64* = (a: u64, b: u64) u64 { a / b }
+negate_i8* = (a: i8) i8 { -a }
+
+mul_add_f32* = (a: f32, b: f32, c: f32) f32 { a * b + c }
+half_f64* = (a: f64) f64 { a / 2.0 }
+negative_zero* = () f32 { -0.0 }
+negate_f32* = (a: f32) f32 { -a }
+literal_math* = () bool { (1.0 + 2.0) < 4.0 }

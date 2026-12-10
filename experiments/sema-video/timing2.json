@@ -1,0 +1,532 @@
+{
+ "total": 579.202,
+ "beats": [
+  {
+   "beat": "intro",
+   "start": 0.8,
+   "dur": 37.198,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 2.178,
+     "clip": "intro_00.wav"
+    },
+    {
+     "t": 2.518,
+     "dur": 10.347,
+     "clip": "intro_01.wav"
+    },
+    {
+     "t": 13.205,
+     "dur": 6.868,
+     "clip": "intro_02.wav"
+    },
+    {
+     "t": 20.413,
+     "dur": 4.093,
+     "clip": "intro_03.wav"
+    },
+    {
+     "t": 24.846,
+     "dur": 11.353,
+     "clip": "intro_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "tree",
+   "start": 37.998,
+   "dur": 44.837,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 3.072,
+     "clip": "tree_00.wav"
+    },
+    {
+     "t": 3.412,
+     "dur": 8.331,
+     "clip": "tree_01.wav"
+    },
+    {
+     "t": 12.083,
+     "dur": 5.795,
+     "clip": "tree_02.wav"
+    },
+    {
+     "t": 18.219,
+     "dur": 7.101,
+     "clip": "tree_03.wav"
+    },
+    {
+     "t": 25.66,
+     "dur": 18.177,
+     "clip": "tree_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "span",
+   "start": 82.835,
+   "dur": 24.09,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 6.173,
+     "clip": "span_00.wav"
+    },
+    {
+     "t": 6.513,
+     "dur": 8.69,
+     "clip": "span_01.wav"
+    },
+    {
+     "t": 15.543,
+     "dur": 7.547,
+     "clip": "span_02.wav"
+    }
+   ]
+  },
+  {
+   "beat": "records",
+   "start": 106.925,
+   "dur": 22.918,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 5.425,
+     "clip": "records_00.wav"
+    },
+    {
+     "t": 5.765,
+     "dur": 6.637,
+     "clip": "records_01.wav"
+    },
+    {
+     "t": 12.742,
+     "dur": 9.176,
+     "clip": "records_02.wav"
+    }
+   ]
+  },
+  {
+   "beat": "signatures",
+   "start": 129.843,
+   "dur": 32.526,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 4.051,
+     "clip": "signatures_00.wav"
+    },
+    {
+     "t": 4.391,
+     "dur": 4.107,
+     "clip": "signatures_01.wav"
+    },
+    {
+     "t": 8.837,
+     "dur": 4.808,
+     "clip": "signatures_02.wav"
+    },
+    {
+     "t": 13.985,
+     "dur": 9.251,
+     "clip": "signatures_03.wav"
+    },
+    {
+     "t": 23.576,
+     "dur": 7.951,
+     "clip": "signatures_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "bind",
+   "start": 162.369,
+   "dur": 19.841,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 7.501,
+     "clip": "bind_00.wav"
+    },
+    {
+     "t": 7.841,
+     "dur": 5.589,
+     "clip": "bind_01.wav"
+    },
+    {
+     "t": 13.77,
+     "dur": 5.072,
+     "clip": "bind_02.wav"
+    }
+   ]
+  },
+  {
+   "beat": "walk",
+   "start": 182.211,
+   "dur": 47.898,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 7.088,
+     "clip": "walk_00.wav"
+    },
+    {
+     "t": 7.428,
+     "dur": 6.518,
+     "clip": "walk_01.wav"
+    },
+    {
+     "t": 14.286,
+     "dur": 12.501,
+     "clip": "walk_02.wav"
+    },
+    {
+     "t": 27.127,
+     "dur": 12.242,
+     "clip": "walk_03.wav"
+    },
+    {
+     "t": 39.709,
+     "dur": 7.189,
+     "clip": "walk_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "let",
+   "start": 230.109,
+   "dur": 10.845,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 3.245,
+     "clip": "let_00.wav"
+    },
+    {
+     "t": 3.585,
+     "dur": 6.26,
+     "clip": "let_01.wav"
+    }
+   ]
+  },
+  {
+   "beat": "tail",
+   "start": 240.954,
+   "dur": 36.421,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 10.739,
+     "clip": "tail_00.wav"
+    },
+    {
+     "t": 11.079,
+     "dur": 6.833,
+     "clip": "tail_01.wav"
+    },
+    {
+     "t": 18.252,
+     "dur": 9.347,
+     "clip": "tail_02.wav"
+    },
+    {
+     "t": 27.939,
+     "dur": 7.483,
+     "clip": "tail_03.wav"
+    }
+   ]
+  },
+  {
+   "beat": "frozen",
+   "start": 277.375,
+   "dur": 13.795,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 6.691,
+     "clip": "frozen_00.wav"
+    },
+    {
+     "t": 7.031,
+     "dur": 5.765,
+     "clip": "frozen_01.wav"
+    }
+   ]
+  },
+  {
+   "beat": "ir",
+   "start": 291.17,
+   "dur": 32.273,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 7.567,
+     "clip": "ir_00.wav"
+    },
+    {
+     "t": 7.907,
+     "dur": 7.67,
+     "clip": "ir_01.wav"
+    },
+    {
+     "t": 15.917,
+     "dur": 8.538,
+     "clip": "ir_02.wav"
+    },
+    {
+     "t": 24.795,
+     "dur": 6.478,
+     "clip": "ir_03.wav"
+    }
+   ]
+  },
+  {
+   "beat": "error",
+   "start": 323.444,
+   "dur": 44.64,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 3.814,
+     "clip": "error_00.wav"
+    },
+    {
+     "t": 4.154,
+     "dur": 7.906,
+     "clip": "error_01.wav"
+    },
+    {
+     "t": 12.4,
+     "dur": 9.879,
+     "clip": "error_02.wav"
+    },
+    {
+     "t": 22.619,
+     "dur": 8.629,
+     "clip": "error_03.wav"
+    },
+    {
+     "t": 31.588,
+     "dur": 12.052,
+     "clip": "error_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "rule",
+   "start": 368.084,
+   "dur": 20.636,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 1.282,
+     "clip": "rule_00.wav"
+    },
+    {
+     "t": 1.622,
+     "dur": 4.231,
+     "clip": "rule_01.wav"
+    },
+    {
+     "t": 6.193,
+     "dur": 3.673,
+     "clip": "rule_02.wav"
+    },
+    {
+     "t": 10.206,
+     "dur": 5.072,
+     "clip": "rule_03.wav"
+    },
+    {
+     "t": 15.618,
+     "dur": 4.018,
+     "clip": "rule_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "proposal",
+   "start": 388.72,
+   "dur": 16.262,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 6.763,
+     "clip": "proposal_00.wav"
+    },
+    {
+     "t": 7.103,
+     "dur": 8.16,
+     "clip": "proposal_01.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_source",
+   "start": 404.982,
+   "dur": 14.19,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 5.522,
+     "clip": "meta_source_00.wav"
+    },
+    {
+     "t": 5.862,
+     "dur": 7.328,
+     "clip": "meta_source_01.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_when",
+   "start": 419.173,
+   "dur": 25.778,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 4.119,
+     "clip": "meta_when_00.wav"
+    },
+    {
+     "t": 4.459,
+     "dur": 7.278,
+     "clip": "meta_when_01.wav"
+    },
+    {
+     "t": 12.077,
+     "dur": 5.832,
+     "clip": "meta_when_02.wav"
+    },
+    {
+     "t": 18.248,
+     "dur": 6.529,
+     "clip": "meta_when_03.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_reads",
+   "start": 444.95,
+   "dur": 21.657,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 4.417,
+     "clip": "meta_reads_00.wav"
+    },
+    {
+     "t": 4.757,
+     "dur": 3.472,
+     "clip": "meta_reads_01.wav"
+    },
+    {
+     "t": 8.569,
+     "dur": 7.253,
+     "clip": "meta_reads_02.wav"
+    },
+    {
+     "t": 16.162,
+     "dur": 4.495,
+     "clip": "meta_reads_03.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_writes",
+   "start": 466.607,
+   "dur": 37.245,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 5.781,
+     "clip": "meta_writes_00.wav"
+    },
+    {
+     "t": 6.121,
+     "dur": 7.649,
+     "clip": "meta_writes_01.wav"
+    },
+    {
+     "t": 14.11,
+     "dur": 2.474,
+     "clip": "meta_writes_02.wav"
+    },
+    {
+     "t": 16.924,
+     "dur": 8.649,
+     "clip": "meta_writes_03.wav"
+    },
+    {
+     "t": 25.913,
+     "dur": 10.332,
+     "clip": "meta_writes_04.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_check",
+   "start": 503.853,
+   "dur": 17.985,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 10.043,
+     "clip": "meta_check_00.wav"
+    },
+    {
+     "t": 10.383,
+     "dur": 6.601,
+     "clip": "meta_check_01.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_error",
+   "start": 521.837,
+   "dur": 40.282,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 10.259,
+     "clip": "meta_error_00.wav"
+    },
+    {
+     "t": 10.599,
+     "dur": 10.357,
+     "clip": "meta_error_01.wav"
+    },
+    {
+     "t": 21.296,
+     "dur": 9.575,
+     "clip": "meta_error_02.wav"
+    },
+    {
+     "t": 31.211,
+     "dur": 8.072,
+     "clip": "meta_error_03.wav"
+    }
+   ]
+  },
+  {
+   "beat": "meta_close",
+   "start": 562.12,
+   "dur": 16.282,
+   "cues": [
+    {
+     "t": 0.0,
+     "dur": 3.637,
+     "clip": "meta_close_00.wav"
+    },
+    {
+     "t": 3.977,
+     "dur": 11.304,
+     "clip": "meta_close_01.wav"
+    }
+   ]
+  }
+ ]
+}

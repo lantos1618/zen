@@ -1,0 +1,8 @@
+{AppendError, DynVec, dyn_vec, system_allocator} = mem
+
+overlapping_append* = () Res<AppendError> {
+    vec ::= dyn_vec(system_allocator());
+    result = vec.append(vec.slice());
+    vec.release();
+    result
+}

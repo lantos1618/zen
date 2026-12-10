@@ -1,0 +1,12 @@
+{DynVec, dyn_vec, system_allocator, SystemAllocator} = mem
+
+read_and_release = (bytes: Slice<u8>, owner: DynVec<SystemAllocator>) usize {
+    len = bytes.len();
+    owner.release();
+    len
+}
+
+moved_slice* = () usize {
+    vec = dyn_vec(system_allocator());
+    read_and_release(vec.slice(), vec)
+}

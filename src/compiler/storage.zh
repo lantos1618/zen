@@ -1,0 +1,60 @@
+{Allocator, AppendError, Block, DynVec, GrowFailure, Layout, SystemAllocator, append_length_overflows,
+ dyn_vec, system_allocator, truncate_bytes} = mem
+
+Vector*<T> = { storage: DynVec<SystemAllocator>, count: usize }
+
+append_growing_range*: (bytes: DynVec<SystemAllocator>, source: Slice<u8>, begin: usize, count: usize) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>
+append_growing_bytes*: (bytes: DynVec<SystemAllocator>, source: Slice<u8>) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>
+
+new_dyn_vec* = <T>() Vector<T> {
+    Vector<T>(storage: dyn_vec(system_allocator()), count: 0)
+}
+
+len* = <T>(self: Ptr<Vector<T>>) usize { self.count }
+
+at* = <T>(self: Ptr<Vector<T>>, index: usize) T {
+    record_at<T>(self.storage.slice(), index)
+}
+
+get* = <T>(self: Ptr<Vector<T>>, index: usize) Res<T> {
+    (index < self.count) ? Res.Some(self.at(index))
+    Res.None()
+}
+
+release* = <T>(self: Vector<T>) () { self.storage.release() }
+
+push* = <T>(self: Vector<T>, element: T) Res<Vector<T>, Vector<T>> {
+    count = self.count;
+    append_growing_bytes(self.storage, record_bytes<T>(element)) ?
+        | .Ok(storage) => Res.Ok(Vector<T>(storage: storage, count: count + 1))
+        | .Err(failure) => Res.Err(Vector<T>(storage: failure.recover(), count: count))
+}
+
+restore_after_push = <T>(self: MutPtr<Vector<T>>, vector: Vector<T>, error: Res<AppendError>) Res<AppendError> {
+    self.replace(vector).release();
+    error
+}
+
+push_mut* = <T>(self: MutPtr<Vector<T>>, element: T) Res<AppendError> {
+    width = record_bytes<T>(element).len();
+    self.storage.append_length_overflows(width) ? Res.Some(AppendError(capacity_overflow: true))
+    original = self.replace(new_dyn_vec<T>());
+    original.push(element) ?
+        | .Ok(updated) => restore_after_push<T>(self, updated, Res.None())
+        | .Err(unchanged) => restore_after_push<T>(self, unchanged, Res.Some(AppendError(capacity_overflow: false)))
+}
+
+truncate_mut* = <T>(self: MutPtr<Vector<T>>, count: usize) () {
+    !(count < self.count) ? ()
+    previous = self.replace(new_dyn_vec<T>());
+    width = previous.storage.len() / previous.count;
+    storage = previous.storage.truncate_bytes(count * width);
+    self.replace(Vector<T>(storage: storage, count: count)).release()
+}
+
+extend* = <T>(self: Vector<T>, added: Ptr<Vector<T>>) Res<Vector<T>, Vector<T>> {
+    count = self.count;
+    append_growing_bytes(self.storage, added.storage.slice()) ?
+        | .Ok(storage) => Res.Ok(Vector<T>(storage: storage, count: count + added.count))
+        | .Err(failure) => Res.Err(Vector<T>(storage: failure.recover(), count: count))
+}

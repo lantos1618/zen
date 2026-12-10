@@ -1,40 +1,10 @@
-# Root outputs are anchored so `src/std/build` and `src/zen` stay visible.
 /build/
-/zen
-/zen-new
-/zen-asan
-/zen-ubsan
-/zen-fp
-/tests/bench/out/
-grammar/zen.so
-node_modules/
+/.claude/
+.DS_Store
 __pycache__/
 *.pyc
-
-# seed/zen.c and grammar/src/parser.c are generated but committed.
-zen-new.c
-
-# Generated lane and gate scratch, never work product.
-/.fixpoint/
-/.fixloop/
-/.gate-tmp/
-/.verify/
-/.lane-tmp/
-/.hunt/
-/.scratch-holder/
-/.claude/scheduled_tasks.lock
-
-# Local linked checkouts are managed by git worktree.
-/.worktrees/
-
-# The native corpus runner project builds beside its source.
-/tests/native/build/
-/tools/ct/build/
-/tools/zen-view/build/
-# zen-mutate build output.
-/tools/mutate/build/
-# zen-imports build output.
-/tools/imports/build/
-# zen-own-fuzz build output.
-/tools/own_fuzz/build/
-/tests/js/build/
+node_modules/
+/experiments/sema-video/clips/
+/experiments/sema-video/clips2/
+/experiments/**/*.mp4
+/experiments/**/*.wav

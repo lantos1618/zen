@@ -1,0 +1,5 @@
+{CompileError} = diagnostic
+{Vector} = storage
+{SignatureBuilder, CheckedRecordField, RecordLayouts} = signature_table
+
+build_record_layouts*: (entries: Ptr<SignatureBuilder>, fields: Vector<CheckedRecordField>) Res<RecordLayouts, CompileError>

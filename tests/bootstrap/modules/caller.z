@@ -1,0 +1,5 @@
+{mask} = masks
+
+low_four_generic_2 = (value: u8) u8 { mask(value) }
+
+import_mask* = (value: u8) u8 { low_four_generic_2(value) }

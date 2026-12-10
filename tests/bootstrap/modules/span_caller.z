@@ -1,0 +1,5 @@
+{Span, make_span} = spans
+
+import_span_begin* = (begin: usize, end: usize) usize {
+    make_span(begin, end).begin
+}

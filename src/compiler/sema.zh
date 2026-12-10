@@ -1,0 +1,6 @@
+{CheckedBody} = checked_body
+{CompileError} = diagnostic
+{SignatureTable, CheckedSignature} = signature_table
+
+check_body*: (source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+              signature: CheckedSignature, body: usize) Res<CheckedBody, CompileError>

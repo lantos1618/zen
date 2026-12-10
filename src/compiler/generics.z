@@ -1,0 +1,83 @@
+{DiagnosticCode} = diagnostic
+{Cst, CstNodeId, CstLayout, CstField, CstKind, child, child_list, empty_span, is_kind, next_child, same_name, span_at} = syntax
+{check_trait_bound} = impls
+{NamedTypeApplication, read_named_type_application} = type_syntax
+
+read_specialization_parameter = (cst: Slice<u8>, declaration: usize) Res<SpecializationParameter> {
+    parameters = cst.child_list(declaration, CstField.type_parameters);
+    read_specialization_parameters(parameters)
+}
+
+read_specialization_parameters = (parameters: Ptr<CstList>) Res<SpecializationParameter> {
+    (parameters.count != 1) ? Res.None()
+    tree = parameters.tree;
+    parameter = parameters.first;
+    name = tree.span_of(tree.child(parameter, CstField.name));
+    bound = tree.child(parameter, CstField.bound);
+    members = tree.children(bound);
+    bound ? .Some(_) => read_specialization_bound(members, name)
+    Res.Some(SpecializationParameter(name: name, trait: empty_span()))
+}
+
+read_specialization_bound = (bound: Ptr<CstList>, name: Span) Res<SpecializationParameter> {
+    tree = bound.tree;
+    trait = bound.first;
+    (bound.count != 1 || !tree.is_kind(trait, CstKind.identifier)) ? Res.None()
+    Res.Some(SpecializationParameter(name: name, trait: tree.span_at(trait)))
+}
+
+find_specialized_record = (header: Ptr<ImplSource>, applied: NamedTypeApplication) Res<Specialization> {
+    cst = header.cst;
+    row ::= cst.child(0, CstField.any);
+    while(row < cst.len(), {
+        declared = cst.child(row, CstField.name);
+        name = cst.span_at(cst.child(declared, CstField.name));
+        cst.is_kind(cst.child(row, CstField.value), CstKind.record) && same_name(header.text, name, applied.name) ?
+            specialize_declaration(cst, declared, name, applied.argument)
+        row = cst.next_child(0, row + CstLayout.row_width, CstField.any);
+    });
+    Res.None()
+}
+
+specialize_declaration = (cst: Slice<u8>, declared: usize, name: Span, argument: Span) Res<Specialization> {
+    read_specialization_parameter(cst, declared) ? .Some(parameter) =>
+        Res.Some(Specialization(record: name, parameter: parameter.name, trait: parameter.trait, argument: argument,
+            imported: false, argument_source: ArgumentSource.Header()))
+    Res.None()
+}
+
+find_request = (header: Ptr<ImplSource>) Res<Specialization> {
+    cst = header.cst;
+    row ::= cst.child(0, CstField.any);
+    while(row < cst.len(), {
+        signature = cst.child(row, CstField.value);
+        find_result_request(header, signature) ? .Some(request) => Res.Some(request)
+        row = cst.next_child(0, row + CstLayout.row_width, CstField.any);
+    });
+    Res.None()
+}
+
+find_result_request = (header: Ptr<ImplSource>, signature: usize) Res<Specialization> {
+    cst = header.cst;
+    !cst.is_kind(signature, CstKind.signature) ? Res.None()
+    read_named_type_application(cst, cst.child(signature, CstField.result)) ? .Some(application) => find_specialized_record(header, application)
+    Res.None()
+}
+
+select_specialization = (header: Ptr<ImplSource>) Res<Specialization, CompileError> {
+    find_request(header) ? .Some(specialization) => check_specialization(header, specialization)
+    Res.Ok(no_specialization())
+}
+
+no_specialization = () Specialization {
+    empty = empty_span();
+    Specialization(record: empty, parameter: empty, trait: empty, argument: empty,
+        imported: false, argument_source: ArgumentSource.Header())
+}
+
+check_specialization = (header: Ptr<ImplSource>, specialization: Specialization) Res<Specialization, CompileError> {
+    (specialization.trait.end == 0) ? Res.Ok(specialization)
+    check_trait_bound(header, specialization.argument, specialization.trait) ? .Some(error) => Res.Err(error)
+    Res.Ok(specialization)
+}
+

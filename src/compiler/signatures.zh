@@ -1,0 +1,4 @@
+{CompileError} = diagnostic
+{ModuleSources, SignatureTable} = signature_table
+
+load_signatures*: (sources: ModuleSources, first: usize) Res<SignatureTable, CompileError>

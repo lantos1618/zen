@@ -1,0 +1,214 @@
+empty_span = () Span { Span(begin: 0, end: 0) }
+
+StringSpelling = {
+    | quote: u8 = 0x22
+    | slash: u8 = 0x5c
+    | newline: u8 = 0x6e
+    | carriage_return: u8 = 0x72
+    | tab: u8 = 0x74
+    | zero: u8 = 0x30
+}
+
+read_string_byte = (source: Slice<u8>, offset: usize, end: usize) StringByte {
+    byte = source[offset];
+    (byte != StringSpelling.slash) ? StringByte(value: byte.as_usize(), width: 1)
+    !(offset + 1 < end) ? StringByte(value: 0, width: 0)
+    escape = source[offset + 1];
+    (escape == StringSpelling.slash || escape == StringSpelling.quote) ? StringByte(value: escape.as_usize(), width: 2)
+    (escape == StringSpelling.newline) ? StringByte(value: 10, width: 2)
+    (escape == StringSpelling.carriage_return) ? StringByte(value: 13, width: 2)
+    (escape == StringSpelling.tab) ? StringByte(value: 9, width: 2)
+    (escape == StringSpelling.zero) ? StringByte(value: 0, width: 2)
+    StringByte(value: 0, width: 0)
+}
+
+quote_width = (source: Slice<u8>, token: Span) usize {
+    first = token.begin;
+    !(token.end - first < 6) && source[first] == StringSpelling.quote &&
+        source[first + 1] == StringSpelling.quote && source[first + 2] == StringSpelling.quote ? 3
+    1
+}
+
+read_string_literal = (source: Slice<u8>, token: Span) Res<StringLiteral> {
+    (token.end < token.begin || source.len() < token.end || token.end - token.begin < 2) ? Res.None()
+    quotes = quote_width(source, token);
+    contents = Span(begin: token.begin + quotes, end: token.end - quotes);
+    offset ::= contents.begin;
+    length :: usize = 0;
+    while(offset < contents.end, {
+        byte = read_string_byte(source, offset, contents.end);
+        (byte.width == 0) ? Res.None()
+        offset = offset + byte.width;
+        length = length + 1;
+    });
+    Res.Some(StringLiteral(contents: contents, length: length))
+}
+
+read_cst = (rows: Slice<u8>) Res<Cst> {
+    (rows.len() < CstLayout.row_width || rows.len() % CstLayout.row_width != 0) ? Res.None()
+    Res.Some(cst_view(rows))
+}
+
+cst_view = (rows: Slice<u8>) Cst { Cst(rows: rows) }
+
+Cst.impl({
+    root = (self: Ptr<Cst>) CstNodeId { CstNodeId(offset: 0) }
+
+    node_at = (self: Ptr<Cst>, row: usize) Res<CstNodeId> {
+        (!(row < self.rows.len()) || row % CstLayout.row_width != 0) ? Res.None()
+        Res.Some(CstNodeId(offset: row))
+    }
+
+    child = (self: Ptr<Cst>, parent: CstNodeId, field: u8) Res<CstNodeId> {
+        row = child(self.rows, parent.offset, field);
+        (row == self.rows.len()) ? Res.None()
+        Res.Some(CstNodeId(offset: row))
+    }
+
+    child_of = (self: Ptr<Cst>, parent: Res<CstNodeId>, field: u8) Res<CstNodeId> {
+        parent ? .Some(node) => self.child(node, field)
+        Res.None()
+    }
+
+    children = (self: Ptr<Cst>, parent: Res<CstNodeId>) CstList {
+        tree = Cst(rows: self.rows);
+        span = tree.span_of(parent);
+        tree.child_of(parent, CstField.any) ? .Some(first) => list_from(tree, span, first)
+        CstList(tree: tree, span: span, count: 0, first: tree.root())
+    }
+
+    next_sibling = (self: Ptr<Cst>, node: CstNodeId) Res<CstNodeId> {
+        row = node.offset;
+        (row == 0) ? Res.None()
+        rows = self.rows;
+        sibling = next_child(rows, parent_at(rows, row), row + CstLayout.row_width, CstField.any);
+        (sibling == rows.len()) ? Res.None()
+        Res.Some(CstNodeId(offset: sibling))
+    }
+
+    span_at = (self: Ptr<Cst>, node: CstNodeId) Span { read_span(self.rows, node.offset + CstLayout.row_span_offset) }
+
+    span_of = (self: Ptr<Cst>, node: Res<CstNodeId>) Span {
+        node ? .Some(present) => self.span_at(present)
+        empty_span()
+    }
+
+    is_kind = (self: Ptr<Cst>, node: CstNodeId, kind: u8) bool { is_kind(self.rows, node.offset, kind) }
+
+    child_has_kind = (self: Ptr<Cst>, parent: CstNodeId, field: u8, kind: u8) bool {
+        self.child(parent, field) ? .Some(node) => self.is_kind(node, kind)
+        false
+    }
+
+    declaration_name = (self: Ptr<Cst>, node: CstNodeId) Res<Span> {
+        declared = self.child(node, CstField.name);
+        self.child_of(declared, CstField.name) ? .Some(name) => Res.Some(self.span_at(name))
+        Res.None()
+    }
+})
+
+CstNodeId.impl({
+    advance_sibling = (self: MutPtr<CstNodeId>, tree: Ptr<Cst>) bool {
+        tree.next_sibling(CstNodeId(offset: self.offset)) ? .Some(node) => advance_cursor(self, node)
+        false
+    }
+})
+
+advance_cursor = (cursor: MutPtr<CstNodeId>, next: CstNodeId) bool {
+    cursor.replace(next);
+    true
+}
+
+has_node = (node: Res<CstNodeId>) bool {
+    node ? .Some(_) => true
+    false
+}
+
+child_list = (rows: Slice<u8>, owner: usize, field: u8) CstList {
+    tree = cst_view(rows);
+    tree.children(tree.child(CstNodeId(offset: owner), field))
+}
+
+list_from = (tree: Cst, span: Span, first: CstNodeId) CstList {
+    cursor ::= first;
+    count :: usize = 1;
+    while(cursor.advance_sibling(tree), { count = count + 1; });
+    CstList(tree: tree, span: span, count: count, first: first)
+}
+
+CstList.impl({
+    at = (self: Ptr<CstList>, index: usize) Res<CstNodeId> {
+        !(index < self.count) ? Res.None()
+        cursor ::= self.first;
+        tree = self.tree;
+        step :: usize = 0;
+        while(step < index && cursor.advance_sibling(tree), { step = step + 1; });
+        Res.Some(cursor)
+    }
+})
+
+parent_at = (cst: Slice<u8>, row: usize) usize {
+    parent = cst[row + 2].as_usize() | (cst[row + 3].as_usize() << 8);
+    parent * CstLayout.row_width
+}
+
+offset_at = (cst: Slice<u8>, at: usize) usize {
+    cst[at].as_usize() | (cst[at + 1].as_usize() << 8) |
+        (cst[at + 2].as_usize() << 16) | (cst[at + 3].as_usize() << 24)
+}
+
+read_span = (bytes: Slice<u8>, offset: usize) Span {
+    Span(begin: offset_at(bytes, offset), end: offset_at(bytes, offset + 4))
+}
+
+span_at = (cst: Slice<u8>, row: usize) Span {
+    (row == cst.len()) ? empty_span()
+    read_span(cst, row + CstLayout.row_span_offset)
+}
+
+is_kind = (cst: Slice<u8>, row: usize, kind: u8) bool {
+    (row < cst.len()) && cst[row] == kind
+}
+
+next_child = (cst: Slice<u8>, parent: usize, start: usize, field: u8) usize {
+    row ::= start;
+    while(row < cst.len(), {
+        owner = parent_at(cst, row);
+        // Preorder leaves this subtree at the first row owned by an earlier ancestor.
+        (owner < parent) ? cst.len()
+        (owner == parent && (field == CstField.any || cst[row + CstLayout.row_field_offset] == field)) ? row
+        row = row + CstLayout.row_width;
+    });
+    cst.len()
+}
+
+child = (cst: Slice<u8>, parent: usize, field: u8) usize {
+    next_child(cst, parent, parent + CstLayout.row_width, field)
+}
+
+unparen = (cst: Slice<u8>, expression: usize) usize {
+    row ::= expression;
+    while(is_kind(cst, row, CstKind.parenthesized), {
+        row = child(cst, row, CstField.any);
+    });
+    row
+}
+
+same_name_in = (left_source: Slice<u8>, left: Span, right_source: Slice<u8>, right: Span) bool {
+    count = left.end - left.begin;
+    (count != right.end - right.begin) ? false
+    offset :: usize = 0;
+    while(offset < count, {
+        (left_source[left.begin + offset] != right_source[right.begin + offset]) ? false
+        offset = offset + 1;
+    });
+    true
+}
+
+same_name = (source: Slice<u8>, left: Span, right: Span) bool {
+    same_name_in(source, left, source, right)
+}
+
+type_name_is = (source: Slice<u8>, annotation: Span, name: Slice<u8>) bool {
+    same_name_in(source, annotation, name, Span(begin: 0, end: name.len()))
+}

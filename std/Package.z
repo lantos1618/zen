@@ -1,0 +1,10 @@
+bytes = StaticLibrary(source: "bytes.z", header: "bytes.zh")
+mem = StaticLibrary(
+    source: "mem.z",
+    header: "mem.zh",
+    native_sources: ["../src/host/zen_host_memory.cpp"],
+    include_dirs: ["../src/host"],
+)
+
+check_mem = Test(source: "../tests/bootstrap/mem_client.z", dependencies: [mem, bytes],
+                 harness: "../tests/bootstrap/check-mem.c")

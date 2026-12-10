@@ -1,0 +1,5 @@
+bad = () usize {
+    buffer ::= Vec<u8, 1>(1);
+    saved = buffer.slice();
+    saved.len()
+}

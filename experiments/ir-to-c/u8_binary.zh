@@ -1,0 +1,44 @@
+// A register operand holds its zero-based index. A literal holds a byte value.
+ByteOperand* = { is_register*: bool, value*: usize }
+
+U8Binary* = {
+    op_begin*: usize,
+    op_count*: usize,
+    left*: usize,
+    right*: ByteOperand,
+    returns_bool*: bool,
+}
+
+GuardValue* = { is_binary*: bool, literal*: usize, binary*: U8Binary }
+
+// expression holds the binding initializer or the guard condition.
+ByteInstruction* = {
+    name_begin*: usize,
+    name_end*: usize,
+    expression*: U8Binary,
+    is_guard*: bool,
+    return_value*: GuardValue,
+}
+
+// Only the first count slots are live.
+InstructionList* = {
+    count*: usize,
+    first: ByteInstruction,
+    second: ByteInstruction,
+    third: ByteInstruction,
+    fourth: ByteInstruction,
+}
+
+empty_instructions*: () InstructionList
+// Requires index < list.count.
+instruction_at*: (list: InstructionList, index: usize) ByteInstruction
+instruction_push*: (list: InstructionList, instruction: ByteInstruction) Res<InstructionList>
+
+U8Function* = {
+    name_begin*: usize,
+    name_count*: usize,
+    parameter_count*: usize,
+    instructions*: InstructionList,
+    tail*: U8Binary,
+}
+write_u8_function_c*: (fd: usize, source: Slice<u8>, func: U8Function) bool

@@ -1,0 +1,3 @@
+{Boxed, make_boxed} = boxed
+
+make = (value: usize) Boxed<Atom> { make_boxed(Atom(value: value)) }

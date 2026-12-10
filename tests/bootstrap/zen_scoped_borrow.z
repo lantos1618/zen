@@ -1,0 +1,13 @@
+read_chunk: (fd: usize, dst: MutSlice<u8>) usize
+ffi.bind(read_chunk, .Posix, c.symbol("zen_host_file.h", "zen_host_read_chunk"))
+
+inspect = (bytes: Slice<u8>, read_result: usize) u8 {
+    (1 < read_result) ?
+        | true => bytes[0]
+        | false => 0
+}
+
+check_scoped_borrow* = (fd: usize) u8 {
+    buffer ::= Vec<u8, 2>(0, 0);
+    inspect(buffer.slice(), read_chunk(fd, buffer))
+}

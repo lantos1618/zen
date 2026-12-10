@@ -1,2 +1,0 @@
-`println` is not imported; add `{ println } = std.io`
-7:5

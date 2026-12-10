@@ -1,0 +1,9 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+BlockPair = { selected: Block, remaining: Block }
+
+choose* = (left: Block, right: Block, choose_left: bool) BlockPair {
+    selected = choose_left ?
+        | true => left
+        | false => right;
+    BlockPair(selected: selected, remaining: left)
+}

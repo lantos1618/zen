@@ -1,0 +1,27 @@
+{CompileError, DiagnosticCode} = diagnostic
+{Cst, CstNodeId, Span} = syntax
+{ImplSource} = impls
+{ModuleSources} = signature_table
+
+ImportRow* = { index*: usize }
+SourceImport* = { module*: Span, next*: usize, sibling*: bool }
+
+next_source_import*: (cst: Slice<u8>, start: usize) Res<SourceImport>
+
+find_interface_public*: (source: Slice<u8>, name: Span, interface_source: Slice<u8>,
+                         interface_cst: Slice<u8>, start: usize) usize
+find_import*: (cst: Slice<u8>, start: usize) usize
+next_top_level*: (cst: Slice<u8>, row: usize) usize
+resolve_catalog_module*: (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, declaration: usize,
+                          from_header: bool) Res<ImportRow, CompileError>
+resolve_import_export*: (caller: Ptr<ImplSource>, interface: Ptr<ImplSource>, declaration: usize,
+                        selected: usize, first: usize, from_header: bool) Res<ImportRow, CompileError>
+import_error*: (from_header: bool, code: DiagnosticCode, span: Span) CompileError
+has_interface_catalog*: (cst: Slice<u8>) bool
+catalog_record_selected*: (sources: ModuleSources, row: usize, name: Span) bool
+catalog_type_visible*: (interface: Ptr<ImplSource>, definition: Span, use: Span) bool
+catalog_module_of*: (cst: Slice<u8>, name: Span) usize
+catalog_error_module*: (cst: Slice<u8>, error: Span) Res<Span>
+is_record_node*: (tree: Ptr<Cst>, node: Res<CstNodeId>) bool
+is_trait_node*: (tree: Ptr<Cst>, node: Res<CstNodeId>) bool
+record_member_name*: (cst: Slice<u8>, member: usize) usize

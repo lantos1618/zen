@@ -1,0 +1,17 @@
+add_offsets* = (offset: usize, count: usize) usize { offset + count }
+add_bytes* = (left: u8, right: u8) u8 { left + right }
+add_words* = (left: u16, right: u16) u16 { left + right }
+subtract_offsets* = (length: usize, offset: usize) usize { length - offset }
+is_zero* = (value: u8) bool { value == 0 }
+bool_as_usize* = (value: bool) usize { value.as_usize() }
+
+bool_initializer* = (flag: bool) usize {
+    value :: usize = flag;
+    value
+}
+
+bool_reassignment* = (flag: bool) usize {
+    value :: usize = 2;
+    value = flag;
+    value
+}

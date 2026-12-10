@@ -1,0 +1,4 @@
+/* lead */
+tag_flags* = (tag: u8,) u8 {
+    ((tag) & (0x1f))
+}

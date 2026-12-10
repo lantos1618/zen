@@ -1,0 +1,6 @@
+// Codes: 0 success, 1 unsupported function shape or operator, 2 wrong type,
+// 3 unbound name, 4 invalid byte literal, 5 write failed,
+// 6 duplicate parameter, 7 immutable name already bound, 8 too many instructions.
+// For source errors, [begin, end) is a byte range in the input.
+CompileDiagnostic* = { code*: u8, begin*: usize, end*: usize }
+compile_u8_binary*: (fd: usize, source: Slice<u8>) CompileDiagnostic

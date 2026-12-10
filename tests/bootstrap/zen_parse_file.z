@@ -1,0 +1,20 @@
+read_file: (fd: usize, buffer: MutSlice<u8>) usize
+ffi.bind(read_file, .Posix, c.symbol("zen_host_file.h", "zen_host_read_file"))
+
+parse_bytes: (source: Slice<u8>, length: usize) u8
+ffi.bind(parse_bytes, .Posix, c.symbol("zen_host_parse.h", "zen_host_parse_bytes"))
+
+parse_file* = (fd: usize) Res<bool> {
+    source ::= Vec<u8, 64>(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    );
+    result = read_file(fd, source);
+    (result == 0) ? Res.None()
+    status = parse_bytes(source, result - 1);
+    // The parser ABI reports 0 for failure, 1 for valid syntax, and 2 for a syntax error.
+    (status == 0) ? Res.None()
+    Res.Some(status == 1)
+}

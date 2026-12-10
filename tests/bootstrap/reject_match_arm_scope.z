@@ -1,0 +1,7 @@
+State = | Read: usize | Empty
+
+bad = (state: State) usize {
+    state ?
+        | .Read(payload) => payload
+        | .Empty => payload
+}

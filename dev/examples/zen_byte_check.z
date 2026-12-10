@@ -1,0 +1,14 @@
+Span = {
+    begin: usize,
+    end: usize,
+}
+
+ByteCheck =
+    | UnexpectedEof: Span
+    | Available
+
+check_byte* = (bytes: Slice<u8>, offset: usize) ByteCheck {
+    end = bytes.len();
+    offset < end ? ByteCheck.Available()
+    ByteCheck.UnexpectedEof(Span(begin: end, end: end))
+}

@@ -1,0 +1,7 @@
+// Package metadata for the planned package manager. Build steps live in build.z.
+package* = Package(
+    name: "starter",
+    version: "0.1.0",
+    dependencies: [],
+    paths: ["build.z", "packages.z", "Package.z", "README.md", "src"],
+)

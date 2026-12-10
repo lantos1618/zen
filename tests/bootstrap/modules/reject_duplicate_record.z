@@ -1,0 +1,3 @@
+{Span, Span} = spans
+
+probe* = () u8 { 0 }

@@ -1,9 +1,0 @@
-{ Res, Ok, IoError } = std.core
-{ Env } = std.env
-{ println, print } = std.io
-
-main = (env: Env) Res<IoError> {
-    print("ready");
-    env.out.flush().try();
-    println(" now");
-}

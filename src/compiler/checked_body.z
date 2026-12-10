@@ -1,0 +1,109 @@
+{TypeCode} = primitives
+
+make_checked_body = (expressions: Vector<CheckedExpr>, arguments: Vector<CheckedArgument>,
+                     statements: Vector<CheckedStmt>, first: StmtId) CheckedBody {
+    CheckedBody(expressions: expressions, arguments: arguments, statements: statements, first: first)
+}
+
+evaluation_propagates = (evaluation: ExpressionEvaluation) bool {
+    evaluation ? | .Propagate => true | .Inline => false
+}
+
+memory_signature = (op: MemoryOp) MemorySignature {
+    op ?
+        | .View => MemorySignature(arity: 1, second_parameter: TypeId(index: TypeCode.usize), result_type: TypeId(index: TypeCode.slice))
+        | .Copy => MemorySignature(arity: 4, second_parameter: TypeId(index: TypeCode.slice), result_type: TypeId(index: TypeCode.optional_address))
+        | .StoreByte => MemorySignature(arity: 2, second_parameter: TypeId(index: TypeCode.byte), result_type: TypeId(index: TypeCode.optional_address))
+}
+
+memory_argument_type = (slot: usize, second: TypeId) TypeId {
+    (slot == 0) ? TypeId(index: TypeCode.optional_address)
+    (slot == 2) ? second
+    TypeId(index: TypeCode.usize)
+}
+
+selection_subject = (test: SelectionTest) ExprId {
+    test ?
+        | .Boolean(subject) => subject
+        | .Present(payload) => payload.subject
+}
+
+propagates_error = (expr: CheckedExpr) bool {
+    expr.node ?
+        | .Try(_) => true
+        | .Call(call) => evaluation_propagates(call.evaluation)
+        | .Binary(binary) => evaluation_propagates(binary.evaluation)
+        | .Field(field) => evaluation_propagates(field.evaluation)
+        | .LogicalAnd(logical) => evaluation_propagates(logical.evaluation)
+        | .LogicalOr(logical) => evaluation_propagates(logical.evaluation)
+        | .Not(logical) => evaluation_propagates(logical.evaluation)
+        | _ => false
+}
+
+is_simple_expression = (expr: CheckedExpr) bool {
+    expr.node ?
+        | .Parameter(_) => true
+        | .Integer(_) => true
+        | .Local(local) => local.writable == 0 || expr.type_id.index < TypeCode.first_record
+        | .Borrow(_) => true
+        | _ => false
+}
+
+references_parameter = (node: CheckedExprNode, index: usize) bool {
+    node ? | .Parameter(parameter) => parameter == index | _ => false
+}
+
+references_local = (node: CheckedExprNode, name: Span) bool {
+    node ? | .Local(local) => local.name.begin == name.begin | _ => false
+}
+
+CheckedBody.impl({
+    uses_parameter = (self: Ptr<CheckedBody>, index: usize) bool {
+        cursor :: usize = 0;
+        while(cursor < self.expressions.len(), {
+            expression = self.expressions.at(cursor);
+            references_parameter(expression.node, index) ? true
+            cursor = cursor + 1;
+        });
+        false
+    }
+
+    uses_local_after = (self: Ptr<CheckedBody>, name: Span, after: ExprId) bool {
+        cursor :: usize = after.index;
+        while(cursor < self.expressions.len(), {
+            expression = self.expressions.at(cursor);
+            references_local(expression.node, name) ? true
+            cursor = cursor + 1;
+        });
+        false
+    }
+
+    argument = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) CheckedArgument {
+        self.arguments.at(arguments.start + index)
+    }
+
+    expression_count = (self: Ptr<CheckedBody>) usize { self.expressions.len() }
+    statement_count = (self: Ptr<CheckedBody>) usize { self.statements.len() }
+    argument_count = (self: Ptr<CheckedBody>) usize { self.arguments.len() }
+    first_statement = (self: Ptr<CheckedBody>) StmtId { self.first }
+
+    expr = (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr> {
+        (id.index == 0) ? Res.None()
+        self.expressions.get(id.index - 1)
+    }
+
+    expression_at = (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr {
+        self.expressions.at(id.index - 1)
+    }
+
+    statement = (self: Ptr<CheckedBody>, id: StmtId) Res<CheckedStmt> {
+        (id.index == 0) ? Res.None()
+        self.statements.get(id.index - 1)
+    }
+
+    release = (self: CheckedBody) () {
+        self.expressions.release();
+        self.statements.release();
+        self.arguments.release()
+    }
+})

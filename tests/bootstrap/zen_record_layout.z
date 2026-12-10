@@ -1,0 +1,4 @@
+failure_capacity = (capacity: usize) usize {
+    vec = DynVec(capacity: capacity, block: Block(size: capacity), len: 0, allocator: SystemAllocator(min_alignment: 1));
+    GrowFailure(vec: vec).vec.capacity
+}

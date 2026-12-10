@@ -1,0 +1,18 @@
+{type_name_is} = syntax
+
+no_type = () TypeId { TypeId(index: 0) }
+
+read_scalar_type = (source: Slice<u8>, span: Span) TypeId {
+    type_name_is(source, span, "u8") ? TypeId(index: TypeCode.byte)
+    type_name_is(source, span, "u16") ? TypeId(index: TypeCode.word)
+    type_name_is(source, span, "bool") ? TypeId(index: TypeCode.bool)
+    type_name_is(source, span, "usize") ? TypeId(index: TypeCode.usize)
+    no_type()
+}
+
+scalar_c_type = (type_id: TypeId) Slice<u8> {
+    (type_id.index == TypeCode.word) ? "uint16_t"
+    (type_id.index == TypeCode.bool) ? "_Bool"
+    (type_id.index == TypeCode.usize) ? "size_t"
+    "uint8_t"
+}

@@ -1,0 +1,17 @@
+{TypeId} = primitives
+{CompileError} = diagnostic
+{RecordUnit} = signature_entries
+{CheckedSignature, FunctionId, ModuleSources, SignatureBuilder, SignatureTable} = signature_table
+{Span} = syntax
+
+specialized_argument*: (signatures: Ptr<SignatureTable>, signature: CheckedSignature) Span
+matches_constructor_argument*: (signatures: Ptr<SignatureTable>, signature: CheckedSignature, source: Slice<u8>,
+                                argument: Span, in_template: bool) bool
+ImportPass* = | Constants | Types | Functions
+collect_catalog_imports*: (storage: SignatureBuilder, sources: ModuleSources, pass: ImportPass) Res<SignatureBuilder, CompileError>
+collect_requested_template*: (storage: SignatureBuilder, header: Ptr<RecordUnit>,
+                              imported: Ptr<RecordUnit>) Res<SignatureBuilder, CompileError>
+catalog_call_target*: (signatures: Ptr<SignatureTable>, source: Slice<u8>, name: Span,
+                       argument: TypeId, hint: TypeId, foreign: bool) Res<FunctionId>
+catalog_method_visible*: (signatures: Ptr<SignatureTable>, method: CheckedSignature, use: Span, foreign: bool) bool
+catalog_argument_type*: (signatures: Ptr<SignatureTable>, source: Slice<u8>, name: Span, foreign: bool) TypeId

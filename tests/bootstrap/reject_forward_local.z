@@ -1,0 +1,1 @@
+answer* = () u8 { first = second; second = 42; first }

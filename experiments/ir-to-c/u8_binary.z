@@ -1,0 +1,256 @@
+{DynVec, GrowFailure, dyn_vec, system_allocator, SystemAllocator} = mem
+
+write_slice: (fd: usize, bytes: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+instruction_capacity = () usize { 4 }
+
+empty_instructions = () InstructionList {
+    operand = ByteOperand(is_register: false, value: 0);
+    expr = U8Binary(op_begin: 0, op_count: 0, left: 0, right: operand, returns_bool: false);
+    value = GuardValue(is_binary: false, literal: 0, binary: expr);
+    empty = ByteInstruction(name_begin: 0, name_end: 0, expression: expr, is_guard: false, return_value: value);
+    InstructionList(count: 0, first: empty, second: empty, third: empty, fourth: empty)
+}
+
+instruction_at = (list: InstructionList, index: usize) ByteInstruction {
+    (index == 0) ? list.first
+    (index == 1) ? list.second
+    (index == 2) ? list.third
+    list.fourth
+}
+
+replace_slot = (old: ByteInstruction, instruction: ByteInstruction, at: usize, slot: usize) ByteInstruction {
+    (at == slot) ? instruction
+    old
+}
+
+instruction_push = (list: InstructionList, instruction: ByteInstruction) Res<InstructionList> {
+    index = list.count;
+    !(index < instruction_capacity()) ? Res.None()
+    Res.Some(InstructionList(
+        count: index + 1,
+        first: replace_slot(list.first, instruction, index, 0),
+        second: replace_slot(list.second, instruction, index, 1),
+        third: replace_slot(list.third, instruction, index, 2),
+        fourth: replace_slot(list.fourth, instruction, index, 3),
+    ))
+}
+
+CWriter = { bytes: DynVec<SystemAllocator>, failed: bool }
+
+WriteC = {
+    text: (self: @Self, bytes: Slice<u8>) @Self
+    range: (self: @Self, source: Slice<u8>, begin: usize, count: usize) @Self
+    // Requires value <= 999.
+    decimal: (self: @Self, value: usize) @Self
+    register: (self: @Self, index: usize) @Self
+}
+
+CWriter.impl(WriteC, {
+    text = write_text
+    range = write_range
+    decimal = write_decimal
+    register = write_register
+})
+
+writer_from_growth = (growth: Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>) CWriter {
+    growth ?
+        | .Ok(bytes) => CWriter(bytes: bytes, failed: false)
+        | .Err(failure) => CWriter(bytes: failure.recover(), failed: true)
+}
+
+write_range = (self: CWriter, source: Slice<u8>, begin: usize, count: usize) CWriter {
+    self.failed ? self
+    writer_from_growth(self.bytes.append_range(source, begin, count))
+}
+
+write_text = (self: CWriter, bytes: Slice<u8>) CWriter {
+    self.range(bytes, 0, bytes.len())
+}
+
+decimal_width = (value: usize) usize {
+    (99 < value) ? 3
+    (9 < value) ? 2
+    1
+}
+
+write_decimal = (self: CWriter, value: usize) CWriter {
+    self.failed ? self
+    digits = "0123456789";
+    rest ::= value;
+    hundreds :: usize = 0;
+    while(99 < rest, {
+        hundreds = hundreds + 1;
+        rest = rest - 100;
+    });
+    tens :: usize = 0;
+    while(9 < rest, {
+        tens = tens + 1;
+        rest = rest - 10;
+    });
+    bytes = Vec<u8, 3>(digits[hundreds], digits[tens], digits[rest]);
+    width = decimal_width(value);
+    self.range(bytes.slice(), 3 - width, width)
+}
+
+write_register = (self: CWriter, index: usize) CWriter {
+    prefix = self.text("r");
+    prefix.decimal(index)
+}
+
+// Route the scoped slice through a Zen call before passing it to FFI.
+write_output_bytes = (fd: usize, bytes: Slice<u8>) bool {
+    write_slice(fd, bytes)
+}
+
+start_function = (source: Slice<u8>, func: U8Function, header: Slice<u8>) CWriter {
+    body_capacity :: usize = 512;
+    vec = dyn_vec(system_allocator());
+    writer = writer_from_growth(vec.reserve(header.len() + func.name_count + body_capacity));
+    with_header = writer.text(header);
+    with_header.range(source, func.name_begin, func.name_count)
+}
+
+finish_function = (fd: usize, writer: CWriter) bool {
+    failed = writer.failed;
+    bytes = writer.bytes;
+    written = !failed && write_output_bytes(fd, bytes.slice());
+    bytes.release();
+    written
+}
+
+parameter_list = (count: usize) Slice<u8> {
+    (count == 1) ? "(uint8_t r0) {\n"
+    "(uint8_t r0, uint8_t r1) {\n"
+}
+
+fold_comparison = (source: Slice<u8>, expr: U8Binary) Res<bool> {
+    !expr.returns_bool ? Res.None()
+    operator_byte = source[expr.op_begin];
+    (expr.right.is_register && expr.left == expr.right.value) ? Res.Some(operator_byte == 0x3d)
+    // An unsigned byte cannot be less than zero.
+    (!expr.right.is_register && expr.right.value == 0 && operator_byte == 0x3c) ? Res.Some(false)
+    Res.None()
+}
+
+reads_register = (expr: U8Binary, index: usize) bool {
+    expr.left == index || (expr.right.is_register && expr.right.value == index)
+}
+
+reads_unfolded_register = (expr: U8Binary, folded: Res<bool>, index: usize) bool {
+    folded ? .Some(_) => false
+    reads_register(expr, index)
+}
+
+guard_can_run = (folded: Res<bool>) bool {
+    folded ? .Some(value) => value
+    true
+}
+
+is_used = (source: Slice<u8>, func: U8Function, folded: Res<bool>, index: usize) bool {
+    reads_unfolded_register(func.tail, folded, index) ? true
+    position :: usize = 0;
+    while(position < func.instructions.count, {
+        instruction = instruction_at(func.instructions, position);
+        expr = instruction.expression;
+        condition = fold_comparison(source, expr);
+        reads_unfolded_register(expr, condition, index) ? true
+        value = instruction.return_value;
+        (instruction.is_guard && value.is_binary && guard_can_run(condition) &&
+            reads_unfolded_register(value.binary, fold_comparison(source, value.binary), index)) ? true
+        position = position + 1;
+    });
+    false
+}
+
+discard_unused = (writer: CWriter, source: Slice<u8>, func: U8Function,
+                  folded: Res<bool>, index: usize) CWriter {
+    is_used(source, func, folded, index) ? writer
+    writer.text("    (void)")
+        .register(index)
+        .text(";\n")
+}
+
+append_operand = (writer: CWriter, operand: ByteOperand) CWriter {
+    operand.is_register ? writer.register(operand.value)
+    writer.decimal(operand.value)
+}
+
+cast_prefix = (returns_bool: bool) Slice<u8> {
+    returns_bool ? ""
+    "(uint8_t)("
+}
+
+cast_suffix = (returns_bool: bool) Slice<u8> {
+    returns_bool ? ""
+    ")"
+}
+
+bool_digit = (value: bool) Slice<u8> {
+    value ? "1"
+    "0"
+}
+
+append_expression = (writer: CWriter, source: Slice<u8>, expr: U8Binary, folded: Res<bool>) CWriter {
+    folded ? .Some(value) => writer.text(bool_digit(value))
+    left = writer.text(cast_prefix(expr.returns_bool)).register(expr.left);
+    op = left.text(" ").range(source, expr.op_begin, expr.op_count).text(" ");
+    right = append_operand(op, expr.right);
+    right.text(cast_suffix(expr.returns_bool))
+}
+
+append_binding = (writer: CWriter, source: Slice<u8>, expr: U8Binary, register: usize) CWriter {
+    assigned = writer.text("    uint8_t ").register(register).text(" = ");
+    initialized = append_expression(assigned, source, expr, Res.None());
+    initialized.text(";\n")
+}
+
+append_guard = (writer: CWriter, source: Slice<u8>, instruction: ByteInstruction) CWriter {
+    expr = instruction.expression;
+    folded = fold_comparison(source, expr);
+    !guard_can_run(folded) ? writer
+    opened = writer.text("    if (");
+    condition = append_expression(opened, source, expr, folded);
+    returned = condition.text(") return ");
+    result = instruction.return_value;
+    value = result.is_binary ?
+        | true => append_expression(returned, source, result.binary, fold_comparison(source, result.binary))
+        | false => returned.decimal(result.literal);
+    value.text(";\n")
+}
+
+append_instruction = (writer: CWriter, source: Slice<u8>, func: U8Function,
+                      folded: Res<bool>, index: usize) CWriter {
+    instruction = instruction_at(func.instructions, index);
+    instruction.is_guard ? append_guard(writer, source, instruction)
+    register = func.parameter_count + index;
+    defined = append_binding(writer, source, instruction.expression, register);
+    discard_unused(defined, source, func, folded, register)
+}
+
+append_body = (writer: CWriter, source: Slice<u8>, func: U8Function, folded: Res<bool>, index: usize) CWriter {
+    (index == func.instructions.count) ? writer
+    ready = append_instruction(writer, source, func, folded, index);
+    append_body(ready, source, func, folded, index + 1)
+}
+
+write_u8_function_c = (fd: usize, source: Slice<u8>, func: U8Function) bool {
+    header = func.tail.returns_bool ?
+        | true => "#include <stdint.h>\n\n_Bool zen_"
+        | false => "#include <stdint.h>\n\nuint8_t zen_";
+    folded = fold_comparison(source, func.tail);
+
+    named = start_function(source, func, header);
+    declared = named.text(parameter_list(func.parameter_count));
+    first = discard_unused(declared, source, func, folded, 0);
+    second = (func.parameter_count == 2) ?
+        | true => discard_unused(first, source, func, folded, 1)
+        | false => first;
+    body = append_body(second, source, func, folded, 0);
+    opened = body.text("    return ");
+    expression = append_expression(opened, source, func.tail, folded);
+    finished = expression.text(";\n}\n");
+    finish_function(fd, finished)
+}
+

@@ -1,0 +1,11 @@
+{CompileError} = diagnostic
+{Span} = syntax
+
+ImplSource* = { text*: Slice<u8>, cst*: Slice<u8> }
+
+find_impl_method*: (source: Ptr<ImplSource>, target: Ptr<ImplSource>, impl: usize, member: usize) usize
+check_impl_pairs*: (source: Ptr<ImplSource>, header: Ptr<ImplSource>) Res<CompileError>
+check_trait_bound*: (header: Ptr<ImplSource>, receiver: Span, trait: Span) Res<CompileError>
+find_aggregate*: (header: Ptr<ImplSource>, name: Span) usize
+check_trait_members*: (header: Ptr<ImplSource>, contract: Ptr<ImplSource>, impl: usize, declared: usize,
+                       imported: bool) Res<CompileError>

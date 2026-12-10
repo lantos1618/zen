@@ -1,0 +1,12 @@
+write_slice: (fd: usize, source: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+WriteMarker = { | gate = "G" | left = "L\0" | right = "R" | fallback = "F" }
+
+keep_right = (left: bool, right: bool) bool { right }
+
+write_guarded_in_order* = (fd: usize, condition_fd: usize) bool {
+    selected = write_slice(condition_fd, WriteMarker.gate);
+    selected ? keep_right(write_slice(fd, WriteMarker.left), write_slice(fd, WriteMarker.right))
+    write_slice(fd, WriteMarker.fallback)
+}

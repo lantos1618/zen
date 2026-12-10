@@ -1,0 +1,16 @@
+Block* = { address: Res<OwnedPtr<u8>>, size: usize }
+RejectedBlock* = { block: Block, requested: usize }
+
+BlockInfo* = { size_with: (self: Ptr<@Self>, extra: usize) usize }
+
+Block.impl(BlockInfo, {
+    size_with*: (self: Ptr<Block>, extra: usize) usize
+})
+
+empty_block*: (size: usize) Block
+try_empty_block*: (align: usize) Res<Block>
+wrap_block*: (block: Block) Res<Block>
+round_trip_block*: (block: Block, expected: usize) Block
+reassign_block*: (block: Block, repeats: usize) Block
+choose_block*: (block: Block, requested: usize) Res<Block, RejectedBlock>
+take_block*: (result: Res<Block, RejectedBlock>) Block

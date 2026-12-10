@@ -1,0 +1,12 @@
+NameExpr = { span: Span }
+Span = { begin: usize, end: usize }
+Cell<T> = { value: T }
+
+keep = <T>(value: T) T { value }
+
+name_start* = (begin: usize, end: usize) usize {
+    span = keep<Span>(Span(end: end, begin: begin));
+    saved = Cell<Span>(value: span);
+    expr = keep<NameExpr>(NameExpr(span: saved.value));
+    Cell<NameExpr>(value: expr).value.span.begin
+}

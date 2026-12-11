@@ -119,12 +119,17 @@ struct GenericRecordInstance {
     std::vector<GenericType> arguments;
     Span application;
 };
+struct StorageShape {
+    std::size_t owners = 0;
+    bool borrows_bytes = false;
+};
+
 struct RecordDefinition {
     std::string name;
     bool exported;
     std::vector<RecordField> fields;
     std::vector<RecordMethod> methods;
-    std::size_t owner_count = 0;
+    StorageShape storage{};
     std::optional<GenericRecordInstance> instance;
     std::vector<std::size_t> traits{};
     bool checks_variant_tags = false;
@@ -139,7 +144,7 @@ struct VariantDefinition {
     std::string name;
     std::vector<VariantCase> cases;
     bool exported;
-    bool owns_storage = false;
+    StorageShape storage{};
 
     [[nodiscard]] std::optional<std::uint32_t> compact_payload() const {
         if (cases.size() != 2 || cases[0].payload.has_value() == cases[1].payload.has_value()) {
@@ -366,8 +371,6 @@ struct CheckedModule {
 };
 
 enum class HostTarget { Posix, Browser, Count };
-
-[[nodiscard]] std::size_t owner_parts(const ValueType& type, const CheckedModule& module);
 
 [[nodiscard]] std::variant<CheckedModule, Diagnostic> check(
     const std::shared_ptr<const Ast>& source, CheckedModule siblings = {}, HostTarget host = HostTarget::Posix,

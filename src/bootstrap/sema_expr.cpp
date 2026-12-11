@@ -321,7 +321,7 @@ BodyChecker::ArgumentEffects BodyChecker::check_call_arguments(ArgumentRange arg
         throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, span};
     }
     const bool returns_slice = std::holds_alternative<ByteSliceType>(callee.result_type);
-    const bool returns_slice_record = !returns_slice && contains_slice(callee.result_type, module_);
+    const bool returns_slice_record = !returns_slice && storage_shape(callee.result_type, module_).borrows_bytes;
     ArgumentEffects effects;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& argument = function_.arguments.at(begin + i);
@@ -464,7 +464,7 @@ BodyChecker::PendingExpr BodyChecker::check_field(const FieldExpr& field) {
     const auto& record = module_.records.at(type->index);
     const auto index = resolve_field(*type, field.name);
     const bool propagates = propagates_error(pending_.at(field.receiver).node);
-    if (propagates && std::holds_alternative<RecordType>(*receiver) && record.owner_count != 0) {
+    if (propagates && std::holds_alternative<RecordType>(*receiver) && record.storage.owners != 0) {
         throw Diagnostic{DiagnosticCode::UnreleasedOwner, function_.expressions.at(field.receiver).span};
     }
     return {ReadField{field.receiver, *type, index, propagates}, record.fields[index].type};
@@ -595,7 +595,7 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
         if (!pointer || !pointer->writable) {
             throw Diagnostic{DiagnosticCode::ExpectedWritableRecord, receiver_span};
         }
-        if (contains_slice(pointer->record, module_)) {
+        if (storage_shape(pointer->record, module_).borrows_bytes) {
             throw Diagnostic{DiagnosticCode::BorrowedRecordReplacement, receiver_span};
         }
         const auto& replacement = function_.arguments.at(call.arguments.begin + 1);

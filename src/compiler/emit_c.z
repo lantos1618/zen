@@ -7,7 +7,7 @@
 {DiagnosticCode, error_at} = diagnostic
 {Arguments, ExprId, CheckedExpr, CheckedExprNode,
  CheckedShift, CheckedBinaryOp, CheckedField, CheckedAssignment,
- CheckedArgument, CheckedVariant, CheckedReplace, CheckedStaticBytes,
+ CheckedArgument, CheckedTagged, CheckedReplace, CheckedStaticBytes,
  CheckedTry, MemoryOp, ResultSlot, CheckedGuardReturn, CheckedSelection, CheckedTest, PayloadBinding} = checked_body
 {Parameters, CheckedRecordField, declaration_source, optional_payload_type, optional_record_type, is_shared_record, is_record_borrow, record_value_type,
  record_by_type, is_record_signature, is_variant_signature, variant_payload_type, compact_variant_tag,
@@ -21,7 +21,6 @@
 
 PairSlot = { | left: usize = 0 | right: usize = 1 }
 CRuntimeHelper = { result_type: TypeId, name: Slice<u8>, body: Slice<u8> }
-ResultCase = | Ok | Err
 OutputSymbolIndex = { spans: Vector<Span>, keys: Index }
 
 CInteger = {
@@ -711,17 +710,16 @@ optional_constructor = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, t
     write_optional_type_name(open, signatures, type_id).append(CText.close_paren)
 }
 
-write_some = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
-              body: Ptr<LoweredBody>, payload: ExprId, type_id: TypeId) ModuleWriter {
-    (type_id.index == TypeCode.optional_address) ? write_expression(writer, signatures, body, payload)
-    open = optional_constructor(writer, signatures, type_id).append(CText.some_value_open);
-    value = write_expression(open, signatures, body, payload);
+write_optional_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                        payload: ExprId, type_id: TypeId) ModuleWriter {
+    present = payload.index != 0;
+    address = type_id.index == TypeCode.optional_address;
+    address && present ? write_expression(writer, signatures, body, payload)
+    address ? writer.append(CText.null_pointer)
+    cast = optional_constructor(writer, signatures, type_id);
+    !present ? cast.append(CText.zero_initializer)
+    value = write_expression(cast.append(CText.some_value_open), signatures, body, payload);
     value.append(CText.initializer_close)
-}
-
-write_none = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) ModuleWriter {
-    (type_id.index == TypeCode.optional_address) ? writer.append(CText.null_pointer)
-    optional_constructor(writer, signatures, type_id).append(CText.zero_initializer)
 }
 
 write_borrow = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
@@ -730,24 +728,23 @@ write_borrow = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr
     value.append(CText.close_paren)
 }
 
-begin_result_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId, tag: ResultCase) ModuleWriter {
+begin_result_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId, tag: usize) ModuleWriter {
     result_cases(signatures, type_id) ? .Some(cases) => begin_result_constructor(writer, signatures, cases, tag)
     fail_body_writer(writer)
 }
 
-begin_result_constructor = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, cases: ResultCases, tag: ResultCase) ModuleWriter {
+begin_result_constructor = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, cases: ResultCases, tag: usize) ModuleWriter {
     typed = write_result_type_name(writer.append(CText.open_paren), signatures, cases);
     typed.append(CText.close_paren).append(result_initializer(tag))
 }
 
-result_initializer = (tag: ResultCase) Slice<u8> {
-    tag ?
-        | .Ok => CText.result_ok_initializer
-        | .Err => CText.result_error_initializer
+result_initializer = (tag: usize) Slice<u8> {
+    (tag == ResultSlot.ok) ? CText.result_ok_initializer
+    CText.result_error_initializer
 }
 
 write_result_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                      payload: ExprId, type_id: TypeId, tag: ResultCase) ModuleWriter {
+                      payload: ExprId, type_id: TypeId, tag: usize) ModuleWriter {
     open = begin_result_value(writer, signatures, type_id, tag);
     value = write_expression(open, signatures, body, payload);
     value.append(CText.initializer_close)
@@ -876,7 +873,7 @@ write_expression_node = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, 
     expr.node ?
         | .Parameter(index) => write_parameter(writer, index)
         | .Integer(value) => write_integer(writer, value, expr.type_id)
-        | .Variant(variant) => write_variant_value(writer, signatures, body, expr.type_id, variant)
+        | .Tagged(value) => write_tagged_value(writer, signatures, body, expr.type_id, value)
         | .StaticBytes(bytes) => write_static_value(writer, body.source, signatures, bytes)
         | .Local(local) => write_local_name(writer, body.source, local.name)
         | .Call(_) => write_call_at(writer, signatures, body, id)
@@ -891,28 +888,32 @@ write_expression_node = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, 
         | .SliceIndex(_) => open_runtime_pair(writer, RuntimeHelper.slice_index, id).append(CText.close_paren)
         | .RecordAt(_) => write_record_at(writer, signatures, id, expr.type_id)
         | .RecordBytes(value) => write_record_bytes(writer, signatures, body, value)
-        | .Some(value) => write_some(writer, signatures, body, value, expr.type_id)
-        | .Ok(value) => write_result_value(writer, signatures, body, value, expr.type_id, ResultCase.Ok())
-        | .Err(value) => write_result_value(writer, signatures, body, value, expr.type_id, ResultCase.Err())
         | .Try(attempt) => write_result_temp_payload(writer, attempt.operand, CText.result_ok)
         | .Select(_) => write_operand_temp_name(writer, id, 0)
         | .Borrow(value) => write_borrow(writer, signatures, body, value)
-        | .None => write_none(writer, signatures, expr.type_id)
         | .Unit => writer.append(CText.unit_expression)
         | .LogicalAnd(_) => write_operand_temp_name(writer, id, 0)
         | .LogicalOr(_) => write_operand_temp_name(writer, id, 0)
         | .Not(value) => write_expression(writer.append(CText.logical_not_operator), signatures, body, value)
 }
 
+write_tagged_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                      type_id: TypeId, value: CheckedTagged) ModuleWriter {
+    value.family ?
+        | .Optional => write_optional_value(writer, signatures, body, value.payload, type_id)
+        | .Result => write_result_value(writer, signatures, body, value.payload, type_id, value.tag)
+        | .Variant => write_variant_value(writer, signatures, body, type_id, value)
+}
+
 write_variant_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
-                       body: Ptr<LoweredBody>, type_id: TypeId, variant: CheckedVariant) ModuleWriter {
+                       body: Ptr<LoweredBody>, type_id: TypeId, variant: CheckedTagged) ModuleWriter {
     record_by_type(signatures, type_id) ? .Some(record) =>
         write_variant_literal(writer, signatures, body, record, variant)
     fail_body_writer(writer)
 }
 
 write_variant_literal = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
-                         body: Ptr<LoweredBody>, variant: CheckedSignature, value: CheckedVariant) ModuleWriter {
+                         body: Ptr<LoweredBody>, variant: CheckedSignature, value: CheckedTagged) ModuleWriter {
     open = writer.append(CText.open_paren);
     type_name = write_record_type_name(open, signatures, variant);
     compact = variant_uses_present(signatures, variant);
@@ -1172,7 +1173,7 @@ write_try_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: 
     subject = write_result_temp(saved.append(CText.guard_open), attempt.operand);
     open = subject.append(CText.result_is_error).append(CText.condition_body_open);
     returning = open.indent(depth + 1).append(CText.return_prefix);
-    initializer = begin_result_value(returning, signatures, attempt.return_type, ResultCase.Err());
+    initializer = begin_result_value(returning, signatures, attempt.return_type, ResultSlot.error);
     payload = write_result_temp_payload(initializer, attempt.operand, CText.result_error);
     line = payload.append(CText.initializer_close).append(CText.statement_end);
     line.indent(depth).append(CText.block_close).indent(depth)

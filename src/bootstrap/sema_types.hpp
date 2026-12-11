@@ -8,7 +8,7 @@
 
 namespace zen::sema_detail {
 
-bool contains_slice(const ValueType& type, const CheckedModule& module);
+[[nodiscard]] StorageShape storage_shape(const ValueType& type, const CheckedModule& module);
 
 using TypeBindings = std::unordered_map<std::string_view, GenericType>;
 using RecordApplication = std::pair<std::string_view, std::vector<GenericType>>;

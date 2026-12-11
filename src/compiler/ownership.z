@@ -268,19 +268,15 @@ check_expr_node = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, expr
         | .SliceIndex(index) => check_slice_index(body, signatures, index.slice, index.offset, state)
         | .RecordAt(index) => check_slice_index(body, signatures, index.slice, index.offset, state)
         | .RecordBytes(value) => check_record_view(body, signatures, value, expr.span, state, access)
-        | .Some(value) => check_expr(body, signatures, value, state, Access.Move())
-        | .Ok(value) => check_expr(body, signatures, value, state, Access.Move())
-        | .Err(value) => check_expr(body, signatures, value, state, Access.Move())
         | .Try(attempt) => require_no_live_owners(check_expr(body, signatures, attempt.operand, state, Access.Move()))
         | .Select(matched) => check_selection(body, signatures, matched, expr.span, state)
         | .Integer(_) => state
-        | .Variant(value) => check_variant_payload(body, signatures, value.payload, state)
+        | .Tagged(value) => check_payload(body, signatures, value.payload, state)
         | .StaticBytes(_) => state
-        | .None => state
         | .Unit => state
 }
 
-check_variant_payload = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, payload: ExprId,
+check_payload = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, payload: ExprId,
                          state: Ownership) Ownership {
     (payload.index == 0) ? state
     check_expr(body, signatures, payload, state, Access.Move())

@@ -1,5 +1,5 @@
 {CheckedLocalRef, CheckedCall, ExpressionEvaluation, CheckedMemoryCall, MemoryOp, CheckedReplace, CheckedShift,
- CheckedBinaryOp, CheckedBinary, CheckedLogical, CheckedField, CheckedSliceIndex, CheckedVariant, CheckedTry,
+ CheckedBinaryOp, CheckedBinary, CheckedLogical, CheckedField, CheckedSliceIndex, CheckedTagged, TaggedFamily, ResultSlot, CheckedTry,
  CheckedStaticBytes, memory_argument_type, memory_signature, propagates_error, make_checked_body} = checked_body
 {TypeCode, no_type} = primitives
 {CstList, CstNodeId, CstField, CstKind, span_at, is_kind, child, child_list, empty_span, unparen, same_name_in,
@@ -15,8 +15,7 @@
 {new_dyn_vec, push_mut, extend, truncate_mut} = storage
 
 CallParameters = | Signature: CheckedSignature | Memory: TypeId
-ConstructorKind = | Optional | Ok | Err | Variant
-Constructor = { kind: ConstructorKind, type_id: TypeId, payload_type: TypeId, tag: usize }
+Constructor = { family: TaggedFamily, type_id: TypeId, payload_type: TypeId, tag: usize }
 RecordStorageName = { | at = "record_at" | bytes = "record_bytes" }
 
 expression_checker = (input: ImplSource, signature: CheckedSignature, binder: Span) ExpressionChecker {
@@ -324,7 +323,7 @@ check_res_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<Signat
     payload = optional_payload_type(signatures, hint);
     (payload.index == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedOptionalWord(), self.input.cst.span_at(row)))
     expected = some ? | true => payload | false => no_type();
-    check_constructor(self, signatures, row, Constructor(kind: ConstructorKind.Optional(), type_id: hint, payload_type: expected, tag: 0))
+    check_constructor(self, signatures, row, Constructor(family: TaggedFamily.Optional(), type_id: hint, payload_type: expected, tag: 0))
 }
 
 check_result_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
@@ -336,10 +335,10 @@ check_result_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<Sig
 
 check_result_constructor_payload = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
                                     hint: TypeId, ok: bool, cases: ResultCases) Res<CheckedExpression, CompileError> {
-    actual = ok ?
-        | true => Constructor(kind: ConstructorKind.Ok(), type_id: hint, payload_type: cases.ok, tag: 0)
-        | false => Constructor(kind: ConstructorKind.Err(), type_id: hint, payload_type: cases.error, tag: 0);
-    check_constructor(self, signatures, row, actual)
+    payload = ok ? | true => cases.ok | false => cases.error;
+    slot = ok ? | true => ResultSlot.ok | false => ResultSlot.error;
+    check_constructor(self, signatures, row,
+        Constructor(family: TaggedFamily.Result(), type_id: hint, payload_type: payload, tag: slot))
 }
 
 check_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
@@ -355,20 +354,8 @@ check_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureT
 
 store_constructor = (self: MutPtr<ExpressionChecker>, row: usize, constructor: Constructor,
                      payload: ExprId) Res<CheckedExpression, CompileError> {
-    store_expression(self, row, constructor.type_id, constructor_node(constructor, payload))
-}
-
-constructor_node = (constructor: Constructor, payload: ExprId) CheckedExprNode {
-    constructor.kind ?
-        | .Optional => optional_constructor_node(payload)
-        | .Ok => CheckedExprNode.Ok(payload)
-        | .Err => CheckedExprNode.Err(payload)
-        | .Variant => CheckedExprNode.Variant(CheckedVariant(tag: constructor.tag, payload: payload))
-}
-
-optional_constructor_node = (payload: ExprId) CheckedExprNode {
-    (payload.index == 0) ? CheckedExprNode.None()
-    CheckedExprNode.Some(payload)
+    value = CheckedTagged(family: constructor.family, tag: constructor.tag, payload: payload);
+    store_expression(self, row, constructor.type_id, CheckedExprNode.Tagged(value))
 }
 
 check_member_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, hint: TypeId,
@@ -420,7 +407,7 @@ check_variant_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<Si
 check_variant_case = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
                       group: CheckedSignature, member: CheckedConstant) Res<CheckedExpression, CompileError> {
     member.value ?
-        | .Integer(tag) => check_constructor(self, signatures, row, Constructor(kind: ConstructorKind.Variant(),
+        | .Integer(tag) => check_constructor(self, signatures, row, Constructor(family: TaggedFamily.Variant(),
             type_id: member.type_id, payload_type: variant_payload_type(signatures, group, tag), tag: tag))
         | .Bytes(_) => Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), self.input.cst.span_at(row)))
 }

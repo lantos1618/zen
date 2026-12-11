@@ -74,7 +74,7 @@ const BodyChecker::Binding* BodyChecker::find_binding(std::string_view name) con
 }
 
 bool BodyChecker::needs_ownership_check(const ValueType& type) const {
-    return std::holds_alternative<RecordPtr>(type) || owner_parts(type, module_) != 0;
+    return std::holds_alternative<RecordPtr>(type) || storage_shape(type, module_).owners != 0;
 }
 
 bool BodyChecker::bind_parameters(const std::vector<ValueType>& types) {

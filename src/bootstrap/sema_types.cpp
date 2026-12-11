@@ -1,6 +1,5 @@
 #include "sema_types.hpp"
 
-#include <algorithm>
 #include <charconv>
 #include <limits>
 
@@ -302,19 +301,18 @@ TraitType resolve_trait_type(const Ast& ast, TypeSyntaxId id,
     return resolve_type(ast, id, records);
 }
 
-bool contains_slice(const ValueType& type, const CheckedModule& module) {
-    if (std::holds_alternative<ByteSliceType>(type)) return true;
-    if (const auto* record = std::get_if<RecordType>(&type)) {
-        const auto& fields = module.records.at(record->index).fields;
-        return std::any_of(fields.begin(), fields.end(),
-            [&](const RecordField& field) { return contains_slice(field.type, module); });
-    }
+StorageShape storage_shape(const ValueType& type, const CheckedModule& module) {
+    if (const auto* record = std::get_if<RecordType>(&type)) return module.records.at(record->index).storage;
+    if (const auto* variant = std::get_if<VariantType>(&type)) return module.variants.at(variant->index).storage;
+    StorageShape shape{std::holds_alternative<OwnedBytePtr>(type), std::holds_alternative<ByteSliceType>(type)};
     for (std::uint32_t index = 0; index < tagged_case_count(type, module.variants); ++index) {
-        if (const auto payload = tagged_payload(type, module.variants, index); payload && contains_slice(*payload, module)) {
-            return true;
+        if (const auto payload = tagged_payload(type, module.variants, index)) {
+            const auto nested = storage_shape(*payload, module);
+            shape.owners |= nested.owners != 0;
+            shape.borrows_bytes |= nested.borrows_bytes;
         }
     }
-    return false;
+    return shape;
 }
 
 }  // namespace zen::sema_detail

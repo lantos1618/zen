@@ -40,7 +40,8 @@ CheckedBinary* = { op*: CheckedBinaryOp, left*: ExprId, right*: ExprId }
 CheckedLogical* = { left*: ExprId, right*: ExprId }
 CheckedField* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, slot*: usize }
 CheckedSliceIndex* = { slice*: ExprId, offset*: ExprId }
-CheckedVariant* = { tag*: usize, payload*: ExprId }
+TaggedFamily* = | Optional | Result | Variant
+CheckedTagged* = { family*: TaggedFamily, tag*: usize, payload*: ExprId }
 CheckedTry* = { operand*: ExprId, return_type*: TypeId }
 PayloadBinding* = { name*: Span, type_id*: TypeId }
 CheckedTest* = { subject*: ExprId, binding*: PayloadBinding }
@@ -50,7 +51,7 @@ CheckedStaticBytes* = { literal*: StringLiteral, file*: SourceFile }
 CheckedExprNode* =
     | Parameter: usize
     | Integer: usize
-    | Variant: CheckedVariant
+    | Tagged: CheckedTagged
     | StaticBytes: CheckedStaticBytes
     | Local: CheckedLocalRef
     | Call: CheckedCall
@@ -65,12 +66,8 @@ CheckedExprNode* =
     | SliceIndex: CheckedSliceIndex
     | RecordAt: CheckedSliceIndex
     | RecordBytes: ExprId
-    | Some: ExprId
-    | Ok: ExprId
-    | Err: ExprId
     | Try: CheckedTry
     | Select: CheckedSelection
-    | None
     | Unit
     | Borrow: ExprId
     | LogicalAnd: CheckedLogical

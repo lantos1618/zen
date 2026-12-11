@@ -21,6 +21,7 @@ using sema_detail::native_result;
 using sema_detail::pointer_syntax;
 using sema_detail::resolve_record_field_type;
 using sema_detail::resolve_trait_type;
+using sema_detail::storage_shape;
 using sema_detail::GenericFunctions;
 using sema_detail::record_application;
 using sema_detail::RecordNames;
@@ -134,7 +135,7 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
             throw Diagnostic{DiagnosticCode::DuplicateImportedName, record.name};
         }
         visible_records.named.emplace(name, RecordType{static_cast<std::uint32_t>(module.records.size())});
-        module.records.push_back({std::string(name), record.exported, {}, {}, 0, {}});
+        module.records.push_back({std::string(name), record.exported, {}, {}, {}, {}});
         sources.push_back({ast, &record, nullptr, {}, record.name});
     }
 
@@ -194,7 +195,7 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
         }
         if (in_scope) visible_records.instances.emplace(std::move(key), id);
         auto bindings = bind_type_parameters(*generic.source, declaration.type_parameters, arguments);
-        module.records.push_back({std::move(symbol), declaration.exported, {}, {}, 0,
+        module.records.push_back({std::move(symbol), declaration.exported, {}, {}, {},
                                   GenericRecordInstance{template_index, std::move(arguments), application}});
         sources.push_back({*generic.source, &declaration, generic.scope.get(), std::move(bindings), application});
         return id;
@@ -314,8 +315,10 @@ void check_aggregate_layouts(const std::shared_ptr<const Ast>& ast, CheckedModul
                 if (!payload) continue;
                 if (const auto* record = std::get_if<RecordType>(&*payload)) {
                     self(self, *record, source.cases[i].name);
-                    definition.owns_storage |= module.records[record->index].owner_count != 0;
                 }
+                const auto storage = storage_shape(*payload, module);
+                definition.storage.owners |= storage.owners != 0;
+                definition.storage.borrows_bytes |= storage.borrows_bytes;
             }
         } else {
             const auto type = std::get<RecordType>(aggregate);
@@ -333,12 +336,13 @@ void check_aggregate_layouts(const std::shared_ptr<const Ast>& ast, CheckedModul
                     const auto span = record_ast.type_syntax.at(field.annotation.index).span;
                     if (const auto* record = std::get_if<RecordType>(&field_type)) self(self, *record, span);
                     if (const auto* variant = std::get_if<VariantType>(&field_type)) self(self, *variant, span);
-                    const auto owners = owner_parts(field_type, module);
-                    if (owners && field.exported) throw Diagnostic{DiagnosticCode::InvalidOwnedField, field.name};
+                    const auto storage = storage_shape(field_type, module);
+                    if (storage.owners && field.exported) throw Diagnostic{DiagnosticCode::InvalidOwnedField, field.name};
                     definition.checks_variant_tags |= needs_tag_validation(module.records, field_type);
                     definition.fields.push_back({std::string(name), field_type, field.exported, field.writable,
-                                                 definition.owner_count});
-                    definition.owner_count += owners;
+                                                 definition.storage.owners});
+                    definition.storage.owners += storage.owners;
+                    definition.storage.borrows_bytes |= storage.borrows_bytes;
                 } catch (Diagnostic& error) {
                     if (&record_ast != ast.get()) error.span = source.application;
                     throw;

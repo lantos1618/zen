@@ -5,21 +5,12 @@
 #include <algorithm>
 #include <set>
 
-namespace zen {
+namespace zen::sema_detail {
+namespace {
 
 std::size_t owner_parts(const ValueType& type, const CheckedModule& module) {
-    if (std::holds_alternative<OwnedBytePtr>(type)) return 1;
-    if (const auto* record = std::get_if<RecordType>(&type)) return module.records.at(record->index).owner_count;
-    if (const auto* variant = std::get_if<VariantType>(&type)) return module.variants[variant->index].owns_storage;
-    for (std::uint32_t index = 0; index < tagged_case_count(type, module.variants); ++index) {
-        if (const auto payload = tagged_payload(type, module.variants, index);
-            payload && owner_parts(*payload, module)) return 1;
-    }
-    return 0;
+    return storage_shape(type, module).owners;
 }
-
-namespace sema_detail {
-namespace {
 
 bool owns_storage(const ValueType& type, const CheckedModule& module) {
     return owner_parts(type, module) != 0;
@@ -190,7 +181,7 @@ private:
         const auto* pointer = std::get_if<RecordPtr>(&receiver.type);
         if (!pointer || !pointer->writable || !std::holds_alternative<ParameterRef>(receiver.node)) return false;
         return std::none_of(first + 1, first + arguments.count, [&](ExprId id) {
-            return contains_slice(fn_.expressions.at(id).type, module_);
+            return storage_shape(fn_.expressions.at(id).type, module_).borrows_bytes;
         });
     }
 
@@ -385,5 +376,4 @@ void check_ownership(const Function& ast, const CheckedFunction& function, const
     OwnershipChecker(ast, function, module).check();
 }
 
-}  // namespace sema_detail
-}  // namespace zen
+}  // namespace zen::sema_detail

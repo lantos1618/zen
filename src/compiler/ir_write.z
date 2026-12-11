@@ -1,5 +1,5 @@
 {Arguments, CheckedAssignment, CheckedBinaryOp, CheckedExpr, CheckedExprNode, CheckedField, CheckedStaticBytes,
- ExprId, MemoryOp, evaluation_propagates, ResultSlot, CheckedGuardReturn, CheckedSelection, CheckedTest, PayloadBinding} = checked_body
+ ExprId, MemoryOp, evaluation_propagates, ResultSlot, CheckedGuardReturn, CheckedSelection, CheckedTest, PayloadBinding, CheckedTagged} = checked_body
 {BranchWhen, IrBranch, IrCallOperand, IrCallPlan, IrCallTarget, IrOperands, IrRegion, IrStep} = ir
 {IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm, IrMatch} = ir_control
 {TypeCode, TypeId} = primitives
@@ -231,6 +231,23 @@ write_record = (writer: TextWriter, body: Ptr<LoweredBody>, fields: Arguments) T
     output.append_text(IrText.close)
 }
 
+write_tagged_value = (writer: TextWriter, value: CheckedTagged) TextWriter {
+    value.family ?
+        | .Optional => write_optional_value(writer, value.payload)
+        | .Result => write_value(writer.append_text(result_name(value.tag)), value.payload)
+        | .Variant => write_variant_value(writer, value.tag, value.payload)
+}
+
+write_optional_value = (writer: TextWriter, payload: ExprId) TextWriter {
+    (payload.index == 0) ? writer.append_text("none")
+    write_value(writer.append_text("some "), payload)
+}
+
+result_name = (tag: usize) Slice<u8> {
+    (tag == ResultSlot.ok) ? "ok "
+    "err "
+}
+
 write_variant_value = (writer: TextWriter, tag: usize, payload: ExprId) TextWriter {
     value = writer.append_text("variant ").append_unsigned(tag);
     (payload.index == 0) ? value
@@ -263,7 +280,7 @@ write_leaf = (writer: TextWriter, signatures: Ptr<SignatureTable>, body: Ptr<Low
         | .Local(local) => write_local(writer.append_text("load "), body.source, local.name)
         | .Integer(value) => writer.append_unsigned(value)
         | .StaticBytes(bytes) => write_bytes(writer, source_for_file(signatures.sources(), body.source, bytes.file), bytes)
-        | .Variant(variant) => write_variant_value(writer, variant.tag, variant.payload)
+        | .Tagged(value) => write_tagged_value(writer, value)
         | .Record(fields) => write_record(writer, body, fields)
         | .Replace(op) => write_operands(writer.append_text("replace "), op.receiver, op.value)
         | .Widen(value) => write_value(writer.append_text("widen "), value)
@@ -274,10 +291,6 @@ write_leaf = (writer: TextWriter, signatures: Ptr<SignatureTable>, body: Ptr<Low
         | .SliceIndex(index) => write_operands(writer.append_text("slice_index "), index.slice, index.offset)
         | .RecordAt(index) => write_operands(writer.append_text("record_at "), index.slice, index.offset)
         | .RecordBytes(value) => write_value(writer.append_text("record_bytes "), value)
-        | .Some(value) => write_value(writer.append_text("some "), value)
-        | .Ok(value) => write_value(writer.append_text("ok "), value)
-        | .Err(value) => write_value(writer.append_text("err "), value)
-        | .None => writer.append_text("none")
         | .Unit => writer.append_text("unit")
         | .Borrow(value) => write_value(writer.append_text("borrow "), value)
         | .LogicalAnd(logical) => write_operands(writer.append_text("and_then "), logical.left, logical.right)

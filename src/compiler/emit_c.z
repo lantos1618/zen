@@ -1,21 +1,21 @@
 {TypeCode, TypeId, scalar_c_type, no_type} = primitives
 {DynVec, SystemAllocator} = mem
-{BranchWhen, IrBranch, IrCallPlan, IrCallTarget, IrCallOperand, IrOperands, IrStep} = ir
+{LoweredBody, BranchWhen, IrBranch, IrCallPlan, IrCallTarget, IrCallOperand, IrOperands, IrStep} = ir
 {IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm,
  IrMatch} = ir_control
-{StringLiteral, empty_span, read_string_byte, same_name, same_name_in} = syntax
-{DiagnosticCode, error_at} = diagnostic
+{Span, StringLiteral, empty_span, read_string_byte, same_name, same_name_in} = syntax
+{CompileError, DiagnosticCode, error_at} = diagnostic
 {Arguments, ExprId, CheckedExpr, CheckedExprNode,
  CheckedShift, CheckedBinaryOp, CheckedField, CheckedAssignment,
  CheckedArgument, CheckedTagged, CheckedReplace, CheckedStaticBytes,
  CheckedTry, MemoryOp, ResultSlot, CheckedGuardReturn, CheckedSelection, CheckedTest, PayloadBinding} = checked_body
-{Parameters, CheckedRecordField, declaration_source, optional_payload_type, optional_record_type, is_shared_record, is_record_borrow, record_value_type,
+{SignatureTable, CheckedSignature, Parameters, CheckedRecordField, declaration_source, optional_payload_type, optional_record_type, is_shared_record, is_record_borrow, record_value_type,
  record_by_type, is_record_signature, is_variant_signature, variant_payload_type, compact_variant_tag,
  ResultCases, result_cases, source_for_file, needs_tag_validation, declaration_error} = signature_table
 {quoted_content} = signature_entries
 {specialized_argument} = signature_imports
 {argument_spelling} = signature_types
-{empty_text_writer} = text_writer
+{TextWriter, empty_text_writer} = text_writer
 {Vector, new_dyn_vec, push_mut} = storage
 {Index, IndexEntry, new_index} = index
 
@@ -1367,58 +1367,60 @@ write_runtime_helper = (writer: ModuleWriter, requirements: u16, helper: u16) Mo
     typed.append(CText.space).append(definition.name).append(definition.body)
 }
 
-ModuleWriter.impl({
+ModuleWriter* = {
+    text: TextWriter, requirements: u16,
+
     uses = (writer: ModuleWriter, flags: u16) ModuleWriter {
         required = writer.requirements | flags;
         ModuleWriter(text: writer.text, requirements: required)
-    }
+    },
 
     append_range = (writer: ModuleWriter, source: Slice<u8>, begin: usize, count: usize) ModuleWriter {
         written = writer.requirements;
         ModuleWriter(text: writer.text.append_range(source, begin, count), requirements: written)
-    }
+    },
 
     append = (writer: ModuleWriter, text: Slice<u8>) ModuleWriter {
         writer.append_range(text, 0, text.len())
-    }
+    },
 
     append_if = (writer: ModuleWriter, text: Slice<u8>, enabled: bool) ModuleWriter {
         !enabled ? writer
         writer.append(text)
-    }
+    },
 
     append_span = (writer: ModuleWriter, source: Slice<u8>, span: Span) ModuleWriter {
         writer.append_range(source, span.begin, span.end - span.begin)
-    }
+    },
 
     append_unsigned = (writer: ModuleWriter, value: usize) ModuleWriter {
         written = writer.requirements;
         ModuleWriter(text: writer.text.append_unsigned(value), requirements: written)
-    }
+    },
 
     indent = (writer: ModuleWriter, depth: usize) ModuleWriter {
         (depth == 0) ? writer
         writer.append(CText.indent).indent(depth - 1)
-    }
+    },
 
-    write_body = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
+    write_body* = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
                   signature: CheckedSignature, body: LoweredBody) ModuleWriter {
         opening = open_function(writer, signatures, signature);
         start = write_unused_parameters(opening, signature.parameters, body);
         output = write_statements(start, signatures, body, body.entry(), 1);
         body.release();
         output.append(CText.definition_end)
-    }
+    },
 
-    finish = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, fd: usize) Res<CompileError> {
+    finish* = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, fd: usize) Res<CompileError> {
         writer.text.failed ? writer.text.finish(fd)
         prefix = write_prelude(signatures, writer.requirements);
         finish_module(prefix.into_text(), writer.text, fd)
-    }
+    },
 
-    into_text = (writer: ModuleWriter) TextWriter { writer.text }
-    release = (writer: ModuleWriter) () { writer.text.release() }
-})
+    into_text* = (writer: ModuleWriter) TextWriter { writer.text },
+    release* = (writer: ModuleWriter) () { writer.text.release() },
+}
 
 binary_requirements = (op: CheckedBinaryOp) u16 {
     op ?
@@ -1534,11 +1536,11 @@ write_optional_scalar = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, 
     write_optional_definition(writer, signatures, type_id)
 }
 
-buffer_output = (text: TextWriter) ModuleWriter { ModuleWriter(text: text, requirements: 0) }
+buffer_output* = (text: TextWriter) ModuleWriter { ModuleWriter(text: text, requirements: 0) }
 
 empty_writer = () ModuleWriter { buffer_output(empty_text_writer()) }
 
-check_output_symbols = (signatures: Ptr<SignatureTable>) Res<CompileError> {
+check_output_symbols* = (signatures: Ptr<SignatureTable>) Res<CompileError> {
     spans ::= new_dyn_vec<Span>();
     names = collect_output_names(spans, signatures);
     failed = names.text.failed;
@@ -1638,7 +1640,7 @@ indexed_symbol_exists = (symbols: Ptr<OutputSymbolIndex>, bytes: Slice<u8>,
     false
 }
 
-start_c_output = (source: Slice<u8>, signatures: Ptr<SignatureTable>) ModuleWriter {
+start_c_output* = (source: Slice<u8>, signatures: Ptr<SignatureTable>) ModuleWriter {
     records = write_record_definitions(empty_writer(), signatures);
     results = write_optional_record_types(records, signatures);
     write_prototypes(write_result_types(results, signatures), source, signatures, 0)

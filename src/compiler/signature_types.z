@@ -1,32 +1,24 @@
+{is_inline_method} = ast
 {TypeCode, read_scalar_type, no_type} = primitives
 {DiagnosticCode, error_at, header_error_at} = diagnostic
 {TypeApplication, TypeSpelling, TypeSyntax, builtin_application_type, has_single_type_argument,
  read_named_application_node, read_type_at, read_type_syntax, single_named_argument} = type_syntax
-{find_impl_method} = impls
+{find_impl_method, valid_impl, valid_impl_member} = impls
 {catalog_type_visible, find_interface_public, record_member_name} = imports
-{append_signature, discard_signatures, empty_parameters,
- function_rows, is_constant_group, is_variant_declaration, read_native_binding} = signature_entries
+{SignatureRows, append_signature, discard_signatures, function_rows, is_constant_group, is_variant_declaration, read_native_binding} = signature_entries
 {CheckedParameter, CheckedSignature, DeclarationOrigin, TypeAnnotation, TypeForm, declaration_spelling,
  empty_signature_builder, lookup_signature, SignatureLookup, header_record_type, interface_record_origin,
- is_nominal_signature, record_type_of, storage_value_type} = signature_table
-{Cst, CstField, CstKind, CstLayout, CstNodeId, child, child_list, is_kind, next_child,
+ is_nominal_signature, receiver_value_type, record_type_of} = signature_table
+{CstField, CstKind, CstLayout, CstNodeId, child, cst_view, is_kind, next_child,
  read_cst, same_name, same_name_in, span_at, type_name_is} = syntax
 
 parameter_declaration = (source: Slice<u8>, cst: Slice<u8>, function: usize) ParameterDeclaration {
-    ParameterDeclaration(source: source, list: cst.child_list(function, CstField.parameters))
+    ParameterDeclaration(source: source, tree: cst_view(cst), parent: cst.child(function, CstField.parameters))
 }
 
 find_record_in = (self: Ptr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, spelling: Span) TypeId {
     lookup_signature(self, sources, source, spelling, SignatureLookup.Unqualified()) ? .Some(id) => record_type_of(self.at(id.index))
     no_type()
-}
-
-builtin_type = (source: Slice<u8>, tree: Ptr<Cst>, annotation: TypeSyntax, returns: bool) TypeId {
-    annotation ?
-        | .Named(name) => read_scalar_type(source, name)
-        | .Unit => unit_type(returns)
-        | .Applied(application) => builtin_for_signature(builtin_application_type(source, tree, application), returns)
-        | _ => no_type()
 }
 
 unit_type = (returns: bool) TypeId {
@@ -66,7 +58,7 @@ resolved_annotation = (type_id: TypeId) TypeAnnotation { type_annotation(TypeFor
 
 declared_parameter_type = (table: Ptr<SignatureBuilder>, declaration: Ptr<ParameterDeclaration>, node: CstNodeId,
                            mode: ParameterMode, sources: ModuleSources) TypeAnnotation {
-    tree = declaration.list.tree;
+    tree = declaration.tree;
     tree.child(node, CstField.type) ? .Some(annotation) =>
         resolve_type_annotation(table, declaration.source, tree, sources, read_type_syntax(tree, annotation), mode, false)
     resolved_annotation(no_type())
@@ -74,12 +66,18 @@ declared_parameter_type = (table: Ptr<SignatureBuilder>, declaration: Ptr<Parame
 
 resolve_type_annotation = (table: Ptr<SignatureBuilder>, source: Slice<u8>, tree: Ptr<Cst>, sources: ModuleSources,
                            annotation: TypeSyntax, mode: ParameterMode, returns: bool) TypeAnnotation {
-    builtin = builtin_type(source, tree, annotation, returns);
-    (builtin.index != 0) ? resolved_annotation(builtin)
     annotation ?
-        | .Named(name) => resolved_annotation(record_type_in(table, source, sources, name, mode))
+        | .Named(name) => resolve_named_annotation(table, source, sources, name, mode)
+        | .Unit => resolved_annotation(unit_type(returns))
         | .Applied(application) => resolve_application(table, source, tree, sources, application, mode, returns)
         | _ => resolved_annotation(no_type())
+}
+
+resolve_named_annotation = (table: Ptr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources,
+                             name: Span, mode: ParameterMode) TypeAnnotation {
+    builtin = read_scalar_type(source, name);
+    (builtin.index != 0) ? resolved_annotation(builtin)
+    resolved_annotation(record_type_in(table, source, sources, name, mode))
 }
 
 record_type_in = (table: Ptr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources, name: Span,
@@ -173,6 +171,8 @@ applied_record_type = (record: CheckedSignature) TypeId {
 
 resolve_application = (table: Ptr<SignatureBuilder>, source: Slice<u8>, tree: Ptr<Cst>, sources: ModuleSources,
                        application: TypeApplication, mode: ParameterMode, returns: bool) TypeAnnotation {
+    builtin = builtin_for_signature(builtin_application_type(source, tree, application), returns);
+    (builtin.index != 0) ? resolved_annotation(builtin)
     source.type_name_is(application.name, TypeSpelling.result) ?
         resolve_result_application(table, source, tree, sources, application, mode)
     form = pointer_form(source, application.name, returns);
@@ -225,7 +225,7 @@ check_present_parameter = (tree: Ptr<Cst>, node: CstNodeId, result_type: TypeId)
 
 read_parameter = (self: Ptr<SignatureBuilder>, declaration: Ptr<ParameterDeclaration>, node: CstNodeId,
                   mode: ParameterMode, sources: ModuleSources) Res<ParameterBinding, CompileError> {
-    tree = declaration.list.tree;
+    tree = declaration.tree;
     annotation = declared_parameter_type(self, declaration, node, mode, sources);
     check_present_parameter(tree, node, annotation.type_id) ? .Some(error) =>
         Res.Err(error)
@@ -236,7 +236,7 @@ read_parameter = (self: Ptr<SignatureBuilder>, declaration: Ptr<ParameterDeclara
 bind_header_parameter = (table: Ptr<SignatureBuilder>, header: Ptr<ParameterDeclaration>, body: Ptr<ParameterDeclaration>,
                          node: CstNodeId, start: usize, parameter: ParameterBinding,
                          sources: ModuleSources) Res<ParameterBinding, CompileError> {
-    tree = body.list.tree;
+    tree = body.tree;
     name = tree.span_of(tree.child(node, CstField.name));
     annotation = declared_parameter_type(table, body, node, ParameterMode.Header(), sources);
     !(tree.child_has_kind(node, CstField.mutability, CstKind.immutable_parameter) &&
@@ -292,26 +292,26 @@ append_parameter_binding = (table: MutPtr<SignatureBuilder>, binding: ParameterB
 
 collect_parameters = (self: MutPtr<SignatureBuilder>, declaration: Ptr<ParameterDeclaration>,
                       body: Ptr<ParameterDeclaration>, mode: ParameterMode, sources: ModuleSources) Res<Parameters, CompileError> {
-    list = declaration.list;
     paired = from_header(mode);
-    (paired && list.count != body.list.count) ?
-        Res.Err(error_at(DiagnosticCode.InterfaceParameterMismatch(), body.list.span))
-
     table ::= self.replace(empty_signature_builder());
     start = table.parameter_count();
-    cursor ::= list.first;
-    body_cursor ::= body.list.first;
-    tree = list.tree;
-    body_tree = body.list.tree;
-    index :: usize = 0;
-    while(index < list.count, {
-        parameter = check_parameter_binding(table, declaration, body, cursor, body_cursor, mode, start, sources);
+    rows = declaration.tree.rows;
+    implemented = body.tree.rows;
+    cursor ::= rows.child(declaration.parent, CstField.any);
+    body_cursor ::= implemented.child(body.parent, CstField.any);
+    while(cursor < rows.len() && (!paired || body_cursor < implemented.len()), {
+        parameter = check_parameter_binding(table, declaration, body, CstNodeId(offset: cursor),
+            CstNodeId(offset: body_cursor), mode, start, sources);
         append_checked_parameter(table, parameter) ? .Some(error) => finish_parameters(self, table, Res.Err(error))
-        cursor.advance_sibling(tree);
-        paired && body_cursor.advance_sibling(body_tree);
-        index = index + 1;
+        cursor = rows.next_child(declaration.parent, cursor + CstLayout.row_width, CstField.any);
+        body_cursor = paired ?
+            | true => implemented.next_child(body.parent, body_cursor + CstLayout.row_width, CstField.any)
+            | false => body_cursor;
     });
-    finish_parameters(self, table, Res.Ok(Parameters(start: start, count: list.count)))
+    (paired && (cursor != rows.len() || body_cursor != implemented.len())) ?
+        finish_parameters(self, table, Res.Err(error_at(DiagnosticCode.InterfaceParameterMismatch(), implemented.span_at(body.parent))))
+    count = table.parameter_count() - start;
+    finish_parameters(self, table, Res.Ok(Parameters(start: start, count: count)))
 }
 
 finish_parameters = (self: MutPtr<SignatureBuilder>, table: SignatureBuilder,
@@ -320,7 +320,7 @@ finish_parameters = (self: MutPtr<SignatureBuilder>, table: SignatureBuilder,
     result
 }
 
-read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSources, declaration: usize) Res<SignatureRows, CompileError> {
+read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSources, declaration: usize, owner: TypeId) Res<SignatureRows, CompileError> {
     source = sources.local.text;
     cst = sources.local.cst;
     header_cst = sources.header.cst;
@@ -329,7 +329,10 @@ read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSour
     op = child(cst, declaration, CstField.operator);
     native = is_kind(cst, op, CstKind.immutable_parameter) && is_kind(cst, function, CstKind.signature);
     plain_function = is_kind(cst, op, CstKind.assignment) && is_kind(cst, function, CstKind.function);
-    plain_declaration = is_kind(cst, declaration, CstKind.declaration) &&
+    inline = owner.index != 0;
+    declared = cst.is_kind(declaration, CstKind.declaration) ||
+        (inline && cst.is_kind(declaration, CstKind.record_member));
+    plain_declaration = declared &&
         child(cst, declaration, CstField.type) == cst.len() &&
         child(cst, name, CstField.type_parameters) == cst.len() &&
         child(cst, function, CstField.type_parameters) == cst.len();
@@ -338,7 +341,7 @@ read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSour
     name_row = cst.child(name, CstField.name);
     exported = cst.child(name, CstField.export_marker) != cst.len();
     header_row = find_interface_public(source, cst.span_at(name_row), sources.header.text, header_cst, header_cst.child(0, CstField.any));
-    (plain_function && header_cst.is_kind(header_cst.child(header_row, CstField.value), CstKind.signature)) ?
+    (!inline && plain_function && header_cst.is_kind(header_cst.child(header_row, CstField.value), CstKind.signature)) ?
         read_header_definition(signatures, sources, function, name_row, header_row, no_type())
     (exported && header_cst.len() != 0) ? Res.Err(error_at(DiagnosticCode.HeaderMismatch(), cst.span_at(name_row)))
 
@@ -350,14 +353,13 @@ read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSour
 
     params = parameter_declaration(source, cst, function);
     parameters = collect_parameters(signatures, params, params, ParameterMode.Definition(), sources).try();
-    finish_function_rows(signatures, source, cst, function, name_row, parameters, exported, result_type, native)
+    finish_function_rows(signatures, source, cst, function, name_row, parameters, result_type, exported, native, owner)
 }
 
 finish_function_rows = (self: MutPtr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, function: usize, name: usize,
-                        parameters: Parameters, exported: bool, result_type: TypeId, native: bool) Res<SignatureRows, CompileError> {
-    body = cst.child(function, CstField.body);
-    rows = function_rows(cst, name, parameters, exported, result_type, body, no_type());
-    !native ? Res.Ok(rows)
+                        parameters: Parameters, result_type: TypeId, exported: bool, native: bool, owner: TypeId) Res<SignatureRows, CompileError> {
+    !native ? finish_definition(self, cst, function, name, parameters, result_type, exported, owner)
+    rows = function_rows(cst, name, parameters, exported, result_type, cst.child(function, CstField.body), no_type());
     table = self.replace(empty_signature_builder());
     result = read_native_binding(table, source, cst, rows);
     self.replace(table).release();
@@ -376,48 +378,23 @@ argument_spelling = (sources: ModuleSources, binding: Specialization) Slice<u8> 
         | .Local => sources.local.text
 }
 
-matches_declaration = (tree: Ptr<Cst>, node: CstNodeId, source: Slice<u8>, name_source: Slice<u8>,
-                       name: Span, kind: u8) bool {
-    !(tree.is_kind(node, CstKind.declaration) && tree.child_has_kind(node, CstField.value, kind)) ? false
-    tree.declaration_name(node) ? .Some(spelling) => same_name_in(source, spelling, name_source, name)
-    false
-}
-
-scan_declarations = (tree: Ptr<Cst>, first: CstNodeId, source: Slice<u8>, name_source: Slice<u8>,
-                     name: Span, kind: u8) bool {
-    node ::= first;
-    more ::= true;
-    while(more, {
-        matches_declaration(tree, node, source, name_source, name, kind) ? true
-        more = node.advance_sibling(tree);
-    });
-    false
-}
-
 has_declaration = (source: Slice<u8>, cst: Slice<u8>, name_source: Slice<u8>, name: Span, kind: u8) bool {
-    read_cst(cst) ? .Some(tree) => scan_root_declarations(tree, source, name_source, name, kind)
-    false
-}
-
-scan_root_declarations = (tree: Ptr<Cst>, source: Slice<u8>, name_source: Slice<u8>, name: Span, kind: u8) bool {
-    tree.child(tree.root(), CstField.any) ? .Some(first) => scan_declarations(tree, first, source, name_source, name, kind)
-    false
-}
-
-check_module_header = (sources: ModuleSources) Res<CompileError> {
-    cst = sources.header.cst;
+    (cst.len() < CstLayout.row_width || cst.len() % CstLayout.row_width != 0) ? false
     row ::= cst.child(0, CstField.any);
     while(row < cst.len(), {
-        check_header_declaration(sources, row) ? .Some(error) => Res.Some(error)
+        value = cst.child(row, CstField.value);
+        spelling = record_member_name(cst, row);
+        cst.is_kind(row, CstKind.declaration) && cst.is_kind(value, kind) && spelling != cst.len() &&
+            same_name_in(source, cst.span_at(spelling), name_source, name) ? true
         row = cst.next_child(0, row + CstLayout.row_width, CstField.any);
     });
-    Res.None()
+    false
 }
 
 check_header_declaration = (sources: ModuleSources, row: usize) Res<CompileError> {
     header_source = sources.header.text;
     header_cst = sources.header.cst;
-    header_cst.is_kind(row, CstKind.impl) || header_cst.is_kind(row, CstKind.import_declaration) ? Res.None()
+    header_cst.is_kind(row, CstKind.import_declaration) ? Res.None()
     declared = header_cst.child(row, CstField.name);
     exported = header_cst.child(declared, CstField.export_marker) != header_cst.len();
     value = header_cst.child(row, CstField.value);
@@ -461,13 +438,13 @@ read_header_definition = (self: MutPtr<SignatureBuilder>, sources: ModuleSources
     header = parameter_declaration(sources.header.text, header_cst, header_fn);
     body = parameter_declaration(source, cst, function);
     collect_parameters(self, header, body, ParameterMode.Header(), sources) ?
-        | .Ok(parameters) => finish_header_definition(self, cst, function, name, parameters, result_type, owner)
+        | .Ok(parameters) => finish_definition(self, cst, function, name, parameters, result_type, true, owner)
         | .Err(error) => header_parameter_error(error)
 }
 
-finish_header_definition = (self: MutPtr<SignatureBuilder>, cst: Slice<u8>, function: usize, name: usize,
-                            parameters: Parameters, result_type: TypeId, owner: TypeId) Res<SignatureRows, CompileError> {
-    rows = function_rows(cst, name, parameters, true, result_type, cst.child(function, CstField.body), owner);
+finish_definition = (self: MutPtr<SignatureBuilder>, cst: Slice<u8>, function: usize, name: usize,
+                     parameters: Parameters, result_type: TypeId, exported: bool, owner: TypeId) Res<SignatureRows, CompileError> {
+    rows = function_rows(cst, name, parameters, exported, result_type, cst.child(function, CstField.body), owner);
     (owner.index == 0) ? Res.Ok(rows)
     table = self.replace(empty_signature_builder());
     valid = method_receiver_matches(table, parameters, owner);
@@ -477,7 +454,7 @@ finish_header_definition = (self: MutPtr<SignatureBuilder>, cst: Slice<u8>, func
 }
 
 method_receiver_matches = (table: Ptr<SignatureBuilder>, parameters: Parameters, owner: TypeId) bool {
-    parameters.count != 0 && storage_value_type(table, table.parameter_at(parameters.start).type_id).index == owner.index
+    parameters.count != 0 && receiver_value_type(table, table.parameter_at(parameters.start).type_id).index == owner.index
 }
 
 header_parameter_error = (error: CompileError) Res<SignatureRows, CompileError> {
@@ -491,35 +468,92 @@ catalog_record_type = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, n
     matching_record_type(storage, sources, sources.interface.text, name, no_type(), true)
 }
 
+MethodContainer = { row: usize, body: usize, owner: TypeId, paired: bool }
+
 collect_methods = (storage: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
-    source = sources.local;
-    cst = source.cst;
-    name = cst.span_at(cst.child(row, CstField.target));
-    owner = find_record_in(storage, sources, source.text, name);
-    (owner.index == 0) ? discard_signatures(storage, error_at(DiagnosticCode.InvalidImplReceiver(), name))
-    body = cst.child(row, CstField.body);
-    collect_method_members(storage, sources, row, cst.child(body, CstField.any), owner)
+    cst = sources.local.cst;
+    paired = cst.is_kind(row, CstKind.impl);
+    paired && !valid_impl(sources.local, row) ?
+        discard_signatures(storage, error_at(DiagnosticCode.ExpectedImplMember(), cst.span_at(row)))
+    body = paired ? | true => cst.child(row, CstField.body) | false => cst.child(row, CstField.value);
+    target = paired ? | true => cst.child(row, CstField.target) | false => record_member_name(cst, row);
+    owner = find_record_in(storage, sources, sources.local.text, cst.span_at(target));
+    paired && owner.index == 0 ? discard_signatures(storage, error_at(DiagnosticCode.InvalidImplReceiver(), cst.span_at(target)))
+    group = MethodContainer(row: row, body: body, owner: owner, paired: paired);
+    collect_method_members(storage, sources, group, cst.child(body, CstField.any))
 }
 
-collect_method_members = (storage: SignatureBuilder, sources: ModuleSources, impl: usize, member: usize,
-                          owner: TypeId) Res<SignatureBuilder, CompileError> {
+collect_method_members = (storage: SignatureBuilder, sources: ModuleSources, group: MethodContainer,
+                          member: usize) Res<SignatureBuilder, CompileError> {
     source = sources.local;
     cst = source.cst;
     (member == cst.len()) ? Res.Ok(storage)
-    name = record_member_name(cst, member);
-    lookup_signature(storage, sources, source.text, cst.span_at(name), SignatureLookup.Method(owner)) ? .Some(_) =>
-        discard_signatures(storage, error_at(DiagnosticCode.DuplicateImplMethod(), cst.span_at(name)))
-    header_method = find_impl_method(source, sources.header, impl, member);
-    function = cst.child(member, CstField.value);
-    next = cst.next_child(cst.child(impl, CstField.body), member + CstLayout.row_width, CstField.any);
-    signatures ::= storage;
-    rows = read_header_definition(signatures, sources, function, name, header_method, owner);
-    updated = append_method_signature(signatures, cst, rows).try();
-    collect_method_members(updated, sources, impl, next, owner)
+    next = cst.next_child(group.body, member + CstLayout.row_width, CstField.any);
+    tree = cst_view(cst);
+    !group.paired && !is_inline_method(tree, CstNodeId(offset: member)) ?
+        collect_method_members(storage, sources, group, next)
+    updated = collect_method_member(storage, sources, group, member).try();
+    collect_method_members(updated, sources, group, next)
 }
 
-append_method_signature = (storage: SignatureBuilder, cst: Slice<u8>, rows: Res<SignatureRows, CompileError>) Res<SignatureBuilder, CompileError> {
+collect_method_member = (storage: SignatureBuilder, sources: ModuleSources, group: MethodContainer,
+                         member: usize) Res<SignatureBuilder, CompileError> {
+    cst = sources.local.cst;
+    owner = group.owner;
+    (owner.index == 0) ? discard_signatures(storage, error_at(DiagnosticCode.InvalidImplReceiver(), cst.span_at(group.row)))
+    signatures ::= storage;
+    rows = group.paired ?
+        | true => read_paired_method(signatures, sources, group.row, member, owner)
+        | false => read_inline_method(signatures, sources, group.row, member, owner);
+    register_function(signatures, sources, rows)
+}
+
+read_paired_method = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, impl: usize, member: usize,
+                       owner: TypeId) Res<SignatureRows, CompileError> {
+    cst = sources.local.cst;
+    span = cst.span_at(member);
+    !valid_impl_member(cst, member, false) ? Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), span))
+    header = find_impl_method(sources.local, sources.header, impl, member);
+    (header == sources.header.cst.len()) ? Res.Err(error_at(DiagnosticCode.MissingImplSignature(), span))
+    read_header_definition(storage, sources, cst.child(member, CstField.value), record_member_name(cst, member), header, owner)
+}
+
+read_inline_method = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, record: usize, member: usize,
+                      owner: TypeId) Res<SignatureRows, CompileError> {
+    cst = sources.local.cst;
+    record_name = cst.child(record, CstField.name);
+    name = cst.child(member, CstField.name);
+    cst.child(record_name, CstField.type_parameters) != cst.len() ?
+        Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), cst.span_at(member)))
+    exported = cst.child(name, CstField.export_marker) != cst.len();
+    (exported && (sources.header.cst.len() != 0 || cst.child(record_name, CstField.export_marker) == cst.len())) ?
+        Res.Err(error_at(DiagnosticCode.HeaderMismatch(), cst.span_at(member)))
+    read_signature_rows(storage, sources, member, owner)
+}
+
+collect_function = (storage: SignatureBuilder, sources: ModuleSources, declaration: usize) Res<SignatureBuilder, CompileError> {
+    signatures ::= storage;
+    rows = read_signature_rows(signatures, sources, declaration, no_type());
+    register_function(signatures, sources, rows)
+}
+
+register_function = (storage: SignatureBuilder, sources: ModuleSources, rows: Res<SignatureRows, CompileError>) Res<SignatureBuilder, CompileError> {
     rows ?
-        | .Ok(value) => append_signature(storage, cst, cst, value, DeclarationOrigin.Implementation())
+        | .Ok(value) => append_local_function(storage, sources, value)
         | .Err(error) => discard_signatures(storage, error)
+}
+
+append_local_function = (storage: SignatureBuilder, sources: ModuleSources, rows: SignatureRows) Res<SignatureBuilder, CompileError> {
+    local = sources.local;
+    name = local.cst.span_at(rows.name);
+    method = rows.method_owner.index != 0;
+    lookup = method ? | true => SignatureLookup.Method(rows.method_owner) | false => SignatureLookup.Unqualified();
+    lookup_signature(storage, sources, local.text, name, lookup) ? .Some(_) =>
+        discard_signatures(storage, error_at(duplicate_function_code(method), name))
+    append_signature(storage, local.cst, local.cst, rows, DeclarationOrigin.Implementation())
+}
+
+duplicate_function_code = (method: bool) DiagnosticCode {
+    method ? DiagnosticCode.DuplicateImplMethod()
+    DiagnosticCode.DuplicateFunction()
 }

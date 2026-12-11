@@ -1,14 +1,19 @@
-{new_dyn_vec, push_mut} = storage
+{Vector, new_dyn_vec, push_mut} = storage
 
-new_index = () Index { Index(values: new_dyn_vec<IndexEntry>()) }
+new_index* = () Index { Index(values: new_dyn_vec<IndexEntry>()) }
 
-Index.impl({
-    add = (self: MutPtr<Index>, entry: IndexEntry) bool {
+IndexEntry* = { key*: usize, value*: usize }
+
+Index* = {
+    values:: Vector<IndexEntry>,
+
+    add* = (self: MutPtr<Index>, entry: IndexEntry) bool {
         self.values.push_mut(entry) ? .Some(_) => false
         true
-    }
+    },
 
-    sort = (self: MutPtr<Index>) bool {
+    // Sort after adding entries and before looking them up. Equal keys sort by descending value.
+    sort* = (self: MutPtr<Index>) bool {
         width :: usize = 1;
         while(width < self.values.len(), {
             previous = self.replace(new_index());
@@ -19,9 +24,9 @@ Index.impl({
             width = width + width;
         });
         true
-    }
+    },
 
-    lower_bound = (self: Ptr<Index>, key: usize) usize {
+    lower_bound* = (self: Ptr<Index>, key: usize) usize {
         begin :: usize = 0;
         end ::= self.len();
         while(begin < end, {
@@ -31,12 +36,12 @@ Index.impl({
             end = smaller ? | true => end | false => middle;
         });
         begin
-    }
+    },
 
-    at = (self: Ptr<Index>, position: usize) IndexEntry { self.values.at(position) }
-    len = (self: Ptr<Index>) usize { self.values.len() }
-    release = (self: Index) () { self.values.release() }
-})
+    at* = (self: Ptr<Index>, position: usize) IndexEntry { self.values.at(position) },
+    len* = (self: Ptr<Index>) usize { self.values.len() },
+    release* = (self: Index) () { self.values.release() },
+}
 
 restore_index = (self: MutPtr<Index>, previous: Index, partial: Index) bool {
     partial.release();

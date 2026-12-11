@@ -44,6 +44,7 @@ constexpr std::string_view let_statement = "let_statement";
 constexpr std::string_view match_arm = "match_arm";
 constexpr std::string_view match_expression = "match_expression";
 constexpr std::string_view member_expression = "member_expression";
+constexpr std::string_view member_declaration = "member_declaration";
 constexpr std::string_view named_argument = "named_argument";
 constexpr std::string_view number_literal = "number_literal";
 constexpr std::string_view parenthesized_expression = "parenthesized_expression";
@@ -524,28 +525,6 @@ bool plain_definition(TSNode decl) {
     return is(field(decl, field_name::op), node_kind::equals) && ts_node_is_null(field(decl, field_name::type));
 }
 
-RecordDecl read_record(Ast& ast, TSNode decl, TSNode body) {
-    const auto name = field(decl, field_name::name);
-    require(plain_definition(decl), decl, DiagnosticCode::ExpectedPlainRecord);
-    const bool exported = !ts_node_is_null(field(name, field_name::exported));
-    RecordDecl record{identifier(field(name, field_name::name)),
-                      exported, {}, read_type_parameters(name, false)};
-    record.fields = read_children(body, [&](TSNode member) {
-        const auto field_name_node = field(member, field_name::name);
-        const auto marker = field(member, field_name::mutability);
-        const bool writable = is(marker, node_kind::double_colon);
-        require((is(marker, node_kind::colon) || writable) &&
-                    ts_node_is_null(field(member, field_name::value)) &&
-                    ts_node_is_null(field(field_name_node, field_name::type_parameters)),
-                member, DiagnosticCode::ExpectedPlainRecordField);
-        return RecordFieldDecl{identifier(field(field_name_node, field_name::name)),
-                               read_type(ast, field(member, field_name::type)),
-                               !ts_node_is_null(field(field_name_node, field_name::exported)), writable};
-    });
-    require(!record.fields.empty(), body, DiagnosticCode::ExpectedRecordFields);
-    return record;
-}
-
 VariantDecl read_variant(Ast& ast, TSNode decl, TSNode body) {
     const auto name = field(decl, field_name::name);
     require(plain_definition(decl) &&
@@ -606,11 +585,9 @@ std::vector<Parameter> read_parameters(Ast& ast, TSNode fn) {
     });
 }
 
-bool has_method_signature(TSNode body) {
-    for (const auto member : NamedChildren{body}) {
-        if (is(field(member, field_name::type), node_kind::function_signature)) return true;
-    }
-    return false;
+bool starts_with_trait_signature(TSNode body) {
+    const auto member = *NamedChildren{body}.begin();
+    return !ts_node_is_null(member) && is(field(member, field_name::type), node_kind::function_signature);
 }
 
 TraitDecl read_trait(Ast& ast, TSNode decl, TSNode body) {
@@ -692,16 +669,14 @@ std::vector<TypeParameter> read_type_parameters(TSNode fn, bool exported) {
     });
 }
 
-Function read_function(const ReadContext& context, TSNode decl, SourceKind kind) {
-    const auto name = field(decl, field_name::name);
-    const auto fn = function_value(decl, kind);
+Function read_function_signature(const ReadContext& context, TSNode name, TSNode fn, SourceKind kind) {
     const auto return_type = field(fn, field_name::return_type);
     std::optional<TypeSyntaxId> return_annotation;
     if (!ts_node_is_null(return_type)) {
         return_annotation = read_type(context.ast, return_type);
     }
     const bool exported = !ts_node_is_null(field(name, field_name::exported));
-    Function function{
+    return {
         identifier(field(name, field_name::name)),
         exported,
         read_type_parameters(fn, exported && kind == SourceKind::Implementation),
@@ -709,6 +684,11 @@ Function read_function(const ReadContext& context, TSNode decl, SourceKind kind)
         return_annotation,
         {}, {}, {}, {}, {},
     };
+}
+
+Function read_function(const ReadContext& context, TSNode decl, SourceKind kind) {
+    const auto fn = function_value(decl, kind);
+    auto function = read_function_signature(context, field(decl, field_name::name), fn, kind);
     if (is(fn, node_kind::function)) {
         function.body = read_block(function, context, field(fn, field_name::body));
         if (kind == SourceKind::Interface) function.interface_definition = span(decl);
@@ -900,6 +880,58 @@ struct FunctionDeclaration {
     std::optional<std::size_t> method_signature;
 };
 
+std::size_t add_method(ReadContext& context, ImplDecl& impl, Function function) {
+    function.derived_name = impl_symbol(source_text(context.source, impl.target),
+                                        source_text(context.source, function.name));
+    const auto index = context.ast.functions.size();
+    impl.methods.push_back({function.name, index});
+    context.ast.functions.push_back(std::move(function));
+    return index;
+}
+
+RecordDecl read_record(ReadContext& context, TSNode decl, TSNode body, SourceKind kind,
+                       std::vector<FunctionDeclaration>& functions) {
+    const auto name = field(decl, field_name::name);
+    require(plain_definition(decl), decl, DiagnosticCode::ExpectedPlainRecord);
+    const bool exported = !ts_node_is_null(field(name, field_name::exported));
+    RecordDecl record{identifier(field(name, field_name::name)),
+                      exported, {}, read_type_parameters(name, false)};
+    auto& ast = context.ast;
+    ImplDecl methods{record.name, std::nullopt, {}};
+    for (const auto member : NamedChildren{body}) {
+        const auto value = field(member, field_name::value);
+        if (is(value, node_kind::function)) {
+            require(kind == SourceKind::Implementation && record.type_parameters.empty(),
+                    member, DiagnosticCode::ExpectedMethodBinding);
+            const auto name = field(member, field_name::name);
+            require(is(field(member, field_name::op), node_kind::equals) &&
+                        ts_node_is_null(field(name, field_name::type_parameters)) &&
+                        ts_node_is_null(field(value, field_name::type_parameters)),
+                    member, DiagnosticCode::ExpectedMethodBinding);
+            auto function = read_function_signature(context, name, value, kind);
+            require(!function.exported || (exported && !ast.interface_source), name, DiagnosticCode::HeaderMismatch);
+            functions.push_back({member, add_method(context, methods, std::move(function))});
+            continue;
+        }
+        const auto field_name_node = field(member, field_name::name);
+        const auto marker = field(member, field_name::mutability);
+        const bool writable = is(marker, node_kind::double_colon);
+        require((is(marker, node_kind::colon) || writable) &&
+                    ts_node_is_null(field(member, field_name::value)) &&
+                    ts_node_is_null(field(field_name_node, field_name::type_parameters)),
+                member, DiagnosticCode::ExpectedPlainRecordField);
+        record.fields.push_back({identifier(field(field_name_node, field_name::name)),
+                               read_type(ast, field(member, field_name::type)),
+                               !ts_node_is_null(field(field_name_node, field_name::exported)), writable});
+    }
+    if (!methods.methods.empty()) {
+        context.qualifiers.insert(source_text(context.source, record.name));
+        ast.implementations.push_back(std::move(methods));
+    }
+    require(!record.fields.empty(), body, DiagnosticCode::ExpectedRecordFields);
+    return record;
+}
+
 void read_impl(ReadContext& context, TSNode decl, SourceKind kind,
                std::vector<FunctionDeclaration>& functions) {
     auto& ast = context.ast;
@@ -925,11 +957,9 @@ void read_impl(ReadContext& context, TSNode decl, SourceKind kind,
                     member, DiagnosticCode::ExpectedImplSignature);
             require(ts_node_is_null(field(value, field_name::type_parameters)),
                     value, DiagnosticCode::UnsupportedGenericDeclaration);
-            context.method_signatures.try_emplace(key, ast.functions.size());
-            impl.methods.push_back({slot, ast.functions.size()});
-            ast.functions.push_back({slot, true, {}, read_parameters(ast, value),
-                                     read_type(ast, field(value, field_name::return_type)),
-                                     {}, {}, {}, {}, {}, impl_symbol(owner, method_name)});
+            const auto index = add_method(context, impl, {slot, true, {}, read_parameters(ast, value),
+                read_type(ast, field(value, field_name::return_type)), {}, {}, {}, {}, {}});
+            context.method_signatures.try_emplace(key, index);
             continue;
         }
         require(is(field(member, field_name::op), node_kind::equals) &&
@@ -980,9 +1010,9 @@ std::vector<FunctionDeclaration> read_declarations(ReadContext& context, TSNode 
                    is(field(child, field_name::op), node_kind::colon) && is(value, node_kind::function_signature)) {
             ast.natives.push_back(read_foreign_signature(ast, child, value));
         } else if (declaration && is(value, node_kind::struct_body)) {
-            if (has_method_signature(value)) ast.traits.push_back(read_trait(ast, child, value));
+            if (starts_with_trait_signature(value)) ast.traits.push_back(read_trait(ast, child, value));
             else {
-                auto record = read_record(ast, child, value);
+                auto record = read_record(context, child, value, kind, functions);
                 auto& records = record.type_parameters.empty() ? ast.records : ast.generic_records;
                 records.push_back(std::move(record));
             }
@@ -999,9 +1029,21 @@ std::vector<FunctionDeclaration> read_declarations(ReadContext& context, TSNode 
     return functions;
 }
 
+void read_method_body(const ReadContext& context, const FunctionDeclaration& declaration) {
+    const auto node = declaration.node;
+    const auto fn = field(node, field_name::value);
+    auto& function = context.ast.functions.at(*declaration.method_signature);
+    if (is(node, node_kind::member_declaration)) {
+        function.body = read_block(function, context, field(fn, field_name::body));
+    } else {
+        read_interface_body(context, node, fn, function);
+    }
+}
+
 void read_functions(ReadContext& context, TSNode root, SourceKind kind) {
     for (const auto& declaration : read_declarations(context, root, kind)) {
-        context.ast.functions.push_back(read_function(context, declaration.node, kind));
+        if (declaration.method_signature) read_method_body(context, declaration);
+        else context.ast.functions.push_back(read_function(context, declaration.node, kind));
     }
 }
 
@@ -1026,7 +1068,7 @@ void read_paired_functions(ReadContext& context, TSNode implementation, TSNode c
     const auto public_count = ast.functions.size();
     for (const auto& [decl, method_signature] : read_declarations(context, implementation, SourceKind::Implementation)) {
         if (method_signature) {
-            read_interface_body(context, decl, field(decl, field_name::value), ast.functions[*method_signature]);
+            read_method_body(context, {decl, method_signature});
             continue;
         }
         const auto name = field(field(decl, field_name::name), field_name::name);

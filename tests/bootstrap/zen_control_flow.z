@@ -109,3 +109,19 @@ trace_record_operands* = (fd: usize, enabled: bool) usize {
         marked(fd, "Y", 9)
     marked(fd, "N", 0)
 }
+
+FirstMeasure = {
+    value: usize,
+    measure = (self: FirstMeasure) usize { self.value },
+}
+
+SecondMeasure = {
+    measure = (self: SecondMeasure) usize { self.value + 1 },
+    value: usize,
+}
+
+trace_inline_methods* = (fd: usize, value: usize) usize {
+    first = FirstMeasure(value: value);
+    second = SecondMeasure(value: value);
+    marked(fd, "M", first.measure() + second.measure())
+}

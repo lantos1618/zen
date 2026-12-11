@@ -4,7 +4,9 @@
 ImplSource* = { text*: Slice<u8>, cst*: Slice<u8> }
 
 find_impl_method*: (source: Ptr<ImplSource>, target: Ptr<ImplSource>, impl: usize, member: usize) usize
-check_impl_pairs*: (source: Ptr<ImplSource>, header: Ptr<ImplSource>) Res<CompileError>
+check_header_methods*: (header: Ptr<ImplSource>, source: Ptr<ImplSource>, impl: usize) Res<CompileError>
+valid_impl*: (source: Ptr<ImplSource>, row: usize) bool
+valid_impl_member*: (cst: Slice<u8>, member: usize, header: bool) bool
 check_trait_bound*: (header: Ptr<ImplSource>, receiver: Span, trait: Span) Res<CompileError>
 find_aggregate*: (header: Ptr<ImplSource>, name: Span) usize
 check_trait_members*: (header: Ptr<ImplSource>, contract: Ptr<ImplSource>, impl: usize, declared: usize,

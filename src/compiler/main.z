@@ -3,166 +3,76 @@
 {ModuleSources, SignatureTable, CheckedSignature, declaration_error, is_header_template, is_interface_template} = signature_table
 {load_signatures} = signatures
 {ImplSource} = impls
-{CheckedBody} = checked_body
 {check_body} = sema
-{VerifiedLinearBody, validate_body, verify_linear_body} = ir_validate
-{check_ownership} = ownership
 {LoweredBody, lower_body} = ir
-{CWriter, start_c_output, check_output_symbols} = emit_c
+{ModuleWriter, buffer_output, start_c_output, check_output_symbols} = emit_c
 {TextWriter} = text_writer
-{start_ir_output, write_linear_ir} = ir_write
+{start_ir_output, write_ir_body} = ir_write
 
-discard_output = (writer: CWriter, error: CompileError) Res<CWriter, CompileError> {
+definition_source = (sources: ModuleSources, signature: CheckedSignature) ImplSource {
+    is_header_template(signature) ? sources.header
+    is_interface_template(signature) ? sources.interface
+    sources.local
+}
+
+lower_definition = (definition: ImplSource, signatures: Ptr<SignatureTable>,
+                    signature: CheckedSignature) Res<LoweredBody, CompileError> {
+    checked = check_body(definition, signatures, signature, signature.body).try();
+    lower_body(checked, signatures, definition.text, signature)
+}
+
+remap_body_error = (signature: CheckedSignature, error: CompileError) CompileError {
+    is_header_template(signature) || is_interface_template(signature) ?
+        declaration_error(signature.origin, error.code, Span(begin: error.begin, end: error.end))
+    error
+}
+
+lower_signature = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<LoweredBody, CompileError> {
+    definition = definition_source(signatures.sources(), signature);
+    lower_definition(definition, signatures, signature) ?
+        | .Ok(lowered) => Res.Ok(lowered)
+        | .Err(error) => Res.Err(remap_body_error(signature, error))
+}
+
+start_output = (mode: CompileOutput, signatures: Ptr<SignatureTable>) ModuleWriter {
+    mode ?
+        | .C => start_c_output(signatures.sources().local.text, signatures)
+        | .Ir => buffer_output(start_ir_output(signatures))
+}
+
+write_body = (writer: ModuleWriter, mode: CompileOutput, signatures: Ptr<SignatureTable>, index: usize,
+              signature: CheckedSignature, body: LoweredBody) ModuleWriter {
+    mode ?
+        | .C => writer.write_body(signatures, signature, body)
+        | .Ir => buffer_output(write_ir_body(writer.into_text(), signatures, index, body))
+}
+
+discard_output = (writer: ModuleWriter, error: CompileError) Res<ModuleWriter, CompileError> {
     writer.release();
     Res.Err(error)
 }
 
-check_and_write_body = (writer: CWriter, definition: Ptr<ImplSource>, signatures: Ptr<SignatureTable>,
-                        signature: CheckedSignature) Res<CWriter, CompileError> {
-    check_body(definition.text, definition.cst, signatures, signature, signature.body) ?
-        | .Ok(checked) => write_checked_body(writer, definition.text, signatures, signature, checked)
+write_bodies = (writer: ModuleWriter, mode: CompileOutput, signatures: Ptr<SignatureTable>,
+                index: usize) Res<ModuleWriter, CompileError> {
+    (index == signatures.len()) ? Res.Ok(writer)
+    signature = signatures.at(index);
+    (signature.body == 0) ? write_bodies(writer, mode, signatures, index + 1)
+    lower_signature(signatures, signature) ?
+        | .Ok(body) => write_bodies(write_body(writer, mode, signatures, index, signature, body), mode, signatures, index + 1)
         | .Err(error) => discard_output(writer, error)
 }
 
-write_checked_body = (writer: CWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>,
-                      signature: CheckedSignature, checked: CheckedBody) Res<CWriter, CompileError> {
-    validate_body(checked, signatures, signature.parameters.count, signature.result_type) ?
-        .Some(error) => discard_checked_output(writer, checked, error)
-    check_ownership(checked, signatures, signature) ? .Some(error) => discard_checked_output(writer, checked, error)
-    lower_body(checked, signatures, source) ?
-        | .Ok(lowered) => Res.Ok(writer.write_body(signatures, signature, lowered))
-        | .Err(error) => discard_output(writer, error)
+finish_output = (writer: ModuleWriter, mode: CompileOutput, signatures: Ptr<SignatureTable>, fd: usize) Res<CompileError> {
+    mode ?
+        | .C => writer.finish(signatures, fd)
+        | .Ir => writer.into_text().finish(fd)
 }
 
-verify_owned_linear = (checked: CheckedBody, signatures: Ptr<SignatureTable>,
-                       signature: CheckedSignature) Res<VerifiedLinearBody, CompileError> {
-    verify_linear_body(checked, signatures, signature) ?
-        | .Ok(verified) => check_linear_ownership(checked, signatures, signature, verified)
-        | .Err(error) => discard_linear_body(checked, error)
-}
-
-discard_linear_body = (checked: CheckedBody, error: CompileError) Res<VerifiedLinearBody, CompileError> {
-    checked.release();
-    Res.Err(error)
-}
-
-check_linear_ownership = (checked: CheckedBody, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
-                          verified: VerifiedLinearBody) Res<VerifiedLinearBody, CompileError> {
-    ownership = check_ownership(checked, signatures, signature);
-    checked.release();
-    ownership ? .Some(error) => discard_verified_linear(verified, error)
-    Res.Ok(verified)
-}
-
-discard_verified_linear = (verified: VerifiedLinearBody, error: CompileError) Res<VerifiedLinearBody, CompileError> {
-    verified.release();
-    Res.Err(error)
-}
-
-discard_checked_output = (writer: CWriter, checked: CheckedBody, error: CompileError) Res<CWriter, CompileError> {
-    checked.release();
-    discard_output(writer, error)
-}
-
-check_and_write_template = (writer: CWriter, definition: Ptr<ImplSource>, signatures: Ptr<SignatureTable>,
-                            signature: CheckedSignature) Res<CWriter, CompileError> {
-    check_and_write_body(writer, definition, signatures, signature) ?
-        | .Ok(output) => Res.Ok(output)
-        | .Err(error) => Res.Err(declaration_error(signature.origin, error.code, Span(begin: error.begin, end: error.end)))
-}
-
-check_available_body = (writer: CWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CWriter, CompileError> {
-    sources = signatures.sources();
-    is_header_template(signature) ?
-        check_and_write_template(writer, sources.header, signatures, signature)
-    is_interface_template(signature) ?
-        check_and_write_template(writer, sources.interface, signatures, signature)
-    check_and_write_body(writer, sources.local, signatures, signature)
-}
-
-check_and_write_bodies = (writer: CWriter, signatures: Ptr<SignatureTable>, index: usize) Res<CWriter, CompileError> {
-    (index == signatures.len()) ? Res.Ok(writer)
-    signature = signatures.at(index);
-    (signature.body == 0) ? check_and_write_bodies(writer, signatures, index + 1)
-    output = check_available_body(writer, signatures, signature).try();
-    check_and_write_bodies(output, signatures, index + 1)
-}
-
-compile_bodies = (fd: usize, signatures: Ptr<SignatureTable>) Res<CompileError> {
-    writer = start_c_output(signatures.sources().local.text, signatures);
-    check_and_write_bodies(writer, signatures, 0) ?
-        | .Ok(output) => output.finish(fd)
-        | .Err(error) => Res.Some(error)
-}
-
-discard_ir_output = (writer: TextWriter, error: CompileError) Res<TextWriter, CompileError> {
-    writer.release();
-    Res.Err(error)
-}
-
-write_checked_ir = (writer: TextWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>,
-                    signature: CheckedSignature, checked: CheckedBody) Res<TextWriter, CompileError> {
-    verified_ir_body(checked, signatures, signature) ?
-        | .Ok(verified) => Res.Ok(write_linear_ir(writer, source, signatures, signature, verified))
-        | .Err(error) => discard_ir_output(writer, error)
-}
-
-unsupported_ir = (signature: CheckedSignature) CompileError {
-    declaration_error(signature.origin, DiagnosticCode.UnsupportedIrOutput(), signature.name)
-}
-
-verified_ir_body = (checked: CheckedBody, signatures: Ptr<SignatureTable>,
-                    signature: CheckedSignature) Res<VerifiedLinearBody, CompileError> {
-    validate_body(checked, signatures, signature.parameters.count, signature.result_type) ?
-        .Some(error) => discard_linear_body(checked, error)
-    verify_owned_linear(checked, signatures, signature) ?
-        | .Ok(verified) => Res.Ok(verified)
-        | .Err(error) => ir_body_error(signature, error)
-}
-
-ir_body_error = (signature: CheckedSignature, error: CompileError) Res<VerifiedLinearBody, CompileError> {
-    error.code ?
-        | .UnsupportedSyntax => Res.Err(unsupported_ir(signature))
-        | .InvalidCheckedBody => Res.Err(unsupported_ir(signature))
-        | _ => Res.Err(error)
-}
-
-check_and_write_ir = (writer: TextWriter, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                      signature: CheckedSignature) Res<TextWriter, CompileError> {
-    is_header_template(signature) || is_interface_template(signature) ? discard_ir_output(writer, unsupported_ir(signature))
-    check_body(source, cst, signatures, signature, signature.body) ?
-        | .Ok(checked) => write_checked_ir(writer, source, signatures, signature, checked)
-        | .Err(error) => discard_ir_output(writer, error)
-}
-
-write_ir_bodies = (writer: TextWriter, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                   index: usize) Res<TextWriter, CompileError> {
-    (index == signatures.len()) ? Res.Ok(writer)
-    signature = signatures.at(index);
-    (signature.body == 0) ? write_ir_bodies(writer, source, cst, signatures, index + 1)
-    output = check_and_write_ir(writer, source, cst, signatures, signature).try();
-    write_ir_bodies(output, source, cst, signatures, index + 1)
-}
-
-finish_ir_bodies = (writer: TextWriter, fd: usize, source: Slice<u8>, cst: Slice<u8>,
-                    signatures: Ptr<SignatureTable>) Res<CompileError> {
-    write_ir_bodies(writer, source, cst, signatures, 0) ?
-        | .Ok(output) => output.finish(fd)
-        | .Err(error) => Res.Some(error)
-}
-
-compile_ir_bodies = (fd: usize, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>) Res<CompileError> {
-    start_ir_output(signatures) ?
-        | .Ok(writer) => finish_ir_bodies(writer, fd, source, cst, signatures)
-        | .Err(error) => Res.Some(error)
-}
-
-compile_output = (fd: usize, output: CompileOutput, signatures: Ptr<SignatureTable>) Res<CompileError> {
+compile_output = (fd: usize, mode: CompileOutput, signatures: Ptr<SignatureTable>) Res<CompileError> {
     check_output_symbols(signatures) ? .Some(error) => Res.Some(error)
-    local = signatures.sources().local;
-    output ?
-        | .C => compile_bodies(fd, signatures)
-        | .Ir => compile_ir_bodies(fd, local.text, local.cst, signatures)
+    write_bodies(start_output(mode, signatures), mode, signatures, 0) ?
+        | .Ok(output) => finish_output(output, mode, signatures, fd)
+        | .Err(error) => Res.Some(error)
 }
 
 compile_with_signatures = (fd: usize, output: CompileOutput, signatures: SignatureTable) Res<CompileError> {

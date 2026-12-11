@@ -139,6 +139,10 @@ rollback_entry = (entries: MutPtr<Vector<CheckedSignature>>, count: usize, error
 SignatureTable.impl({
     len = (self: Ptr<SignatureTable>) usize { self.storage.len() }
     at = (self: Ptr<SignatureTable>, index: usize) CheckedSignature { self.storage.at(index) }
+    type_slot_count = (self: Ptr<SignatureTable>) usize { self.storage.types.nodes.len() }
+    type_slot = (self: Ptr<SignatureTable>, type_id: TypeId) Res<TypeSlot> {
+        arena_slot(self.storage.types, type_id)
+    }
     parameter = (self: Ptr<SignatureTable>, list: Parameters, index: usize) CheckedParameter {
         self.storage.parameter_at(list.start + index)
     }
@@ -197,10 +201,12 @@ variant_payload_type = (signatures: Ptr<SignatureTable>, variant: CheckedSignatu
 // A tag equal to the case count means the variant uses a full tag.
 compact_variant_tag = (signatures: Ptr<SignatureTable>, variant: CheckedSignature) usize {
     (variant.constants.count != 2) ? variant.constants.count
-    first = variant_payload_type(signatures, variant, 0).index != 0;
-    second = variant_payload_type(signatures, variant, 1).index != 0;
-    (first == second) ? variant.constants.count
-    first ? 0
+    compact_tag(variant.constants.count, variant_payload_type(signatures, variant, 0), variant_payload_type(signatures, variant, 1))
+}
+
+compact_tag = (count: usize, first: TypeId, second: TypeId) usize {
+    (count != 2 || (first.index == 0) == (second.index == 0)) ? count
+    (first.index != 0) ? 0
     1
 }
 
@@ -423,7 +429,15 @@ record_by_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedS
     find_nominal_type(signatures.storage, type_id)
 }
 
-StorageProperty = { | owns: u8 = 1 | borrows_bytes: u8 = 2 }
+needs_tag_validation = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+    (storage_properties(signatures, type_id) & StorageProperty.checks_tag) != 0
+}
+
+can_copy_record_bytes = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+    signatures.storage.find_record_type(type_id) ? .Some(record) =>
+        (record_storage_properties(signatures.layouts.order, record.signature_index) & StorageProperty.cannot_copy) == 0
+    false
+}
 
 type_owns_storage = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     !is_record_borrow(signatures, type_id) && (storage_properties(signatures, type_id) & StorageProperty.owns) != 0
@@ -434,9 +448,11 @@ type_borrows_bytes = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
 }
 
 scalar_storage_properties = (type_id: TypeId) u8 {
-    (type_id.index == TypeCode.optional_address || type_id.index == TypeCode.owned_address) ? StorageProperty.owns
-    (type_id.index == TypeCode.slice) ? StorageProperty.borrows_bytes
-    0
+    (type_id.index == TypeCode.optional_address || type_id.index == TypeCode.owned_address) ?
+        StorageProperty.owns | StorageProperty.cannot_copy
+    (type_id.index == TypeCode.slice) ? StorageProperty.borrows_bytes | StorageProperty.cannot_copy
+    (type_id.index == 0 || type_id.index == TypeCode.byte || type_id.index == TypeCode.word || type_id.index == TypeCode.usize) ? 0
+    StorageProperty.cannot_copy
 }
 
 storage_properties = (signatures: Ptr<SignatureTable>, type_id: TypeId) u8 {
@@ -447,13 +463,18 @@ storage_properties = (signatures: Ptr<SignatureTable>, type_id: TypeId) u8 {
     0
 }
 
-record_storage_properties = (order: Ptr<Vector<RecordId>>, signature_index: usize) u8 {
+find_record_layout = (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId> {
     index :: usize = 0;
     while(index < order.len(), {
         layout = order.at(index);
-        (layout.signature_index == signature_index) ? layout.storage_properties
+        (layout.signature_index == signature_index) ? Res.Some(layout)
         index = index + 1;
     });
+    Res.None()
+}
+
+record_storage_properties = (order: Ptr<Vector<RecordId>>, signature_index: usize) u8 {
+    find_record_layout(order, signature_index) ? .Some(layout) => layout.storage_properties
     0
 }
 

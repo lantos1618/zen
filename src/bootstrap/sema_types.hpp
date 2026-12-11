@@ -49,9 +49,7 @@ struct PointerSyntax { TypeSyntaxId target; bool writable; };
 [[nodiscard]] std::optional<RecordType> record_instance(const Ast& ast, std::string_view name,
                                                        const std::vector<TypeSyntaxId>& arguments,
                                                        const RecordNames& records, const TypeBindings* types = nullptr);
-[[nodiscard]] std::optional<TypeSyntaxId> type_argument(const Ast& ast, TypeSyntaxId id, Builtin builtin);
 [[nodiscard]] std::optional<PointerSyntax> pointer_syntax(const Ast& ast, TypeSyntaxId id);
-[[nodiscard]] bool is_owned_pointer(const Ast& ast, TypeSyntaxId id, const TypeBindings* types = nullptr);
 [[nodiscard]] VecType bind_vec_type(const Ast& ast, const std::vector<TypeSyntaxId>& arguments, Span span,
                                     const TypeBindings* types = nullptr);
 [[nodiscard]] std::optional<VecType> applied_vec_type(const Ast& ast, TypeSyntaxId id,
@@ -61,6 +59,8 @@ struct PointerSyntax { TypeSyntaxId target; bool writable; };
 
 [[nodiscard]] ValueType native_result(const Ast& ast, TypeSyntaxId id);
 [[nodiscard]] NativeParameter native_parameter(const Ast& ast, TypeSyntaxId id);
+[[nodiscard]] ValueType resolve_record_field_type(const Ast& ast, TypeSyntaxId id, const RecordNames& records,
+                                                  const TypeBindings& bindings);
 [[nodiscard]] TraitType resolve_trait_type(const Ast& ast, TypeSyntaxId id,
                                           const RecordNames& records);
 [[nodiscard]] CheckedFunction check_signature(const Ast& ast, const Function& declaration,

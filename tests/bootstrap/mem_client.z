@@ -72,10 +72,13 @@ check_borrowed_append = (reserved: DynVec<SystemAllocator>, expect_failure: bool
     status_ok = error ?
         | .Some(reason) => expect_failure && !reason.capacity_overflow
         | .None => !expect_failure;
-    want_capacity :: usize = expect_failure ?
+    want_length :: usize = expect_failure ?
         | true => 2
         | false => 3;
-    ok = status_ok && vec.capacity() == want_capacity && has_append_bytes(vec.slice(), want_capacity);
+    want_capacity :: usize = expect_failure ?
+        | true => 2
+        | false => 4;
+    ok = status_ok && vec.capacity() == want_capacity && has_append_bytes(vec.slice(), want_length);
     vec.release();
     ok
 }
@@ -127,14 +130,16 @@ check_limited_append_failure = (vec: DynVec<LimitedAllocator>, reason: AppendErr
 check_limited_append = (initial: DynVec<LimitedAllocator>) bool {
     vec ::= initial;
     (vec.capacity() != 1) ? release_limited_and_fail(vec)
-    vec.append("bc") ? .Some(_) => release_limited_and_fail(vec)
+    vec.append("b") ? .Some(_) => release_limited_and_fail(vec)
+    (vec.capacity() != 2) ? release_limited_and_fail(vec)
+    vec.append("c") ? .Some(_) => release_limited_and_fail(vec)
     error = vec.append("d");
     error ? .Some(reason) => check_limited_append_failure(vec, reason)
     release_limited_and_fail(vec)
 }
 
 check_limited_growth* = () bool {
-    vec = dyn_vec(LimitedAllocator(max_size: 8, allocations_left: 2));
+    vec = dyn_vec(LimitedAllocator(max_size: 3, allocations_left: 3));
     vec.push(0x61) ?
         | .Ok(grown) => check_limited_append(grown)
         | .Err(failure) => release_limited_and_fail(failure.recover())

@@ -1,13 +1,8 @@
-{append_range_reserving} = mem
+{append_range} = mem
 
 append_growing_range = (bytes: DynVec<SystemAllocator>, source: Slice<u8>,
                         begin: usize, count: usize) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
-    capacity = bytes.capacity();
-    // SystemAllocator caps buffers at PTRDIFF_MAX, so doubling capacity fits in usize.
-    minimum_capacity = (capacity - bytes.len() < count) ?
-        | true => capacity + capacity
-        | false => 0;
-    bytes.append_range_reserving(source, begin, count, minimum_capacity)
+    bytes.append_range(source, begin, count)
 }
 
 append_growing_bytes = (bytes: DynVec<SystemAllocator>,

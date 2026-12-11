@@ -1,0 +1,83 @@
+{new_dyn_vec, push_mut} = storage
+
+new_index = () Index { Index(values: new_dyn_vec<IndexEntry>()) }
+
+Index.impl({
+    add = (self: MutPtr<Index>, entry: IndexEntry) bool {
+        self.values.push_mut(entry) ? .Some(_) => false
+        true
+    }
+
+    sort = (self: MutPtr<Index>) bool {
+        width :: usize = 1;
+        while(width < self.values.len(), {
+            previous = self.replace(new_index());
+            merged ::= new_index();
+            !merge_index_runs(merged, previous, width) ? restore_index(self, previous, merged)
+            previous.release();
+            self.replace(merged).release();
+            width = width + width;
+        });
+        true
+    }
+
+    lower_bound = (self: Ptr<Index>, key: usize) usize {
+        begin :: usize = 0;
+        end ::= self.len();
+        while(begin < end, {
+            middle = begin + (end - begin) / 2;
+            smaller = self.at(middle).key < key;
+            begin = smaller ? | true => middle + 1 | false => begin;
+            end = smaller ? | true => end | false => middle;
+        });
+        begin
+    }
+
+    at = (self: Ptr<Index>, position: usize) IndexEntry { self.values.at(position) }
+    len = (self: Ptr<Index>) usize { self.values.len() }
+    release = (self: Index) () { self.values.release() }
+})
+
+restore_index = (self: MutPtr<Index>, previous: Index, partial: Index) bool {
+    partial.release();
+    self.replace(previous).release();
+    false
+}
+
+merge_index_runs = (sorted: MutPtr<Index>, entries: Ptr<Index>, width: usize) bool {
+    count = entries.len();
+    start :: usize = 0;
+    while(start < count, {
+        middle = index_run_end(start, width, count);
+        end = index_run_end(middle, width, count);
+        !merge_index_pair(sorted, entries, start, middle, end) ? false
+        start = end;
+    });
+    true
+}
+
+index_run_end = (start: usize, width: usize, count: usize) usize {
+    (count - start < width) ? count
+    start + width
+}
+
+merge_index_pair = (sorted: MutPtr<Index>, entries: Ptr<Index>, start: usize, middle: usize, end: usize) bool {
+    left ::= start;
+    right ::= middle;
+    while(left < middle || right < end, {
+        first = take_left_entry(entries, left, middle, right, end);
+        index = first ? | true => left | false => right;
+        !sorted.add(entries.at(index)) ? false
+        left = left + first.as_usize();
+        right = right + (!first).as_usize();
+    });
+    true
+}
+
+take_left_entry = (entries: Ptr<Index>, left: usize, middle: usize, right: usize, end: usize) bool {
+    (left == middle) ? false
+    (right == end) ? true
+    first = entries.at(left);
+    second = entries.at(right);
+    first.key < second.key || (first.key == second.key && !(first.value < second.value))
+}

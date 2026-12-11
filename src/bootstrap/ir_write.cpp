@@ -76,26 +76,6 @@ constexpr std::string_view block_open = " {\n";
 
 }  // namespace ir_text
 
-std::string_view ir_opcode(BinaryOp op, ScalarType type) {
-    const auto kind = scalar_primitive(type).kind;
-    const bool floating = kind == ScalarKind::Float;
-    const bool signed_integer = kind == ScalarKind::Signed;
-    switch (op) {
-    case BinaryOp::And: return "and";
-    case BinaryOp::Or: return "or";
-    case BinaryOp::ShiftLeft: return "shl";
-    case BinaryOp::Equal: return "eq";
-    case BinaryOp::NotEqual: return "ne";
-    case BinaryOp::LessThan: return floating ? "flt" : signed_integer ? "slt" : "ult";
-    case BinaryOp::Add: return floating ? "fadd" : "checked_add";
-    case BinaryOp::Subtract: return floating ? "fsub" : "checked_sub";
-    case BinaryOp::Multiply: return floating ? "fmul" : "checked_mul";
-    case BinaryOp::Divide: return floating ? "fdiv" : signed_integer ? "sdiv" : "udiv";
-    case BinaryOp::Remainder: return signed_integer ? "srem" : "urem";
-    }
-    fail_internal(InternalErrorCode::UnknownBinaryOperation);
-}
-
 }  // namespace
 
 std::ostream& IrWriter::write_ir_type(std::ostream& out, const ValueType& type, const IrModule& module) {
@@ -184,17 +164,10 @@ std::ostream& IrWriter::write_value(std::ostream& out, const IrModule::Value& va
 
 void IrWriter::write_call(std::ostream& out, const IrModule& module, const IrModule::Call& call) {
     out << ir_text::call_prefix;
-    const auto* imported = std::visit(Overloaded{
-        [&](FunctionId id) -> const NativeFunction* {
-            write_function_name(out, module, id);
-            return nullptr;
-        },
-        [&](NativeFunctionId id) {
-            const auto& native = module.natives_.at(id.index);
-            out << native.name;
-            return &native;
-        },
-    }, call.callee);
+    const auto* native = std::get_if<NativeFunctionId>(&call.callee);
+    const auto* imported = native ? &module.natives_.at(native->index) : nullptr;
+    if (imported) out << imported->name;
+    else write_function_name(out, module, std::get<FunctionId>(call.callee));
     out << '(';
     writer_text::write_comma_list(out, call.arguments.size(), [&](std::size_t i) {
         std::visit(Overloaded{
@@ -337,7 +310,7 @@ void IrWriter::write_instruction(std::ostream& out, const IrModule& module, cons
             write_register(out << ir_text::read_local, local.local.id);
         },
         [&](const IrModule::Binary& op) {
-            write_value(out << ir_opcode(op.op, op.operand_type) << ' ', op.left) << writer_text::list_separator;
+            write_value(out << binary_ir_opcode(op.op, op.operand_type) << ' ', op.left) << writer_text::list_separator;
             write_value(out, op.right);
         },
         [&](const IrModule::UnaryNegation& negate) {

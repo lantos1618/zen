@@ -10,6 +10,8 @@
 
 namespace zen {
 
+inline constexpr char interface_extension[] = ".zh";
+
 struct HeaderOutput {};
 struct LibraryOutput { const char* header; };
 struct ExecutableOutput {};

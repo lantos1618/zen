@@ -1,4 +1,5 @@
-{TypeCode} = primitives
+{TypeCode, no_type} = primitives
+{empty_span} = syntax
 
 make_checked_body = (expressions: Vector<CheckedExpr>, arguments: Vector<CheckedArgument>,
                      statements: Vector<CheckedStmt>, first: StmtId) CheckedBody {
@@ -22,23 +23,7 @@ memory_argument_type = (slot: usize, second: TypeId) TypeId {
     TypeId(index: TypeCode.usize)
 }
 
-selection_subject = (test: SelectionTest) ExprId {
-    test ?
-        | .Boolean(subject) => subject
-        | .Present(payload) => payload.subject
-}
-
-propagates_error = (expr: CheckedExpr) bool {
-    expr.node ?
-        | .Try(_) => true
-        | .Call(call) => evaluation_propagates(call.evaluation)
-        | .Binary(binary) => evaluation_propagates(binary.evaluation)
-        | .Field(field) => evaluation_propagates(field.evaluation)
-        | .LogicalAnd(logical) => evaluation_propagates(logical.evaluation)
-        | .LogicalOr(logical) => evaluation_propagates(logical.evaluation)
-        | .Not(logical) => evaluation_propagates(logical.evaluation)
-        | _ => false
-}
+propagates_error = (expr: CheckedExpr) bool { evaluation_propagates(expr.evaluation) }
 
 is_simple_expression = (expr: CheckedExpr) bool {
     expr.node ?
@@ -49,47 +34,32 @@ is_simple_expression = (expr: CheckedExpr) bool {
         | _ => false
 }
 
-references_parameter = (node: CheckedExprNode, index: usize) bool {
-    node ? | .Parameter(parameter) => parameter == index | _ => false
-}
-
-references_local = (node: CheckedExprNode, name: Span) bool {
-    node ? | .Local(local) => local.name.begin == name.begin | _ => false
-}
-
 CheckedBody.impl({
-    uses_parameter = (self: Ptr<CheckedBody>, index: usize) bool {
-        cursor :: usize = 0;
-        while(cursor < self.expressions.len(), {
-            expression = self.expressions.at(cursor);
-            references_parameter(expression.node, index) ? true
-            cursor = cursor + 1;
-        });
-        false
-    }
-
-    uses_local_after = (self: Ptr<CheckedBody>, name: Span, after: ExprId) bool {
-        cursor :: usize = after.index;
-        while(cursor < self.expressions.len(), {
-            expression = self.expressions.at(cursor);
-            references_local(expression.node, name) ? true
-            cursor = cursor + 1;
-        });
-        false
-    }
-
     argument = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) CheckedArgument {
         self.arguments.at(arguments.start + index)
     }
 
     expression_count = (self: Ptr<CheckedBody>) usize { self.expressions.len() }
     statement_count = (self: Ptr<CheckedBody>) usize { self.statements.len() }
-    argument_count = (self: Ptr<CheckedBody>) usize { self.arguments.len() }
+    has_arguments = (self: Ptr<CheckedBody>, range: Arguments) bool {
+        count = self.arguments.len();
+        !(count < range.start) && !(count - range.start < range.count)
+    }
     first_statement = (self: Ptr<CheckedBody>) StmtId { self.first }
 
     expr = (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr> {
         (id.index == 0) ? Res.None()
         self.expressions.get(id.index - 1)
+    }
+
+    type_of = (self: Ptr<CheckedBody>, id: ExprId) TypeId {
+        self.expr(id) ? .Some(expression) => expression.type_id
+        no_type()
+    }
+
+    span_of = (self: Ptr<CheckedBody>, id: ExprId) Span {
+        self.expr(id) ? .Some(expression) => expression.span
+        empty_span()
     }
 
     expression_at = (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr {
@@ -107,3 +77,14 @@ CheckedBody.impl({
         self.arguments.release()
     }
 })
+
+// Positive even keys denote parameter positions. Odd keys denote source offsets.
+parameter_key = (index: usize) usize { index + index + 2 }
+local_key = (name: Span) usize { name.begin + name.begin + 1 }
+
+binding_key = (node: CheckedExprNode) usize {
+    node ?
+        | .Parameter(index) => parameter_key(index)
+        | .Local(local) => local_key(local.name)
+        | _ => BindingKey.missing
+}

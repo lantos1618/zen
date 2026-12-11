@@ -32,6 +32,20 @@ constexpr std::array scalar_primitives{
     ScalarPrimitive{ScalarType::F64, "f64", 64, "double", ScalarKind::Float},
 };
 
+constexpr std::array binary_primitives{
+    BinaryPrimitive{BinaryOp::And, "&", "and"},
+    BinaryPrimitive{BinaryOp::Or, "|", "or"},
+    BinaryPrimitive{BinaryOp::ShiftLeft, "<<", "shl"},
+    BinaryPrimitive{BinaryOp::Equal, "==", "eq", {}, "eq"},
+    BinaryPrimitive{BinaryOp::NotEqual, "!=", "ne", {}, "ne"},
+    BinaryPrimitive{BinaryOp::LessThan, "<", "ult", "slt", "flt"},
+    BinaryPrimitive{BinaryOp::Add, "+", "checked_add", {}, "fadd", "__builtin_add_overflow"},
+    BinaryPrimitive{BinaryOp::Subtract, "-", "checked_sub", {}, "fsub", "__builtin_sub_overflow"},
+    BinaryPrimitive{BinaryOp::Multiply, "*", "checked_mul", {}, "fmul", "__builtin_mul_overflow"},
+    BinaryPrimitive{BinaryOp::Divide, "/", "udiv", "sdiv", "fdiv"},
+    BinaryPrimitive{BinaryOp::Remainder, "%", "urem", "srem"},
+};
+
 struct BuiltinPrimitive {
     BuiltinKind kind;
     Builtin id;
@@ -84,6 +98,9 @@ constexpr bool unique_keys(const Entries& entries, Key key) {
 static_assert(scalar_primitives.size() == static_cast<std::size_t>(ScalarType::Count));
 static_assert(ordered_ids(scalar_primitives, [](const ScalarPrimitive& item) { return item.type; }));
 static_assert(unique_keys(scalar_primitives, [](const ScalarPrimitive& item) { return item.name; }));
+static_assert(binary_primitives.size() == static_cast<std::size_t>(BinaryOp::Count));
+static_assert(ordered_ids(binary_primitives, [](const BinaryPrimitive& item) { return item.op; }));
+static_assert(unique_keys(binary_primitives, [](const BinaryPrimitive& item) { return item.symbol; }));
 static_assert(builtin_primitives.size() == static_cast<std::size_t>(Builtin::Count));
 static_assert(ordered_ids(builtin_primitives, [](const BuiltinPrimitive& item) { return item.id; }));
 static_assert(unique_keys(builtin_primitives, [](const BuiltinPrimitive& item) {
@@ -96,6 +113,27 @@ static_assert(fits_unsigned_width(0x100000000, 64));
 static_assert(fits_unsigned_width(std::numeric_limits<std::uint64_t>::max(), 64));
 
 }  // namespace
+
+const BinaryPrimitive& binary_primitive(BinaryOp op) {
+    const auto index = static_cast<std::size_t>(op);
+    if (index >= binary_primitives.size()) fail_internal(InternalErrorCode::UnknownBinaryOperation);
+    return binary_primitives[index];
+}
+
+std::optional<BinaryOp> find_binary_op(std::string_view symbol) {
+    for (const auto& primitive : binary_primitives) {
+        if (primitive.symbol == symbol) return primitive.op;
+    }
+    return std::nullopt;
+}
+
+std::string_view binary_ir_opcode(BinaryOp op, ScalarType type) {
+    const auto& entry = binary_primitive(op);
+    const auto kind = scalar_primitive(type).kind;
+    if (kind == ScalarKind::Float && !entry.ir_float.empty()) return entry.ir_float;
+    if (kind == ScalarKind::Signed && !entry.ir_signed.empty()) return entry.ir_signed;
+    return entry.ir;
+}
 
 bool is_ascii_identifier(std::string_view name) {
     return !name.empty() && is_identifier_start(name.front()) &&

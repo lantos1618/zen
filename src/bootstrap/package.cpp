@@ -21,6 +21,17 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr char c_source_extension[] = ".c";
+constexpr char object_extension[] = ".o";
+constexpr char archive_extension[] = ".a";
+constexpr char archive_prefix[] = "lib";
+constexpr char native_object_infix[] = ".native.";
+constexpr char harness_object_suffix[] = ".harness";
+constexpr char build_directory_name[] = "build";
+constexpr char objects_directory_name[] = "obj";
+constexpr char targets_directory_name[] = "targets";
+constexpr char build_directory_template[] = "zen-package.XXXXXX";
+
 enum class NativeLanguage { C, Cxx };
 struct NativeSource { fs::path path; NativeLanguage language; };
 struct TestPlan { fs::path harness; };
@@ -47,7 +58,7 @@ void resolve_native_inputs(TargetPlan& entry, const NativeInputs& native,
         auto path = root / source_text(source, span);
         const auto extension = path.extension();
         const bool cxx = extension == ".cpp" || extension == ".cc" || extension == ".cxx";
-        if (!cxx && extension != ".c") throw Diagnostic{DiagnosticCode::InvalidPackageNativeSource, span};
+        if (!cxx && extension != c_source_extension) throw Diagnostic{DiagnosticCode::InvalidPackageNativeSource, span};
         if (!fs::is_regular_file(path)) throw Diagnostic{DiagnosticCode::MissingPackageFile, span};
         if (!seen.insert(fs::canonical(path)).second) throw Diagnostic{DiagnosticCode::DuplicatePackageNativeSource, span};
         entry.native_sources.push_back({std::move(path), cxx ? NativeLanguage::Cxx : NativeLanguage::C});
@@ -124,7 +135,7 @@ BuildPlan resolve_package(const PackageTargets& declarations, std::string_view s
             throw Diagnostic{DiagnosticCode::MissingPackageFile, *target.native.header};
         }
         const auto* test = std::get_if<TestPlan>(&entry.kind);
-        if (test && (test->harness.extension() != ".c" || !fs::is_regular_file(test->harness))) {
+        if (test && (test->harness.extension() != c_source_extension || !fs::is_regular_file(test->harness))) {
             throw Diagnostic{DiagnosticCode::MissingPackageFile, std::get<TestTarget>(target.kind).harness};
         }
     }
@@ -133,7 +144,7 @@ BuildPlan resolve_package(const PackageTargets& declarations, std::string_view s
 
 // Each invocation owns its artifacts so failures and concurrent builds cannot mix outputs.
 struct BuildDirectory {
-    explicit BuildDirectory(const fs::path& root) : path((root / "zen-package.XXXXXX").string()) {
+    explicit BuildDirectory(const fs::path& root) : path((root / build_directory_template).string()) {
         fs::create_directories(root);
         if (!::mkdtemp(path.data())) throw std::system_error(errno, std::generic_category(), path);
     }
@@ -155,6 +166,10 @@ struct BuildDirectory {
 const char* tool(const char* variable, const char* fallback) {
     const auto* value = std::getenv(variable);
     return value && *value ? value : fallback;
+}
+
+const char* compiler(NativeLanguage language) {
+    return language == NativeLanguage::Cxx ? tool("CXX", "c++") : tool("CC", "cc");
 }
 
 bool run(std::vector<std::string> command) {
@@ -181,7 +196,7 @@ bool compile_object(const PackageOptions& options, NativeLanguage language, cons
                     const fs::path& object, const std::vector<fs::path>& include_dirs) {
     const bool cxx = language == NativeLanguage::Cxx;
     const auto& flags = cxx ? options.cxx_flags : options.c_flags;
-    std::vector<std::string> command{cxx ? tool("CXX", "c++") : tool("CC", "cc")};
+    std::vector<std::string> command{compiler(language)};
     command.insert(command.end(), flags.begin(), flags.end());
     command.emplace_back(cxx ? "-std=c++17" : "-std=c11");
     for (const auto& dir : include_dirs) {
@@ -197,10 +212,10 @@ bool uses_cxx(const TargetPlan& target) {
                        [](const NativeSource& source) { return source.language == NativeLanguage::Cxx; });
 }
 
-bool link_binary(const PackageOptions& options, bool cxx, const std::vector<fs::path>& inputs,
+bool link_binary(const PackageOptions& options, NativeLanguage language, const std::vector<fs::path>& inputs,
                  const fs::path& executable) {
-    std::vector<std::string> command{cxx ? tool("CXX", "c++") : tool("CC", "cc")};
-    if (!cxx) command.insert(command.end(), options.c_flags.begin(), options.c_flags.end());
+    std::vector<std::string> command{compiler(language)};
+    if (language == NativeLanguage::C) command.insert(command.end(), options.c_flags.begin(), options.c_flags.end());
     for (const auto& input : inputs) command.push_back(input.string());
     command.insert(command.end(), {"-o", executable.string()});
     command.insert(command.end(), options.link_flags.begin(), options.link_flags.end());
@@ -208,76 +223,88 @@ bool link_binary(const PackageOptions& options, bool cxx, const std::vector<fs::
 }
 
 fs::path archive_path(const fs::path& directory, const TargetPlan& target) {
-    return directory / ("lib" + target.name + ".a");
+    return directory / (archive_prefix + target.name + archive_extension);
+}
+
+struct BuildPaths {
+    fs::path objects;
+    fs::path targets;
+};
+
+std::optional<std::vector<fs::path>> compile_target_objects(const PackageOptions& options, const BuildPlan& plan,
+                                                           const TargetPlan& target, const BuildPaths& paths) {
+    const auto output = paths.targets / target.name;
+    fs::create_directory(output);
+    const auto c = output / (target.name + c_source_extension);
+    const auto header = output / (target.name + interface_extension);
+    DriverOptions compile_options{Emit::C, target.source.c_str(), c.c_str(), nullptr};
+    auto& interfaces = compile_options.package_interfaces.emplace();
+    for (const auto dependency : target.dependencies) {
+        const auto& item = plan.targets[dependency];
+        const auto directory = paths.targets / item.name;
+        interfaces.push_back({item.name, (directory / (item.name + interface_extension)).string()});
+    }
+    if (std::holds_alternative<StaticLibrary>(target.kind)) compile_options.emit = LibraryOutput{header.c_str()};
+    if (std::holds_alternative<Executable>(target.kind)) compile_options.emit = ExecutableOutput{};
+    if (target.header) compile_options.header = target.header->c_str();
+    if (compile(compile_options) != 0) return std::nullopt;
+
+    const auto object = paths.objects / (target.name + object_extension);
+    if (!compile_object(options, NativeLanguage::C, c, object, target.include_dirs)) return std::nullopt;
+    std::vector<fs::path> inputs{object};
+    for (std::size_t i = 0; i < target.native_sources.size(); ++i) {
+        const auto& native = target.native_sources[i];
+        const auto native_object = paths.objects / (target.name + native_object_infix + std::to_string(i) + object_extension);
+        if (!compile_object(options, native.language, native.path, native_object, target.include_dirs)) return std::nullopt;
+        inputs.push_back(native_object);
+    }
+    if (const auto* test = std::get_if<TestPlan>(&target.kind)) {
+        const auto harness = paths.objects / (target.name + harness_object_suffix + object_extension);
+        if (!compile_object(options, NativeLanguage::C, test->harness, harness, {})) return std::nullopt;
+        inputs.insert(inputs.begin(), harness);
+    }
+    return inputs;
+}
+
+bool link_target(const PackageOptions& options, const BuildPlan& plan, const TargetPlan& target,
+                 const fs::path& targets, std::vector<fs::path> inputs) {
+    const auto output = targets / target.name;
+    if (std::holds_alternative<StaticLibrary>(target.kind)) {
+        std::vector<std::string> archiver{tool("AR", "ar"), "rcs", archive_path(output, target).string()};
+        for (const auto& input : inputs) archiver.push_back(input.string());
+        return run(std::move(archiver));
+    }
+    bool cxx = uses_cxx(target);
+    for (const auto dependency : target.dependencies) {
+        const auto& item = plan.targets[dependency];
+        inputs.push_back(archive_path(targets / item.name, item));
+        cxx |= uses_cxx(item);
+    }
+    const auto language = cxx ? NativeLanguage::Cxx : NativeLanguage::C;
+    return link_binary(options, language, inputs, output / target.name);
 }
 
 int run_plan(const PackageOptions& options, const BuildPlan& plan, const fs::path& package_root) {
     const bool testing = options.action == PackageAction::Test;
     const bool keep = options.output_root || !testing;
     const auto root = options.output_root ? fs::absolute(options.output_root)
-        : testing ? fs::temp_directory_path() : package_root / "build";
+        : testing ? fs::temp_directory_path() : package_root / build_directory_name;
     BuildDirectory directory(root);
     const fs::path build = directory.path;
-    const auto objects = build / "obj";
-    const auto targets = build / "targets";
-    fs::create_directory(objects);
-    fs::create_directory(targets);
+    const BuildPaths paths{build / objects_directory_name, build / targets_directory_name};
+    fs::create_directory(paths.objects);
+    fs::create_directory(paths.targets);
     std::vector<fs::path> tests;
     for (const auto index : plan.order) {
         const auto& target = plan.targets[index];
-        const auto output = targets / target.name;
-        fs::create_directory(output);
-        const auto c = output / (target.name + ".c");
-        const auto object = objects / (target.name + ".o");
-        const auto header = output / (target.name + ".zh");
-        DriverOptions compile_options{Emit::C, target.source.c_str(), c.c_str(), nullptr};
-        auto& interfaces = compile_options.package_interfaces.emplace();
-        for (const auto dependency : target.dependencies) {
-            const auto& item = plan.targets[dependency];
-            const auto directory = targets / item.name;
-            interfaces.push_back({item.name, (directory / (item.name + ".zh")).string()});
+        auto inputs = compile_target_objects(options, plan, target, paths);
+        if (!inputs || !link_target(options, plan, target, paths.targets, std::move(*inputs))) return 1;
+        if (testing && std::holds_alternative<TestPlan>(target.kind)) {
+            tests.push_back(paths.targets / target.name / target.name);
         }
-        const bool library = std::holds_alternative<StaticLibrary>(target.kind);
-        const auto* test = std::get_if<TestPlan>(&target.kind);
-        if (library) compile_options.emit = LibraryOutput{header.c_str()};
-        if (std::holds_alternative<Executable>(target.kind)) compile_options.emit = ExecutableOutput{};
-        if (target.header) compile_options.header = target.header->c_str();
-
-        if (compile(compile_options) != 0) return 1;
-        if (!compile_object(options, NativeLanguage::C, c, object, target.include_dirs)) return 1;
-        std::vector<fs::path> inputs{object};
-        for (std::size_t i = 0; i < target.native_sources.size(); ++i) {
-            const auto& native = target.native_sources[i];
-            const auto native_object = objects / (target.name + ".native." + std::to_string(i) + ".o");
-            if (!compile_object(options, native.language, native.path, native_object, target.include_dirs)) return 1;
-            inputs.push_back(native_object);
-        }
-        if (library) {
-            std::vector<std::string> archiver{tool("AR", "ar"), "rcs", archive_path(output, target).string()};
-            for (const auto& input : inputs) archiver.push_back(input.string());
-            if (!run(std::move(archiver))) return 1;
-            continue;
-        }
-
-        if (test) {
-            const auto harness = objects / (target.name + ".harness.o");
-            if (!compile_object(options, NativeLanguage::C, test->harness, harness, {})) return 1;
-            inputs.insert(inputs.begin(), harness);
-        }
-        bool cxx = uses_cxx(target);
-        for (const auto dependency : target.dependencies) {
-            const auto& item = plan.targets[dependency];
-            inputs.push_back(archive_path(targets / item.name, item));
-            cxx |= uses_cxx(item);
-        }
-        const auto executable = output / target.name;
-        if (!link_binary(options, cxx, inputs, executable)) return 1;
-        if (test) tests.push_back(executable);
     }
-    if (testing) {
-        for (const auto& test : tests) {
-            if (!run({test.string()})) return 1;
-        }
+    for (const auto& test : tests) {
+        if (!run({test.string()})) return 1;
     }
     directory.keep = keep;
     if (keep) std::cout << directory.path << '\n';

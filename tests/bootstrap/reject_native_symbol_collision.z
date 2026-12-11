@@ -1,0 +1,6 @@
+redirect: (fd: usize, bytes: Slice<u8>) bool
+ffi.bind(redirect, .Posix, c.symbol("probe.h", "zen_publish"))
+
+publish* = (fd: usize, bytes: Slice<u8>) bool { fd == bytes.len() }
+
+run* = (fd: usize, bytes: Slice<u8>) bool { redirect(fd, bytes) }

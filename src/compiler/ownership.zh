@@ -1,5 +1,6 @@
+{VerifiedControl} = ir_control
 {CompileError} = diagnostic
 {CheckedBody} = checked_body
 {CheckedSignature, SignatureTable} = signature_table
 
-check_ownership*: (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CompileError>
+check_ownership*: (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CompileError>

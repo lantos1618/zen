@@ -108,20 +108,41 @@ append_length_overflows* = <A: Allocator>(self: Ptr<DynVec<A>>, count: usize) bo
     usize_max - self.len < count
 }
 
-append_range_reserving* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
-                                         minimum_capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
+reserve_at_least = <A: Allocator>(self: DynVec<A>, required: usize, minimum: usize) Res<DynVec<A>, GrowFailure<A>> {
+    capacity = (required < minimum) ? | true => minimum | false => required;
+    self.reserve(capacity)
+}
+
+reserve_for_append = <A: Allocator>(self: DynVec<A>, required: usize, minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
+    minimum_capacity ? .Some(minimum) => reserve_at_least<A>(self, required, minimum)
+    capacity = self.capacity();
+    !(capacity < required) ? Res.Ok(self)
+    usize_max :: usize = 0xffffffffffffffff;
+    (!(required - capacity < capacity) || usize_max - capacity < capacity) ? self.reserve(required)
+    // A bounded allocator may accept the exact size even when it cannot double.
+    self.reserve(capacity + capacity) ?
+        | .Ok(grown) => Res.Ok(grown)
+        | .Err(failure) => failure.recover().reserve(required)
+}
+
+append_range_with_capacity = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
+                                            minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
     length = bytes.len();
     (length < begin || length - begin < count) ? Res.Err(GrowFailure<A>(vec: self))
     (count == 0) ? Res.Ok(self)
     self.append_length_overflows(count) ? Res.Err(GrowFailure<A>(vec: self))
     required = self.len + count;
-    capacity = (required < minimum_capacity) ? | true => minimum_capacity | false => required;
-    vec = self.reserve(capacity).try();
+    vec = reserve_for_append<A>(self, required, minimum_capacity).try();
     Res.Ok(append_bytes<A>(vec, bytes, begin, count))
 }
 
+append_range_reserving* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
+                                         minimum_capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
+    append_range_with_capacity<A>(self, bytes, begin, count, Res.Some(minimum_capacity))
+}
+
 append_range* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize) Res<DynVec<A>, GrowFailure<A>> {
-    self.append_range_reserving(bytes, begin, count, 0)
+    append_range_with_capacity<A>(self, bytes, begin, count, Res.None())
 }
 
 append_owned* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>) Res<DynVec<A>, GrowFailure<A>> {

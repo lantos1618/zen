@@ -179,9 +179,8 @@ collect_header_constants = (storage: SignatureBuilder, header: Ptr<RecordUnit>, 
     (row == cst.len()) ? Res.Ok(storage)
     next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
     !is_constant_group(cst, row) ? collect_header_constants(storage, header, next)
-    append_constant_group(storage, header, row) ?
-        | .Ok(updated) => collect_header_constants(updated, header, next)
-        | .Err(error) => Res.Err(error)
+    updated = append_constant_group(storage, header, row).try();
+    collect_header_constants(updated, header, next)
 }
 
 append_constant_group = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {

@@ -100,7 +100,13 @@ struct CheckedTrait {
 };
 
 struct FunctionId { std::uint32_t index; };
-struct RecordField { std::string name; ValueType type; bool exported; bool writable; };
+struct RecordField {
+    std::string name;
+    ValueType type;
+    bool exported;
+    bool writable;
+    std::size_t owner_offset;
+};
 struct RecordMethod {
     std::string name;
     FunctionId function;
@@ -118,12 +124,15 @@ struct RecordDefinition {
     bool exported;
     std::vector<RecordField> fields;
     std::vector<RecordMethod> methods;
-    bool owns_storage = false;
+    std::size_t owner_count = 0;
     std::optional<GenericRecordInstance> instance;
     std::vector<std::size_t> traits{};
+    bool checks_variant_tags = false;
 
     [[nodiscard]] std::optional<std::uint32_t> find_field(std::string_view name) const;
 };
+
+[[nodiscard]] bool needs_tag_validation(const std::vector<RecordDefinition>& records, const ValueType& type);
 
 struct VariantCase { std::string name; std::optional<ValueType> payload; };
 struct VariantDefinition {
@@ -208,7 +217,6 @@ struct CopyBytes { ExprId destination; ExprId offset; ExprId source; ExprId begi
 struct RecordBytes { ExprId value; };
 struct ReadRecord { ExprId bytes; ExprId index; };
 struct SliceLength { ExprId slice; };
-struct TaggedValue { std::optional<ExprId> payload; std::optional<std::uint32_t> case_index = std::nullopt; };
 struct FieldInit { std::uint32_t index; ExprId value; };
 struct MakeRecord { std::vector<FieldInit> fields; };  // Source evaluation order.
 struct ReadField { ExprId receiver; RecordType record; std::uint32_t index; bool propagates; };
@@ -231,10 +239,8 @@ using CheckedNode = std::variant<
     Widen,
     CheckedCall,
     TaggedValue,
-    ResultValue,
     TryResult,
     MatchExpr,
-    TaggedMatch,
     MakeFixedVec,
     BorrowByteVec,
     BorrowHeapSlice,
@@ -255,13 +261,12 @@ struct CheckedExpr {
     CheckedNode node;
 };
 
-struct CheckedLocalDecl { MutableLocalRef local; ExprId value; ValueType type; };
 struct CheckedLet { ExprId value; };
-struct CheckedAssignment { MutableLocalRef local; ExprId value; ValueType type; };
+struct CheckedAssignment { MutableLocalRef local; ExprId value; ValueType type; bool initializes; };
 struct CheckedStmt;
 struct CheckedLoop { ExprId condition; std::vector<CheckedStmt> body; };
 struct CheckedStmt {
-    std::variant<ExprId, CheckedLet, CheckedLocalDecl, CheckedAssignment, ReturnGuard, CheckedLoop> node;
+    std::variant<ExprId, CheckedLet, CheckedAssignment, ReturnGuard, CheckedLoop> node;
 };
 
 struct CheckedFunction {
@@ -361,6 +366,8 @@ struct CheckedModule {
 };
 
 enum class HostTarget { Posix, Browser, Count };
+
+[[nodiscard]] std::size_t owner_parts(const ValueType& type, const CheckedModule& module);
 
 [[nodiscard]] std::variant<CheckedModule, Diagnostic> check(
     const std::shared_ptr<const Ast>& source, CheckedModule siblings = {}, HostTarget host = HostTarget::Posix,

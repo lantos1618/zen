@@ -1,12 +1,10 @@
 {SpecializationParameter} = generics
 {Cst, CstNodeId, Span} = syntax
-{NamedTypeApplication} = type_syntax
+{TypeSyntax} = type_syntax
 
-NestedTypeApplication* = { name*: Span, argument*: NamedTypeApplication }
-RecordFieldAnnotation* = | Absent | Named | Applied: NamedTypeApplication | Nested: NestedTypeApplication | Other
 RecordFieldKind* = | Field | Variant | Invalid: Span
 RecordFieldAst* = {
-    name*: Span, annotation*: RecordFieldAnnotation, type_span*: Span, kind*: RecordFieldKind,
+    name*: Span, annotation*: TypeSyntax, type_span*: Span, kind*: RecordFieldKind,
     exported*: bool, writable*: bool,
 }
 RecordFieldReader* = { tree: Cst, cursor:: CstNodeId }

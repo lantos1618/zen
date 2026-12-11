@@ -48,6 +48,7 @@ uint8_t zen_answer(void);
 uint8_t zen_two_locals(uint8_t value);
 uint8_t zen_raise_to_limit(uint8_t limit);
 uint8_t zen_count_to_limit(uint8_t limit);
+uint8_t zen_shadow_loop_binding(uint8_t input);
 uint8_t zen_low_nibble(uint8_t value);
 uint8_t zen_import_mask(uint8_t value);
 uint8_t zen_slice_byte(struct zen_slice_u8 bytes, size_t offset);
@@ -377,6 +378,7 @@ int main(void) {
     const struct zen_record_Span span = zen_span_new(257, SIZE_MAX);
     if (span.field_begin != 257 || span.field_end != SIZE_MAX || zen_span_begin(span) != 257 ||
         zen_span_project(257, SIZE_MAX) != SIZE_MAX) return 1;
+    if (zen_shadow_loop_binding(7) != 7) return 1;
     for (unsigned value = 0; value <= UINT8_MAX; ++value) {
         if (zen_raise_to_limit(value) != value) return 1;
         if (zen_count_to_limit(value) != value) return 1;

@@ -39,7 +39,7 @@ bool BodyChecker::can_call_bound_method(RecordType type, const RecordMethod& met
 
 void BodyChecker::check(FunctionId id) {
     scopes_.emplace_back();
-    bind_parameters(module_.functions.at(id.index).parameters);
+    bool tracks_ownership = bind_parameters(module_.functions.at(id.index).parameters);
     pending_.reserve(function_.expressions.size());
     // A generic call can append a signature and move the function table.
     return_type_ = module_.functions.at(id.index).result_type;
@@ -58,8 +58,11 @@ void BodyChecker::check(FunctionId id) {
         auto& expr = pending_[i];
         const auto span = function_.expressions[i].span;
         if (expr.requires_immediate_use) throw Diagnostic{DiagnosticCode::ScopedSliceRequiresCall, span};
-        checked.expressions.push_back({span, expr.type.value(), std::move(expr.node)});
+        const auto& type = expr.type.value();
+        tracks_ownership = tracks_ownership || needs_ownership_check(type);
+        checked.expressions.push_back({span, type, std::move(expr.node)});
     }
+    if (tracks_ownership) check_ownership(function_, checked, module_);
 }
 
 const BodyChecker::Binding* BodyChecker::find_binding(std::string_view name) const {
@@ -70,15 +73,22 @@ const BodyChecker::Binding* BodyChecker::find_binding(std::string_view name) con
     return nullptr;
 }
 
-void BodyChecker::bind_parameters(const std::vector<ValueType>& types) {
+bool BodyChecker::needs_ownership_check(const ValueType& type) const {
+    return std::holds_alternative<RecordPtr>(type) || owner_parts(type, module_) != 0;
+}
+
+bool BodyChecker::bind_parameters(const std::vector<ValueType>& types) {
+    bool tracks_ownership = false;
     // Parameter indices fit in 32 bits because Tree-sitter child counts use that width.
     for (std::uint32_t index = 0; index < function_.parameters.size(); ++index) {
         const auto name = function_.parameters[index].name;
+        tracks_ownership = tracks_ownership || needs_ownership_check(types[index]);
         const Binding binding{ParameterRef{index}, types[index]};
         if (!scopes_.back().emplace(source_text(source_, name), binding).second) {
             throw Diagnostic{DiagnosticCode::DuplicateParameter, name};
         }
     }
+    return tracks_ownership;
 }
 
 std::vector<CheckedStmt> BodyChecker::check_statements(const Block& block, const ValueType& result,
@@ -88,10 +98,8 @@ std::vector<CheckedStmt> BodyChecker::check_statements(const Block& block, const
     for (const auto& stmt : block.statements) {
         statements.push_back(std::visit(Overloaded{
             [&](const LetStmt& local) {
-                return check_let(local, check_initializer(local.value, default_integer));
-            },
-            [&](const MutableLetStmt& local) {
-                return check_mutable_let(local, check_initializer(local.value, default_integer));
+                const auto inferred = check_initializer(local.value, default_integer);
+                return local.writable ? check_mutable_let(local, inferred) : check_let(local, inferred);
             },
             [&](const ExprStmt& expr) -> CheckedStmt {
                 constrain(expr.value, check_initializer(expr.value, default_integer));
@@ -144,10 +152,10 @@ CheckedStmt BodyChecker::check_let(const LetStmt& local, const ValueType& inferr
     const auto* target = std::get_if<MutableLocalRef>(&binding->node);
     if (!target) throw Diagnostic{DiagnosticCode::ImmutableRebind, local.name};
     constrain_local_value(local.value, binding->type, binding->accepts_bool_widening);
-    return {CheckedAssignment{*target, local.value, binding->type}};
+    return {CheckedAssignment{*target, local.value, binding->type, false}};
 }
 
-CheckedStmt BodyChecker::check_mutable_let(const MutableLetStmt& local, const ValueType& inferred) {
+CheckedStmt BodyChecker::check_mutable_let(const LetStmt& local, const ValueType& inferred) {
     const auto name = source_text(source_, local.name);
     std::optional<ValueType> type;
     if (local.annotation) {
@@ -167,7 +175,7 @@ CheckedStmt BodyChecker::check_mutable_let(const MutableLetStmt& local, const Va
     if (!scopes_.back().emplace(name, Binding{target, *type, false, accepts_bool_widening}).second) {
         throw Diagnostic{DiagnosticCode::DuplicateLocal, local.name};
     }
-    return {CheckedLocalDecl{target, local.value, *type}};
+    return {CheckedAssignment{target, local.value, *type, true}};
 }
 
 CheckedStmt BodyChecker::check_loop(const LoopStmt& loop, const ValueType& result, ScalarType default_integer) {

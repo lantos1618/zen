@@ -27,7 +27,6 @@ namespace zen {
 namespace {
 
 constexpr auto implementation_extension = ".z";
-constexpr auto interface_extension = ".zh";
 constexpr std::string_view entry_name = "main";
 constexpr std::string_view entry_adapter = R"c(
 int main(void) {
@@ -99,6 +98,7 @@ struct ModuleFiles {
     const char* input = nullptr;
     const char* header = nullptr;
     std::uint32_t header_start = 0;
+    Tree header_tree{nullptr, ts_tree_delete};
 
     void report(std::string_view source, Diagnostic error) const {
         if (header_start && error.span.begin >= header_start) {
@@ -147,8 +147,9 @@ std::variant<Ast, Diagnostic> parse_module(TSParser* parser, ModuleFiles& files,
     const TSRange header_range{header_begin, advance_point(header_begin, header), files.header_start,
                                static_cast<std::uint32_t>(source.size())};
     const auto body = parse_tree(parser, source, &body_range);
-    const auto contract = parse_tree(parser, source, &header_range);
-    return read_module_ast(std::move(source), ts_tree_root_node(body.get()), ts_tree_root_node(contract.get()));
+    files.header_tree = parse_tree(parser, source, &header_range);
+    return read_ast(std::move(source), ts_tree_root_node(body.get()), SourceKind::Implementation,
+                    ts_tree_root_node(files.header_tree.get()));
 }
 
 std::shared_ptr<const Ast> parse_file(TSParser* parser, ModuleFiles& files,
@@ -185,20 +186,6 @@ std::string adjacent_header(const char* input) {
     return std::filesystem::is_regular_file(path) ? path.string() : std::string{};
 }
 
-bool verify_header(TSParser* parser, const char* path, std::string_view authored, std::string_view generated) {
-    const auto declared = parse_source(parser, authored, read_interface_declarations);
-    if (const auto* error = std::get_if<Diagnostic>(&declared)) {
-        write_diagnostic(std::cerr, path, authored, *error);
-        return false;
-    }
-    const auto exports = parse_source(parser, generated, read_interface_declarations);
-    const auto* actual = std::get_if<InterfaceDeclarations>(&exports);
-    if (!actual) fail_internal(InternalErrorCode::InvalidGeneratedHeader);
-    if (*actual == std::get<InterfaceDeclarations>(declared)) return true;
-    write_diagnostic(std::cerr, path, authored, {DiagnosticCode::HeaderMismatch, {}});
-    return false;
-}
-
 std::optional<std::string> module_header(TSParser* parser, const ModuleFiles& files,
                                          const Ast& ast, const CheckedModule& checked) {
     auto generated = make_header(ast, checked);
@@ -209,8 +196,17 @@ std::optional<std::string> module_header(TSParser* parser, const ModuleFiles& fi
     auto& text = std::get<std::string>(generated);
     if (!files.header) return std::move(text);
     const auto authored = std::string_view(ast.source).substr(files.header_start);
-    if (!verify_header(parser, files.header, authored, text)) return std::nullopt;
-    return std::string(authored);
+    const auto declared = read_interface_declarations(ast.source, ts_tree_root_node(files.header_tree.get()));
+    if (const auto* error = std::get_if<Diagnostic>(&declared)) {
+        files.report(ast.source, *error);
+        return std::nullopt;
+    }
+    const auto exports = parse_source(parser, text, read_interface_declarations);
+    const auto* actual = std::get_if<InterfaceDeclarations>(&exports);
+    if (!actual) fail_internal(InternalErrorCode::InvalidGeneratedHeader);
+    if (*actual == std::get<InterfaceDeclarations>(declared)) return std::string(authored);
+    write_diagnostic(std::cerr, files.header, authored, {DiagnosticCode::HeaderMismatch, {}});
+    return std::nullopt;
 }
 
 class ImportLoader {
@@ -371,22 +367,16 @@ int compile(const DriverOptions& options) {
             input.report(ast->source, *error);
             return 1;
         }
-        if (input.header && !module_header(parser.get(), input, *ast, *checked)) return 1;
-        write_ir(Emit::C);
-        return 0;
     }
     const auto* emit = std::get_if<Emit>(&options.emit);
-    if (emit && !input.header) {
-        write_ir(*emit);
+    if (emit || executable) {
+        if (input.header && !module_header(parser.get(), input, *ast, *checked)) return 1;
+        write_ir(executable ? Emit::C : *emit);
         return 0;
     }
 
     const auto text = module_header(parser.get(), input, *ast, *checked);
     if (!text) return 1;
-    if (emit) {
-        write_ir(*emit);
-        return 0;
-    }
     const auto* output = std::get_if<LibraryOutput>(&options.emit);
     write_output(input, loader.paths, output ? output->header : options.output, [&](std::ostream& out) {
         return static_cast<bool>(out << *text);

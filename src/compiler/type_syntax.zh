@@ -1,7 +1,8 @@
+{TypeId} = primitives
 {Cst, CstNodeId, Span} = syntax
 
 TypeApplication* = { name*: Span, first*: CstNodeId }
-TypeSyntax* = | Named: Span | Unit | Self | Applied: TypeApplication | Unsupported
+TypeSyntax* = | Named: Span | Unit | Self | Applied: TypeApplication | Absent | Unsupported
 NamedTypeApplication* = { name*: Span, argument*: Span }
 
 TypeSpelling* = {
@@ -21,3 +22,5 @@ has_single_type_argument*: (tree: Ptr<Cst>, application: TypeApplication) bool
 single_named_argument*: (tree: Ptr<Cst>, application: TypeApplication) Res<NamedTypeApplication>
 read_named_application_node*: (tree: Ptr<Cst>, node: CstNodeId) Res<NamedTypeApplication>
 read_named_type_application*: (rows: Slice<u8>, row: usize) Res<NamedTypeApplication>
+
+builtin_application_type*: (source: Slice<u8>, tree: Ptr<Cst>, application: TypeApplication) TypeId

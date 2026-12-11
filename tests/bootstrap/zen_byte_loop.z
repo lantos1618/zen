@@ -17,3 +17,15 @@ count_to_limit* = (limit: u8) u8 {
     });
     value
 }
+
+shadow_loop_binding* = (input: u8) u8 {
+    outer :: u8 = input;
+    running ::= true;
+    while(running, {
+        outer :: u8 = outer + 1;
+        input ::= outer + 1;
+        (input != outer + 1) ? 0
+        running = false;
+    });
+    outer
+}

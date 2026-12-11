@@ -1,15 +1,14 @@
 {TypeCode, TypeId, read_scalar_type, no_type} = primitives
 {Span, CstField, CstKind, CstLayout, child, empty_span, is_kind, next_child, parent_at, span_at, type_name_is, unparen} = syntax
 {DiagnosticCode, error_at} = diagnostic
-{ImplSource} = impls
 {CheckedConstant, find_constant, ResultCases, is_variant_signature, optional_payload_type, record_by_type, result_cases,
  type_borrows_bytes, type_owns_storage, is_record_borrow, variant_payload_type} = signature_table
 {Binding, CheckedCallInput, CheckedExpression, ExpressionChecker, LocalBinding, LocalMode, ResCase,
  append_checked_argument, append_checked_arguments, bind_local, binding_exists, has_argument_slot,
  check_bound_expression, check_expression, check_typed_expression, check_statement_expression, check_try, check_usize_assignment, expression_checker,
- finish_checked_body, local_writability, lookup_binding, release_checker, rewind_scope, scope_mark, store_expression} = sema_expr
+ finish_checked_body, local_writability, lookup_binding, lookup_local_binding, release_checker, rewind_scope, scope_mark, store_expression} = sema_expr
 {CheckedExprNode, CheckedStmt, CheckedStmtNode, StmtId, ExprId, CheckedAssignment, CheckedGuardReturn, CheckedLoop,
- CheckedArgument, CheckedSelection, SelectionPayload, SelectionTest, CheckedVariantMatch, CheckedResultArm, CheckedResultMatch} = checked_body
+ CheckedArgument, CheckedSelection, CheckedTest, PayloadBinding, CheckedMatch, ResultSlot} = checked_body
 {Vector, new_dyn_vec, push_mut, truncate_mut} = storage
 
 BodyChecker = {
@@ -20,11 +19,14 @@ BodyChecker = {
 }
 
 PendingStatement = { node: CheckedStmtNode, span: Span }
+BlockScope = { local_start: usize, pending_start: usize, includes_parameters: bool }
 LocalTarget = { binding: LocalBinding, declares: bool }
 VariantPattern = { tag: usize, binding: LocalBinding }
-ResultArm = { tag: Span, name: Span, value: usize }
+CaseArm = { tag: Span, name: Span, value: usize }
+CasePair = { first: CaseArm, second: CaseArm }
 MatchPair = { first: usize, second: usize }
-BooleanArms = { first: usize, second: usize, first_is_true: bool }
+BooleanArms = { values: MatchPair, first_is_true: bool }
+SelectionInput = { values: MatchPair, binding: LocalBinding, test: CheckedTest, first_is_true: bool }
 PatternText = { | wildcard = "_" | true_value = "true" | false_value = "false" }
 
 body_checker = (input: ImplSource, signature: CheckedSignature, binder: Span) BodyChecker {
@@ -32,15 +34,17 @@ body_checker = (input: ImplSource, signature: CheckedSignature, binder: Span) Bo
                 pending: new_dyn_vec<PendingStatement>(), result_type: signature.result_type)
 }
 
-check_body = (source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_body = (input: ImplSource, signatures: Ptr<SignatureTable>,
                   signature: CheckedSignature, body: usize) Res<CheckedBody, CompileError> {
+    cst = input.cst;
     tail = cst.child(body, CstField.value);
     (tail == cst.len()) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(body)))
     declaration = parent_at(cst, body);
     types = cst.child(declaration, CstField.type_parameters);
     binder = cst.span_at(cst.child(cst.child(types, CstField.any), CstField.name));
-    checker ::= body_checker(ImplSource(text: source, cst: cst), signature, binder);
-    first = check_block(checker, source, cst, signatures, body, tail);
+    checker ::= body_checker(input, signature, binder);
+    scope = BlockScope(local_start: 0, pending_start: 0, includes_parameters: true);
+    first = check_block_contents(checker, input, signatures, body, tail, scope);
     finish_body(checker, first)
 }
 
@@ -57,26 +61,27 @@ discard_body = (checker: ExpressionChecker, statements: Vector<CheckedStmt>, err
     Res.Err(error)
 }
 
-check_block = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_block = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                block: usize, tail: usize) Res<StmtId, CompileError> {
     locals = scope_mark(self.expressions);
-    pending = self.pending.len();
-    checked = check_block_contents(self, source, cst, signatures, block, tail, pending);
+    scope = BlockScope(local_start: locals, pending_start: self.pending.len(), includes_parameters: false);
+    checked = check_block_contents(self, input, signatures, block, tail, scope);
     rewind_scope(self.expressions, locals);
-    self.pending.truncate_mut(pending);
+    self.pending.truncate_mut(scope.pending_start);
     checked
 }
 
-check_block_contents = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                        block: usize, tail: usize, pending: usize) Res<StmtId, CompileError> {
+check_block_contents = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
+                        block: usize, tail: usize, scope: BlockScope) Res<StmtId, CompileError> {
+    cst = input.cst;
     row ::= cst.child(block, CstField.any);
     while(row != tail, {
-        check_statement(self, source, cst, signatures, row) ? .Some(error) => Res.Err(error)
+        statement = check_statement(self, input, signatures, row, scope).try();
+        self.pending.push_mut(statement) ? .Some(_) => Res.Err(error_at(DiagnosticCode.AllocationFailed(), statement.span))
         row = cst.next_child(block, row + CstLayout.row_width, CstField.any);
     });
-    check_tail(self, source, cst, signatures, tail) ?
-        | .Ok(last) => link_statements(self, pending, last)
-        | .Err(error) => Res.Err(error)
+    last = check_tail(self, input, signatures, tail).try();
+    link_statements(self, scope.pending_start, last)
 }
 
 link_statements = (self: MutPtr<BodyChecker>, start: usize, tail: StmtId) Res<StmtId, CompileError> {
@@ -103,78 +108,71 @@ store_tail = (self: MutPtr<BodyChecker>, span: Span, node: CheckedStmtNode) Res<
     Res.Ok(id)
 }
 
-stage_statement = (self: MutPtr<BodyChecker>, span: Span, node: CheckedStmtNode) Res<CompileError> {
-    self.pending.push_mut(PendingStatement(node: node, span: span)) ?
-        .Some(_) => Res.Some(error_at(DiagnosticCode.AllocationFailed(), span))
-    Res.None()
-}
-
-check_statement = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                   row: usize) Res<CompileError> {
-    cst.is_kind(row, CstKind.return_guard) ? check_guard_statement(self, source, cst, signatures, row)
-    cst.is_kind(row, CstKind.while_statement) ? check_loop(self, source, cst, signatures, row)
+check_statement = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
+                   row: usize, scope: BlockScope) Res<PendingStatement, CompileError> {
+    cst = input.cst;
+    span = cst.span_at(row);
+    cst.is_kind(row, CstKind.return_guard) ? check_guard_statement(self, input, signatures, row, span)
+    cst.is_kind(row, CstKind.while_statement) ? check_loop(self, input, signatures, row, span)
     cst.is_kind(row, CstKind.expression_statement) ? check_evaluation(self, cst, signatures, cst.child(row, CstField.any))
-    check_local(self, source, cst, signatures, row)
+    check_local(self, input, signatures, row, scope)
 }
 
-check_guard_statement = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                         row: usize) Res<CompileError> {
-    check_guard(self, source, cst, signatures, row) ?
-        | .Ok(guard) => stage_statement(self, cst.span_at(row), CheckedStmtNode.Guard(guard))
-        | .Err(error) => Res.Some(error)
+check_guard_statement = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
+                         row: usize, span: Span) Res<PendingStatement, CompileError> {
+    guard = check_guard(self, input, signatures, row).try();
+    Res.Ok(PendingStatement(node: CheckedStmtNode.Guard(guard), span: span))
 }
 
-check_loop = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-              row: usize) Res<CompileError> {
+check_loop = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
+              row: usize, span: Span) Res<PendingStatement, CompileError> {
+    cst = input.cst;
     condition = cst.child(row, CstField.condition);
-    check_statement_expression(self.expressions, signatures, condition, TypeId(index: TypeCode.bool), self.result_type) ?
-        | .Ok(value) => check_loop_body(self, source, cst, signatures, row, value.id)
-        | .Err(error) => Res.Some(error)
-}
-
-check_loop_body = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                   row: usize, condition: ExprId) Res<CompileError> {
+    value = check_statement_expression(self.expressions, signatures, condition, TypeId(index: TypeCode.bool), self.result_type).try();
     block = cst.child(row, CstField.body);
     tail = cst.child(block, CstField.value);
-    (tail != cst.len()) ? Res.Some(error_at(DiagnosticCode.LoopValue(), cst.span_at(tail)))
-    check_block(self, source, cst, signatures, block, tail) ?
-        | .Ok(first) => stage_statement(self, cst.span_at(row), CheckedStmtNode.Loop(CheckedLoop(condition: condition, first: first)))
-        | .Err(error) => Res.Some(error)
+    (tail != cst.len()) ? Res.Err(error_at(DiagnosticCode.LoopValue(), cst.span_at(tail)))
+    first = check_block(self, input, signatures, block, tail).try();
+    Res.Ok(PendingStatement(node: CheckedStmtNode.Loop(CheckedLoop(condition: value.id, first: first)), span: span))
 }
 
-check_evaluation = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, row: usize) Res<CompileError> {
-    check_statement_expression(self.expressions, signatures, row, no_type(), self.result_type) ?
-        | .Ok(value) => stage_evaluation(self, signatures, cst.span_at(row), value)
-        | .Err(error) => Res.Some(error)
+check_evaluation = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+                    row: usize) Res<PendingStatement, CompileError> {
+    value = check_statement_expression(self.expressions, signatures, row, no_type(), self.result_type).try();
+    span = cst.span_at(row);
+    type_owns_storage(signatures, value.result_type) ? Res.Err(error_at(DiagnosticCode.UnreleasedOwner(), span))
+    Res.Ok(PendingStatement(node: CheckedStmtNode.Evaluate(value.id), span: span))
 }
 
-stage_evaluation = (self: MutPtr<BodyChecker>, signatures: Ptr<SignatureTable>, span: Span,
-                    value: CheckedExpression) Res<CompileError> {
-    type_owns_storage(signatures, value.result_type) ? Res.Some(error_at(DiagnosticCode.UnreleasedOwner(), span))
-    stage_statement(self, span, CheckedStmtNode.Evaluate(value.id))
-}
-
-check_local = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-               row: usize) Res<CompileError> {
+check_local = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
+               row: usize, scope: BlockScope) Res<PendingStatement, CompileError> {
+    cst = input.cst;
     name_row = cst.child(row, CstField.target);
     !(cst.is_kind(row, CstKind.let_statement) && cst.is_kind(name_row, CstKind.identifier)) ?
-        Res.Some(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
+        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
     name = cst.span_at(name_row);
     operator = cst.child(row, CstField.operator);
     marker = cst.next_child(row, name_row + CstLayout.row_width, CstField.any);
     mutable = cst.is_kind(operator, CstKind.mutable_assignment) || cst.is_kind(marker, CstKind.mutable_marker);
     !mutable && (marker != operator || !cst.is_kind(operator, CstKind.assignment)) ?
-        Res.Some(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
-    prior = lookup_binding(self.expressions, signatures, name);
+        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
     target = mutable ?
-        | true => mutable_target(source, cst, row, name, prior)
-        | false => ordinary_target(name, prior);
-    target ?
-        | .Ok(local) => check_local_value(self, ImplSource(text: source, cst: cst), signatures, row, name, local)
-        | .Err(error) => Res.Some(error)
+        | true => mutable_target(input, row, name, lookup_current_scope(self.expressions, signatures, name, scope))
+        | false => ordinary_target(name, lookup_binding(self.expressions, signatures, name));
+    local = target.try();
+    value = check_local_rhs(self, input, signatures, cst.child(row, CstField.value), local.binding).try();
+    finish_local(self, signatures, name, cst.span_at(value.row), local, value)
 }
 
-mutable_target = (source: Slice<u8>, cst: Slice<u8>, row: usize, name: Span, prior: Binding) Res<LocalTarget, CompileError> {
+lookup_current_scope = (checker: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                        name: Span, scope: BlockScope) Binding {
+    scope.includes_parameters ? lookup_binding(checker, signatures, name)
+    lookup_local_binding(checker, name, scope.local_start)
+}
+
+mutable_target = (input: ImplSource, row: usize, name: Span, prior: Binding) Res<LocalTarget, CompileError> {
+    source = input.text;
+    cst = input.cst;
     binding_exists(prior) ? Res.Err(error_at(DiagnosticCode.DuplicateLocal(), name))
     annotation = cst.child(row, CstField.type);
     (annotation == cst.len()) ? Res.Ok(local_target(name, no_type(), LocalMode.Mutable()))
@@ -201,17 +199,7 @@ assignment_target = (name: Span, binding: LocalBinding) Res<LocalTarget, Compile
 }
 
 local_target = (name: Span, type_id: TypeId, mode: LocalMode) LocalTarget {
-    LocalTarget(binding: LocalBinding(name: name, result_type: type_id, mode: mode), declares: true)
-}
-
-check_local_value = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>, row: usize,
-                     span: Span, target: LocalTarget) Res<CompileError> {
-    cst = input.cst;
-    rhs = cst.child(row, CstField.value);
-    checked = check_local_rhs(self, input, signatures, rhs, target.binding);
-    checked ?
-        | .Ok(value) => stage_local(self, signatures, span, cst.span_at(value.row), target, value)
-        | .Err(error) => Res.Some(error)
+    LocalTarget(binding: LocalBinding(name: name, result_type: type_id, mode: mode, initializer: ExprId(index: 0)), declares: true)
 }
 
 check_local_rhs = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>, rhs: usize,
@@ -227,84 +215,75 @@ check_local_rhs = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr
         | _ => check_statement_expression(self.expressions, signatures, rhs, binding.result_type, self.result_type)
 }
 
-stage_local = (self: MutPtr<BodyChecker>, signatures: Ptr<SignatureTable>, span: Span, value_span: Span, target: LocalTarget,
-               value: CheckedExpression) Res<CompileError> {
-    is_record_borrow(signatures, value.result_type) ? Res.Some(error_at(DiagnosticCode.EscapingRecordBorrow(), value_span))
-    (value.result_type.index == TypeCode.unit) ? Res.Some(error_at(DiagnosticCode.InvalidLocalType(), value_span))
-    assignment = checked_assignment(target.binding, value);
-    !target.declares ? stage_statement(self, span, CheckedStmtNode.Set(assignment))
-    bind_local(self.expressions, LocalBinding(name: target.binding.name, result_type: value.result_type, mode: target.binding.mode)) ?
-        .Some(error) => Res.Some(error)
-    stage_statement(self, span, CheckedStmtNode.Let(assignment))
+finish_local = (self: MutPtr<BodyChecker>, signatures: Ptr<SignatureTable>, span: Span, value_span: Span, target: LocalTarget,
+                value: CheckedExpression) Res<PendingStatement, CompileError> {
+    type_id = value.result_type;
+    is_record_borrow(signatures, type_id) ? Res.Err(error_at(DiagnosticCode.EscapingRecordBorrow(), value_span))
+    (type_id.index == TypeCode.unit) ? Res.Err(error_at(DiagnosticCode.InvalidLocalType(), value_span))
+    binding = target.binding;
+    assignment = CheckedAssignment(type_id: type_id, name: binding.name, value: value.id, writable: local_writability(binding.mode));
+    !target.declares ? Res.Ok(PendingStatement(node: CheckedStmtNode.Set(assignment), span: span))
+    bind_local(self.expressions, LocalBinding(name: binding.name, result_type: type_id, mode: binding.mode, initializer: value.id)) ?
+        .Some(error) => Res.Err(error)
+    Res.Ok(PendingStatement(node: CheckedStmtNode.Let(assignment), span: span))
 }
 
-checked_assignment = (binding: LocalBinding, value: CheckedExpression) CheckedAssignment {
-    CheckedAssignment(type_id: value.result_type, name: binding.name, value: value.id,
-        writable: local_writability(binding.mode))
-}
-
-check_guard = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_guard = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                row: usize) Res<CheckedGuardReturn, CompileError> {
+    cst = input.cst;
     pattern = cst.child(row, CstField.pattern);
     condition = cst.child(row, CstField.condition);
     value = cst.child(row, CstField.value);
-    (pattern != cst.len()) ? check_payload_guard(self, source, cst, signatures, pattern, condition, value)
-    check_statement_expression(self.expressions, signatures, condition, TypeId(index: TypeCode.bool), self.result_type) ?
-        | .Ok(checked) => check_guard_value(self, signatures, checked.id, value)
-        | .Err(error) => Res.Err(error)
+    (pattern != cst.len()) ? check_payload_guard(self, input, signatures, pattern, condition, value)
+    checked = check_statement_expression(self.expressions, signatures, condition, TypeId(index: TypeCode.bool), self.result_type).try();
+    result = check_typed_expression(self.expressions, signatures, value, self.result_type).try();
+    Res.Ok(CheckedGuardReturn(test: boolean_test(checked.id), result: result.id))
 }
 
-check_guard_value = (self: MutPtr<BodyChecker>, signatures: Ptr<SignatureTable>, condition: ExprId,
-                     value: usize) Res<CheckedGuardReturn, CompileError> {
-    check_typed_expression(self.expressions, signatures, value, self.result_type) ?
-        | .Ok(result) => Res.Ok(CheckedGuardReturn(condition: condition, result: result.id, payload: empty_span()))
-        | .Err(error) => Res.Err(error)
-}
-
-check_payload_guard = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_payload_guard = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                        pattern: usize, condition: usize, value: usize) Res<CheckedGuardReturn, CompileError> {
+    source = input.text;
+    cst = input.cst;
     tag = cst.span_at(cst.child(pattern, CstField.name));
     binder = cst.child(pattern, CstField.binder);
     !(source.type_name_is(tag, ResCase.some) && cst.is_kind(binder, CstKind.identifier)) ?
         Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(pattern)))
-    check_expression(self.expressions, signatures, condition, no_type()) ?
-        | .Ok(checked) => check_guard_payload(self, cst, signatures, checked, cst.span_at(binder), value)
-        | .Err(error) => Res.Err(error)
+    checked = check_expression(self.expressions, signatures, condition, no_type()).try();
+    check_guard_payload(self, cst, signatures, checked, cst.span_at(binder), value)
 }
 
 check_guard_payload = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
                        condition: CheckedExpression, name: Span, value: usize) Res<CheckedGuardReturn, CompileError> {
     payload = optional_payload_type(signatures, condition.result_type);
     (payload.index == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedOptionalRecord(), cst.span_at(condition.row)))
-    binding = LocalBinding(name: name, result_type: payload, mode: LocalMode.Immutable());
-    check_bound_expression(self.expressions, signatures, value, self.result_type, binding, no_type()) ?
-        | .Ok(result) => Res.Ok(CheckedGuardReturn(condition: condition.id, result: result.id, payload: name))
-        | .Err(error) => Res.Err(error)
+    binding = payload_binding(name, payload);
+    result = check_bound_expression(self.expressions, signatures, value, self.result_type, binding, no_type()).try();
+    Res.Ok(CheckedGuardReturn(test: payload_test(condition.id, name, payload), result: result.id))
 }
 
-check_tail = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_tail = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
               tail: usize) Res<StmtId, CompileError> {
+    cst = input.cst;
     (tail == cst.len()) ? Res.Ok(StmtId(index: 0))
     row = cst.unparen(tail);
-    cst.is_kind(row, CstKind.match_expression) ? check_tail_match(self, source, cst, signatures, row)
+    cst.is_kind(row, CstKind.match_expression) ? check_tail_match(self, input, signatures, row)
     checked = check_statement_expression(self.expressions, signatures, tail, self.result_type, self.result_type);
     checked_return(self, cst.span_at(tail), checked)
 }
 
 checked_return = (self: MutPtr<BodyChecker>, span: Span, checked: Res<CheckedExpression, CompileError>) Res<StmtId, CompileError> {
-    checked ?
-        | .Ok(value) => store_tail(self, span, CheckedStmtNode.Return(value.id))
-        | .Err(error) => Res.Err(error)
+    value = checked.try();
+    store_tail(self, span, CheckedStmtNode.Return(value.id))
 }
 
-check_tail_match = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_tail_match = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                     row: usize) Res<StmtId, CompileError> {
+    cst = input.cst;
     subject = cst.child(row, CstField.subject);
     value = check_expression(self.expressions, signatures, subject, no_type()).try();
-    (value.result_type.index == TypeCode.bool) ? check_boolean_match(self, source, cst, signatures, row, value.id)
-    check_match(self, source, cst, signatures, row, value) ?
-        | .Ok(node) => store_tail(self, cst.span_at(row), node)
-        | .Err(error) => Res.Err(error)
+    (value.result_type.index == TypeCode.bool) ? check_boolean_match(self, input, signatures, row, value.id)
+    node = check_match(self, input, signatures, row, value).try();
+    store_tail(self, cst.span_at(row), node)
 }
 
 match_pair = (cst: Slice<u8>, row: usize) Res<MatchPair> {
@@ -329,60 +308,60 @@ check_optional_initializer = (checker: MutPtr<ExpressionChecker>, input: ImplSou
     payload = optional_payload_type(signatures, subject.result_type);
     (payload.index == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedOptionalRecord(), cst.span_at(subject.row)))
     type_owns_storage(signatures, payload) ? Res.Err(error_at(DiagnosticCode.UnsupportedOptionalMatchValue(), cst.span_at(row)))
-    match_pair(cst, row) ? .Some(pair) => check_optional_pair(checker, input, signatures, row, expected, subject, pair)
-    Res.Err(error_at(DiagnosticCode.ExpectedOptionalArms(), cst.span_at(row)))
-}
-
-check_optional_pair = (checker: MutPtr<ExpressionChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
-                       row: usize, expected: TypeId, subject: CheckedExpression, pair: MatchPair) Res<CheckedExpression, CompileError> {
-    source = input.text;
-    cst = input.cst;
-    left_tag = case_name(source, cst, cst.child(pair.first, CstField.pattern));
-    none_first = source.type_name_is(left_tag, ResCase.none);
-    some_row = none_first ? | true => pair.second | false => pair.first;
-    none_row = none_first ? | true => pair.first | false => pair.second;
-    some = read_result_arm(source, cst, some_row);
-    none_tag = case_name(source, cst, cst.child(none_row, CstField.pattern));
-    !(some.name.end != 0 && source.type_name_is(some.tag, ResCase.some) && source.type_name_is(none_tag, ResCase.none)) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedOptionalArms(), cst.span_at(row)))
-    payload = optional_payload_type(signatures, subject.result_type);
-    binding = LocalBinding(name: some.name, result_type: payload, mode: LocalMode.Immutable());
-    present = check_expression_arm(checker, cst, signatures, some.value, expected, binding, no_type()).try();
-    (!can_store_match_value(signatures, present.result_type) || type_owns_storage(signatures, present.result_type)) ?
-        Res.Err(error_at(DiagnosticCode.UnsupportedMatchResult(), cst.span_at(present.row)))
-    absent = check_expression_arm(checker, cst, signatures, cst.child(none_row, CstField.value),
-        present.result_type, unbound_binding(), no_type()).try();
-    test = SelectionTest.Present(SelectionPayload(subject: subject.id, name: some.name, type_id: payload));
-    matched = CheckedSelection(test: test, when_true: present.id, when_false: absent.id);
-    store_expression(checker, row, present.result_type, CheckedExprNode.Select(matched))
+    arms = read_case_pair(input, row, true).try();
+    some = arms.first;
+    test = payload_test(subject.id, some.name, payload);
+    picked = SelectionInput(values: MatchPair(first: some.value, second: arms.second.value),
+        binding: payload_binding(some.name, payload), test: test, first_is_true: true);
+    check_selection_initializer(checker, cst, signatures, row, expected, picked)
 }
 
 check_boolean_initializer = (checker: MutPtr<ExpressionChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                              row: usize, expected: TypeId, subject: ExprId) Res<CheckedExpression, CompileError> {
-    cst = input.cst;
-    arms = read_boolean_arms(input.text, cst, row).try();
-    first = check_expression_arm(checker, cst, signatures, arms.first, expected, unbound_binding(), no_type()).try();
+    arms = read_boolean_arms(input, row).try();
+    picked = SelectionInput(values: arms.values, binding: unbound_binding(),
+        test: boolean_test(subject), first_is_true: arms.first_is_true);
+    check_selection_initializer(checker, input.cst, signatures, row, expected, picked)
+}
+
+check_selection_initializer = (checker: MutPtr<ExpressionChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+                               row: usize, expected: TypeId, picked: SelectionInput) Res<CheckedExpression, CompileError> {
+    first = check_expression_arm(checker, cst, signatures, picked.values.first, expected, picked.binding, no_type()).try();
     result = first.result_type;
-    !can_store_match_value(signatures, result) ?
+    (!can_store_match_value(signatures, result) || (picked.binding.name.end != 0 && type_owns_storage(signatures, result))) ?
         Res.Err(error_at(DiagnosticCode.UnsupportedMatchResult(), cst.span_at(first.row)))
-    second = check_expression_arm(checker, cst, signatures, arms.second, result, unbound_binding(), no_type()).try();
-    when_true = arms.first_is_true ? | true => first.id | false => second.id;
-    when_false = arms.first_is_true ? | true => second.id | false => first.id;
-    matched = CheckedSelection(test: SelectionTest.Boolean(subject), when_true: when_true, when_false: when_false);
+    second = check_expression_arm(checker, cst, signatures, picked.values.second, result, unbound_binding(), no_type()).try();
+    matched = ordered_selection(picked.test, first.id, second.id, picked.first_is_true);
     store_expression(checker, row, result, CheckedExprNode.Select(matched))
+}
+
+boolean_test = (subject: ExprId) CheckedTest {
+    payload_test(subject, empty_span(), no_type())
+}
+
+payload_test = (subject: ExprId, name: Span, type_id: TypeId) CheckedTest {
+    CheckedTest(subject: subject, binding: PayloadBinding(name: name, type_id: type_id))
+}
+
+ordered_selection = (test: CheckedTest, first: ExprId, second: ExprId, first_is_true: bool) CheckedSelection {
+    first_is_true ? CheckedSelection(test: test, when_true: first, when_false: second)
+    CheckedSelection(test: test, when_true: second, when_false: first)
 }
 
 can_store_match_value = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     type_id.index != 0 && type_id.index != TypeCode.unit && !is_record_borrow(signatures, type_id) && !type_borrows_bytes(signatures, type_id)
 }
 
-read_boolean_arms = (source: Slice<u8>, cst: Slice<u8>, row: usize) Res<BooleanArms, CompileError> {
+read_boolean_arms = (input: ImplSource, row: usize) Res<BooleanArms, CompileError> {
+    cst = input.cst;
     span = cst.span_at(row);
-    match_pair(cst, row) ? .Some(pair) => check_boolean_patterns(source, cst, span, pair)
+    match_pair(cst, row) ? .Some(pair) => check_boolean_patterns(input, span, pair)
     Res.Err(error_at(DiagnosticCode.ExpectedBooleanArms(), span))
 }
 
-check_boolean_patterns = (source: Slice<u8>, cst: Slice<u8>, span: Span, pair: MatchPair) Res<BooleanArms, CompileError> {
+check_boolean_patterns = (input: ImplSource, span: Span, pair: MatchPair) Res<BooleanArms, CompileError> {
+    source = input.text;
+    cst = input.cst;
     left = cst.span_at(cst.child(pair.first, CstField.pattern));
     right = cst.span_at(cst.child(pair.second, CstField.pattern));
     left_true = source.type_name_is(left, PatternText.true_value);
@@ -391,53 +370,64 @@ check_boolean_patterns = (source: Slice<u8>, cst: Slice<u8>, span: Span, pair: M
         (left_true && source.type_name_is(right, PatternText.false_value)) ||
         (left_false && source.type_name_is(right, PatternText.true_value)));
     !valid ? Res.Err(error_at(DiagnosticCode.ExpectedBooleanArms(), span))
-    Res.Ok(BooleanArms(first: cst.child(pair.first, CstField.value), second: cst.child(pair.second, CstField.value), first_is_true: left_true))
+    values = MatchPair(first: cst.child(pair.first, CstField.value), second: cst.child(pair.second, CstField.value));
+    Res.Ok(BooleanArms(values: values, first_is_true: left_true))
 }
 
-check_boolean_match = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_boolean_match = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                        row: usize, subject: ExprId) Res<StmtId, CompileError> {
+    cst = input.cst;
     span = cst.span_at(row);
-    arms = read_boolean_arms(source, cst, row).try();
+    arms = read_boolean_arms(input, row).try();
     result_type = self.result_type;
     binding = unbound_binding();
-    first_arm = check_expression_arm(self.expressions, cst, signatures, arms.first, result_type, binding, result_type).try();
-    second_arm = check_expression_arm(self.expressions, cst, signatures, arms.second, result_type, binding, result_type).try();
-    when_true = arms.first_is_true ? | true => first_arm.id | false => second_arm.id;
-    when_false = arms.first_is_true ? | true => second_arm.id | false => first_arm.id;
-    otherwise = store_tail(self, span, CheckedStmtNode.Return(when_false)).try();
-    guard = CheckedGuardReturn(condition: subject, result: when_true, payload: empty_span());
+    first_arm = check_expression_arm(self.expressions, cst, signatures, arms.values.first, result_type, binding, result_type).try();
+    second_arm = check_expression_arm(self.expressions, cst, signatures, arms.values.second, result_type, binding, result_type).try();
+    matched = ordered_selection(boolean_test(subject), first_arm.id, second_arm.id, arms.first_is_true);
+    otherwise = store_tail(self, span, CheckedStmtNode.Return(matched.when_false)).try();
+    guard = CheckedGuardReturn(test: matched.test, result: matched.when_true);
     first = store_statement(self, CheckedStmtNode.Guard(guard), otherwise);
     (first.index == 0) ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), span))
     Res.Ok(first)
 }
 
-check_match = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_match = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                row: usize, subject: CheckedExpression) Res<CheckedStmtNode, CompileError> {
+    cst = input.cst;
     result_cases(signatures, subject.result_type) ? .Some(cases) =>
-        check_result_match(self, source, cst, signatures, row, subject.id, cases)
+        check_result_match(self, input, signatures, row, subject.id, cases)
     record_by_type(signatures, subject.result_type) ? .Some(variant) =>
-        check_tagged_match(self, source, cst, signatures, row, subject, variant)
+        check_tagged_match(self, input, signatures, row, subject, variant)
     Res.Err(error_at(DiagnosticCode.ExpectedResult(), cst.span_at(subject.row)))
 }
 
-check_tagged_match = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_tagged_match = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                       row: usize, subject: CheckedExpression, variant: CheckedSignature) Res<CheckedStmtNode, CompileError> {
+    cst = input.cst;
     !is_variant_signature(variant) ? Res.Err(error_at(DiagnosticCode.ExpectedResult(), cst.span_at(subject.row)))
     branch ::= cst.child(row, CstField.arm);
     arms ::= new_dyn_vec<CheckedArgument>();
     count = variant.constants.count;
     while(branch < cst.len(), {
         arm = cst.child(branch, CstField.any);
-        checked = check_tagged_arm(self, source, cst, signatures, variant, arm, arms);
+        checked = check_tagged_arm(self, input, signatures, variant, arm, arms);
         append_checked_argument(arms, checked) ? .Some(error) => discard_arms(arms, error)
         branch = cst.next_child(row, branch + CstLayout.row_width, CstField.arm);
     });
     span = cst.span_at(row);
     (arms.len() != count && !has_argument_slot(arms, count)) ?
         discard_arms(arms, error_at(DiagnosticCode.NonExhaustiveVariantMatch(), span))
-    append_checked_arguments(self.expressions, arms, span) ?
-        | .Ok(values) => Res.Ok(CheckedStmtNode.VariantMatch(CheckedVariantMatch(subject: subject.id, arms: values, case_count: count)))
-        | .Err(error) => Res.Err(error)
+    store_match(self.expressions, subject.id, arms, span)
+}
+
+store_match = (checker: MutPtr<ExpressionChecker>, subject: ExprId, arms: Vector<CheckedArgument>,
+               span: Span) Res<CheckedStmtNode, CompileError> {
+    values = append_checked_arguments(checker, arms, span).try();
+    Res.Ok(CheckedStmtNode.Match(CheckedMatch(subject: subject, arms: values)))
+}
+
+payload_binding = (name: Span, type_id: TypeId) LocalBinding {
+    LocalBinding(name: name, result_type: type_id, mode: LocalMode.Immutable(), initializer: ExprId(index: 0))
 }
 
 discard_arms = (arms: Vector<CheckedArgument>, error: CompileError) Res<CheckedStmtNode, CompileError> {
@@ -445,27 +435,30 @@ discard_arms = (arms: Vector<CheckedArgument>, error: CompileError) Res<CheckedS
     Res.Err(error)
 }
 
-check_tagged_arm = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_tagged_arm = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                     variant: CheckedSignature, arm: usize, arms: Ptr<Vector<CheckedArgument>>) Res<CheckedCallInput, CompileError> {
+    cst = input.cst;
     pattern = cst.child(arm, CstField.pattern);
     span = cst.span_at(pattern);
     count = variant.constants.count;
     (arms.len() == count || has_argument_slot(arms, count)) ? Res.Err(error_at(DiagnosticCode.DuplicateVariantArm(), span))
-    read_pattern(source, cst, signatures, variant, pattern) ?
-        | .Ok(tagged) => check_arm_value(self, cst, signatures, arm, arms, tagged)
-        | .Err(error) => Res.Err(error)
+    tagged = read_pattern(input, signatures, variant, pattern).try();
+    check_arm_value(self, cst, signatures, arm, arms, tagged)
 }
 
 check_arm_value = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, arm: usize,
                    arms: Ptr<Vector<CheckedArgument>>, pattern: VariantPattern) Res<CheckedCallInput, CompileError> {
     has_argument_slot(arms, pattern.tag) ?
         Res.Err(error_at(DiagnosticCode.DuplicateVariantArm(), cst.span_at(cst.child(arm, CstField.pattern))))
-    row = cst.child(arm, CstField.value);
+    check_bound_arm(self, cst, signatures, cst.child(arm, CstField.value), pattern.binding, pattern.tag)
+}
+
+check_bound_arm = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, row: usize,
+                   binding: LocalBinding, slot: usize) Res<CheckedCallInput, CompileError> {
     result_type = self.result_type;
-    check_expression_arm(self.expressions, cst, signatures, row, result_type, pattern.binding, result_type) ?
-        | .Ok(value) => Res.Ok(CheckedCallInput(argument: CheckedArgument(slot: pattern.tag, value: value.id, binding: pattern.binding.name),
-            span: cst.span_at(row)))
-        | .Err(error) => Res.Err(error)
+    value = check_expression_arm(self.expressions, cst, signatures, row, result_type, binding, result_type).try();
+    Res.Ok(CheckedCallInput(argument: CheckedArgument(slot: slot, value: value.id, binding: binding.name),
+        span: cst.span_at(row)))
 }
 
 match_arm_expression = (cst: Slice<u8>, row: usize) usize {
@@ -482,29 +475,34 @@ check_expression_arm = (checker: MutPtr<ExpressionChecker>, cst: Slice<u8>, sign
     check_bound_expression(checker, signatures, value, expected, binding, try_return)
 }
 
-read_pattern = (source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, variant: CheckedSignature,
+read_pattern = (input: ImplSource, signatures: Ptr<SignatureTable>, variant: CheckedSignature,
                 pattern: usize) Res<VariantPattern, CompileError> {
+    source = input.text;
+    cst = input.cst;
     span = cst.span_at(pattern);
     source.type_name_is(span, PatternText.wildcard) ? Res.Ok(unbound_pattern(variant.constants.count))
     destructured = cst.is_kind(pattern, CstKind.destructure_pattern);
     path = destructured ? | true => cst.child(pattern, CstField.name) | false => pattern;
-    tag = case_name(source, cst, path);
+    tag = case_name(input, path);
     (tag.end == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedVariantCase(), span))
     find_constant(source, signatures, variant, tag) ? .Some(member) =>
-        read_variant_case(source, cst, signatures, variant, pattern, member, destructured)
+        read_variant_case(input, signatures, variant, pattern, member, destructured)
     Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), tag))
 }
 
-read_variant_case = (source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, variant: CheckedSignature,
+read_variant_case = (input: ImplSource, signatures: Ptr<SignatureTable>, variant: CheckedSignature,
                      pattern: usize, member: CheckedConstant, destructured: bool) Res<VariantPattern, CompileError> {
+    cst = input.cst;
     member.value ?
-        | .Integer(tag) => read_variant_binding(source, cst, pattern, tag,
+        | .Integer(tag) => read_variant_binding(input, pattern, tag,
             variant_payload_type(signatures, variant, tag), destructured)
         | .Bytes(_) => Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), cst.span_at(pattern)))
 }
 
-read_variant_binding = (source: Slice<u8>, cst: Slice<u8>, pattern: usize, tag: usize,
+read_variant_binding = (input: ImplSource, pattern: usize, tag: usize,
                         payload: TypeId, destructured: bool) Res<VariantPattern, CompileError> {
+    source = input.text;
+    cst = input.cst;
     (destructured != (payload.index != 0)) ? Res.Err(error_at(DiagnosticCode.VariantPatternPayload(), cst.span_at(pattern)))
     !destructured ? Res.Ok(unbound_pattern(tag))
     binder = cst.child(pattern, CstField.binder);
@@ -512,7 +510,7 @@ read_variant_binding = (source: Slice<u8>, cst: Slice<u8>, pattern: usize, tag: 
     source.type_name_is(span, PatternText.wildcard) ? Res.Ok(unbound_pattern(tag))
     name = binding_name(cst, binder);
     (name.end == 0) ? Res.Err(error_at(DiagnosticCode.VariantPatternPayload(), span))
-    Res.Ok(VariantPattern(tag: tag, binding: LocalBinding(name: name, result_type: payload, mode: LocalMode.Immutable())))
+    Res.Ok(VariantPattern(tag: tag, binding: payload_binding(name, payload)))
 }
 
 unbound_pattern = (tag: usize) VariantPattern {
@@ -520,10 +518,12 @@ unbound_pattern = (tag: usize) VariantPattern {
 }
 
 unbound_binding = () LocalBinding {
-    LocalBinding(name: empty_span(), result_type: no_type(), mode: LocalMode.Immutable())
+    payload_binding(empty_span(), no_type())
 }
 
-case_name = (source: Slice<u8>, cst: Slice<u8>, pattern: usize) Span {
+case_name = (input: ImplSource, pattern: usize) Span {
+    source = input.text;
+    cst = input.cst;
     !cst.is_kind(pattern, CstKind.path_pattern) ? empty_span()
     span = cst.span_at(pattern);
     member = cst.child(pattern, CstField.any);
@@ -540,43 +540,62 @@ binding_name = (cst: Slice<u8>, binder: usize) Span {
     empty_span()
 }
 
-check_result_match = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
+check_result_match = (self: MutPtr<BodyChecker>, input: ImplSource, signatures: Ptr<SignatureTable>,
                       row: usize, subject: ExprId, cases: ResultCases) Res<CheckedStmtNode, CompileError> {
+    cst = input.cst;
     span = cst.span_at(row);
-    match_pair(cst, row) ? .Some(pair) => check_result_pair(self, source, cst, signatures, span, subject, pair, cases)
-    Res.Err(error_at(DiagnosticCode.ExpectedResultMatch(), span))
+    arms = read_case_pair(input, row, false).try();
+    ok = arms.first;
+    err = arms.second;
+    success = check_result_arm(self, cst, signatures, ok, cases.ok, ResultSlot.ok).try();
+    failure = check_result_arm(self, cst, signatures, err, cases.error, ResultSlot.error).try();
+    checked ::= new_dyn_vec<CheckedArgument>();
+    append_checked_argument(checked, Res.Ok(success)) ? .Some(arm_error) => discard_arms(checked, arm_error)
+    append_checked_argument(checked, Res.Ok(failure)) ? .Some(arm_error) => discard_arms(checked, arm_error)
+    store_match(self.expressions, subject, checked, span)
 }
 
-check_result_pair = (self: MutPtr<BodyChecker>, source: Slice<u8>, cst: Slice<u8>, signatures: Ptr<SignatureTable>,
-                     span: Span, subject: ExprId, pair: MatchPair, cases: ResultCases) Res<CheckedStmtNode, CompileError> {
-    error = error_at(DiagnosticCode.ExpectedResultMatch(), span);
-    left = read_result_arm(source, cst, pair.first);
-    right = read_result_arm(source, cst, pair.second);
-    (left.name.end == 0 || right.name.end == 0) ? Res.Err(error)
-    ready = source.type_name_is(left.tag, ResCase.ok);
-    ok = ready ? | true => left | false => right;
-    err = ready ? | true => right | false => left;
-    !(source.type_name_is(ok.tag, ResCase.ok) && source.type_name_is(err.tag, ResCase.error)) ? Res.Err(error)
-    success = check_result_arm(self, cst, signatures, ok, cases.ok).try();
-    failure = check_result_arm(self, cst, signatures, err, cases.error).try();
-    Res.Ok(CheckedStmtNode.ResultMatch(CheckedResultMatch(subject: subject, ok: success, error: failure)))
+read_case_pair = (input: ImplSource, row: usize, optional: bool) Res<CasePair, CompileError> {
+    cst = input.cst;
+    code = optional ? | true => DiagnosticCode.ExpectedOptionalArms() | false => DiagnosticCode.ExpectedResultMatch();
+    error = error_at(code, cst.span_at(row));
+    match_pair(cst, row) ? .Some(pair) => order_case_pair(input, pair, optional, error)
+    Res.Err(error)
 }
 
-read_result_arm = (source: Slice<u8>, cst: Slice<u8>, arm: usize) ResultArm {
-    missing = ResultArm(tag: empty_span(), name: empty_span(), value: cst.len());
+order_case_pair = (input: ImplSource, pair: MatchPair, optional: bool, error: CompileError) Res<CasePair, CompileError> {
+    source = input.text;
+    left = read_case_arm(input, pair.first);
+    right = read_case_arm(input, pair.second);
+    in_order = first_case(source, left.tag, optional);
+    first = in_order ? | true => left | false => right;
+    second = in_order ? | true => right | false => left;
+    closes = optional ?
+        | true => second.name.end == 0 && source.type_name_is(second.tag, ResCase.none)
+        | false => second.name.end != 0 && source.type_name_is(second.tag, ResCase.error);
+    !(first.name.end != 0 && first_case(source, first.tag, optional) && closes) ? Res.Err(error)
+    Res.Ok(CasePair(first: first, second: second))
+}
+
+first_case = (source: Slice<u8>, tag: Span, optional: bool) bool {
+    optional ? source.type_name_is(tag, ResCase.some)
+    source.type_name_is(tag, ResCase.ok)
+}
+
+read_case_arm = (input: ImplSource, arm: usize) CaseArm {
+    cst = input.cst;
+    missing = CaseArm(tag: empty_span(), name: empty_span(), value: cst.len());
+    !cst.is_kind(arm, CstKind.match_arm) ? missing
     pattern = cst.child(arm, CstField.pattern);
-    !(cst.is_kind(arm, CstKind.match_arm) && cst.is_kind(pattern, CstKind.destructure_pattern)) ? missing
-    tag = case_name(source, cst, cst.child(pattern, CstField.name));
+    value = cst.child(arm, CstField.value);
+    !cst.is_kind(pattern, CstKind.destructure_pattern) ?
+        CaseArm(tag: case_name(input, pattern), name: empty_span(), value: value)
     name = binding_name(cst, cst.child(pattern, CstField.binder));
-    source.type_name_is(name, PatternText.wildcard) ? missing
-    ResultArm(tag: tag, name: name, value: cst.child(arm, CstField.value))
+    (name.end == 0 || input.text.type_name_is(name, PatternText.wildcard)) ? missing
+    CaseArm(tag: case_name(input, cst.child(pattern, CstField.name)), name: name, value: value)
 }
 
-check_result_arm = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, arm: ResultArm,
-                    type_id: TypeId) Res<CheckedResultArm, CompileError> {
-    binding = LocalBinding(name: arm.name, result_type: type_id, mode: LocalMode.Immutable());
-    result_type = self.result_type;
-    check_expression_arm(self.expressions, cst, signatures, arm.value, result_type, binding, result_type) ?
-        | .Ok(value) => Res.Ok(CheckedResultArm(name: arm.name, type_id: type_id, value: value.id))
-        | .Err(error) => Res.Err(error)
+check_result_arm = (self: MutPtr<BodyChecker>, cst: Slice<u8>, signatures: Ptr<SignatureTable>, arm: CaseArm,
+                    type_id: TypeId, slot: usize) Res<CheckedCallInput, CompileError> {
+    check_bound_arm(self, cst, signatures, arm.value, payload_binding(arm.name, type_id), slot)
 }

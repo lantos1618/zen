@@ -106,7 +106,6 @@ diagnostic_message = (code: DiagnosticCode) Slice<u8> {
         | .DuplicateVariantArm => "variant case already has a match arm"
         | .NonExhaustiveVariantMatch => "match must cover every variant case"
         | .InvalidCheckedBody => "compiler produced an invalid checked body"
-        | .UnsupportedIrOutput => "IR output requires a supported linear function"
 }
 
 source_error_at = (code: DiagnosticCode, source: DiagnosticSource, span: Span) CompileError {

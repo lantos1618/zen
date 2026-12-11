@@ -79,14 +79,14 @@ std::optional<VecType> applied_vec_type(const Ast& ast, TypeSyntaxId id, const T
     return bind_vec_type(ast, applied->arguments, type.span, types);
 }
 
-std::optional<TypeSyntaxId> type_argument(const Ast& ast, TypeSyntaxId id, Builtin builtin) {
+static std::optional<TypeSyntaxId> type_argument(const Ast& ast, TypeSyntaxId id, Builtin builtin) {
     const auto* applied = std::get_if<AppliedType>(&ast.type_syntax.at(id.index).node);
     if (!applied || applied->arguments.size() != 1) return std::nullopt;
     if (source_text(ast.source, applied->name) != builtin_name(builtin)) return std::nullopt;
     return applied->arguments.front();
 }
 
-bool is_owned_pointer(const Ast& ast, TypeSyntaxId id, const TypeBindings* types) {
+static bool is_owned_pointer(const Ast& ast, TypeSyntaxId id, const TypeBindings* types = nullptr) {
     const auto argument = type_argument(ast, id, Builtin::OwnedPtrType);
     return argument && named_scalar(ast, *argument, types) == ScalarType::U8;
 }
@@ -208,19 +208,23 @@ static std::optional<AggregateType> named_aggregate(const Ast& ast, TypeSyntaxId
     return std::nullopt;
 }
 
-static ValueType resolve_type(const Ast& ast, TypeSyntaxId id,
-                              const RecordNames& records, const TypeBindings* types = nullptr) {
+enum class TypeUse { Signature, Field };
+
+static ValueType resolve_type(const Ast& ast, TypeSyntaxId id, const RecordNames& records,
+                              const TypeBindings* types = nullptr, TypeUse use = TypeUse::Signature) {
     const auto& type = ast.type_syntax.at(id.index);
-    if (std::holds_alternative<UnitType>(type.node)) return UnitType{};
+    const bool field = use == TypeUse::Field;
+    if (!field && std::holds_alternative<UnitType>(type.node)) return UnitType{};
     if (is_owned_pointer(ast, id, types)) return OwnedBytePtr{};
     if (const auto scalar = named_scalar(ast, id, types)) return *scalar;
     if (const auto aggregate = named_aggregate(ast, id, records, types)) return aggregate_value_type(*aggregate);
-    const Diagnostic unsupported{DiagnosticCode::UnsupportedValueType, type.span};
+    const Diagnostic unsupported{field ? DiagnosticCode::UnsupportedRecordFieldType : DiagnosticCode::UnsupportedValueType,
+                                 type.span};
     const auto* applied = std::get_if<AppliedType>(&type.node);
     if (!applied) throw unsupported;
     const auto builtin = find_builtin(BuiltinKind::Type, source_text(ast.source, applied->name));
     if (builtin == Builtin::VecType) return bind_vec_type(ast, applied->arguments, type.span, types);
-    if (builtin == Builtin::ResType && applied->arguments.size() == 2) {
+    if (!field && builtin == Builtin::ResType && applied->arguments.size() == 2) {
         const auto ok = named_aggregate(ast, applied->arguments[0], records, types);
         const auto error = named_aggregate(ast, applied->arguments[1], records, types);
         if (ok && error) return ResultType{*ok, *error};
@@ -231,11 +235,18 @@ static ValueType resolve_type(const Ast& ast, TypeSyntaxId id,
     const auto scalar = named_scalar(ast, argument, types);
     if (builtin == Builtin::SliceType && scalar == ScalarType::U8) return ByteSliceType{};
     if (builtin == Builtin::ResType) {
-        if (scalar) return OptionalType{*scalar};
         if (is_owned_pointer(ast, argument, types)) return OptionalType{OwnedBytePtr{}};
-        if (const auto record = named_record(ast, argument, records, types)) return OptionalType{*record};
+        if (!field) {
+            if (scalar) return OptionalType{*scalar};
+            if (const auto record = named_record(ast, argument, records, types)) return OptionalType{*record};
+        }
     }
     throw unsupported;
+}
+
+ValueType resolve_record_field_type(const Ast& ast, TypeSyntaxId id, const RecordNames& records,
+                                    const TypeBindings& bindings) {
+    return resolve_type(ast, id, records, &bindings, TypeUse::Field);
 }
 
 std::optional<PointerSyntax> pointer_syntax(const Ast& ast, TypeSyntaxId id) {

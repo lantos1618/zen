@@ -1,6 +1,6 @@
 {TypeCode, read_scalar_type, no_type} = primitives
 {DiagnosticCode, error_at, header_error_at} = diagnostic
-{TypeApplication, TypeSpelling, TypeSyntax, has_single_type_argument,
+{TypeApplication, TypeSpelling, TypeSyntax, builtin_application_type, has_single_type_argument,
  read_named_application_node, read_type_at, read_type_syntax, single_named_argument} = type_syntax
 {find_impl_method} = impls
 {catalog_type_visible, find_interface_public, record_member_name} = imports
@@ -25,7 +25,7 @@ builtin_type = (source: Slice<u8>, tree: Ptr<Cst>, annotation: TypeSyntax, retur
     annotation ?
         | .Named(name) => read_scalar_type(source, name)
         | .Unit => unit_type(returns)
-        | .Applied(application) => builtin_application_type(source, tree, application, returns)
+        | .Applied(application) => builtin_for_signature(builtin_application_type(source, tree, application), returns)
         | _ => no_type()
 }
 
@@ -34,26 +34,10 @@ unit_type = (returns: bool) TypeId {
     no_type()
 }
 
-builtin_application_type = (source: Slice<u8>, tree: Ptr<Cst>, application: TypeApplication, returns: bool) TypeId {
-    !has_single_type_argument(tree, application) ? no_type()
-    named = tree.is_kind(application.first, CstKind.identifier);
-    argument = tree.span_at(application.first);
-    name = application.name;
-    byte = named && source.type_name_is(argument, TypeSpelling.byte);
-    byte && source.type_name_is(name, TypeSpelling.slice) ? TypeId(index: TypeCode.slice)
-    byte && !returns && source.type_name_is(name, TypeSpelling.owned) ? TypeId(index: TypeCode.owned_address)
-    !source.type_name_is(name, TypeSpelling.result) ? no_type()
-    named && source.type_name_is(argument, TypeSpelling.usize) ? TypeId(index: TypeCode.optional_usize)
-    !returns ? no_type()
-    named && source.type_name_is(argument, TypeSpelling.word) ? TypeId(index: TypeCode.optional_word)
-    read_named_application_node(tree, application.first) ? .Some(inner) => optional_address_type(source, inner)
-    no_type()
-}
-
-optional_address_type = (source: Slice<u8>, application: NamedTypeApplication) TypeId {
-    source.type_name_is(application.name, TypeSpelling.owned) && source.type_name_is(application.argument, TypeSpelling.byte) ?
-        TypeId(index: TypeCode.optional_address)
-    no_type()
+builtin_for_signature = (type_id: TypeId, returns: bool) TypeId {
+    (type_id.index == TypeCode.owned_address && returns) ? no_type()
+    (type_id.index == TypeCode.optional_word || type_id.index == TypeCode.optional_address) && !returns ? no_type()
+    type_id
 }
 
 result_annotation = (self: Ptr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, sources: ModuleSources,
@@ -365,9 +349,8 @@ read_signature_rows = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSour
     (result_type.index == 0) ? Res.Err(error_at(DiagnosticCode.UnsupportedReturnType(), result))
 
     params = parameter_declaration(source, cst, function);
-    collect_parameters(signatures, params, params, ParameterMode.Definition(), sources) ?
-        | .Ok(parameters) => finish_function_rows(signatures, source, cst, function, name_row, parameters, exported, result_type, native)
-        | .Err(error) => Res.Err(error)
+    parameters = collect_parameters(signatures, params, params, ParameterMode.Definition(), sources).try();
+    finish_function_rows(signatures, source, cst, function, name_row, parameters, exported, result_type, native)
 }
 
 finish_function_rows = (self: MutPtr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, function: usize, name: usize,
@@ -518,9 +501,8 @@ collect_methods = (storage: SignatureBuilder, sources: ModuleSources, first: usi
     owner = find_record_in(storage, sources, source.text, name);
     (owner.index == 0) ? discard_signatures(storage, error_at(DiagnosticCode.InvalidImplReceiver(), name))
     body = cst.child(first, CstField.body);
-    collect_method_members(storage, sources, first, cst.child(body, CstField.any), owner) ?
-        | .Ok(updated) => collect_methods(updated, sources, next)
-        | .Err(error) => Res.Err(error)
+    updated = collect_method_members(storage, sources, first, cst.child(body, CstField.any), owner).try();
+    collect_methods(updated, sources, next)
 }
 
 collect_method_members = (storage: SignatureBuilder, sources: ModuleSources, impl: usize, member: usize,

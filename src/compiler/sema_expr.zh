@@ -8,7 +8,7 @@
 
 CheckedExpression* = { row*: usize, id*: ExprId, result_type*: TypeId }
 LocalMode* = | Immutable | Mutable | AnnotatedUsize
-LocalBinding* = { name*: Span, result_type*: TypeId, mode*: LocalMode }
+LocalBinding* = { name*: Span, result_type*: TypeId, mode*: LocalMode, initializer*: ExprId }
 Binding* = | Parameter: usize | Local: LocalBinding | Missing
 CheckedCallInput* = { argument*: CheckedArgument, span*: Span }
 ResCase* = { | some = "Some" | none = "None" | ok = "Ok" | error = "Err" }
@@ -31,6 +31,7 @@ scope_mark*: (self: MutPtr<ExpressionChecker>) usize
 rewind_scope*: (self: MutPtr<ExpressionChecker>, mark: usize) ()
 bind_local*: (self: MutPtr<ExpressionChecker>, local: LocalBinding) Res<CompileError>
 lookup_binding*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span) Binding
+lookup_local_binding*: (self: MutPtr<ExpressionChecker>, name: Span, start: usize) Binding
 binding_exists*: (binding: Binding) bool
 check_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize, hint: TypeId) Res<CheckedExpression, CompileError>
 check_typed_expression*: (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId) Res<CheckedExpression, CompileError>

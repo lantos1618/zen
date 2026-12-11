@@ -2,15 +2,25 @@
 {LoweredBody} = ir
 {SignatureTable, CheckedSignature} = signature_table
 {TextWriter} = text_writer
+{Span} = syntax
 
-CWriter* = { text: TextWriter, helpers_written: u16 }
+ModuleWriter* = { text: TextWriter, requirements: u16 }
 
-start_c_output*: (source: Slice<u8>, signatures: Ptr<SignatureTable>) CWriter
+buffer_output*: (text: TextWriter) ModuleWriter
+start_c_output*: (source: Slice<u8>, signatures: Ptr<SignatureTable>) ModuleWriter
 check_output_symbols*: (signatures: Ptr<SignatureTable>) Res<CompileError>
 
-CWriter.impl({
-    write_body*: (writer: CWriter, signatures: Ptr<SignatureTable>,
-                  signature: CheckedSignature, body: LoweredBody) CWriter
-    finish*: (writer: CWriter, fd: usize) Res<CompileError>
-    release*: (writer: CWriter) ()
+ModuleWriter.impl({
+    uses*: (writer: ModuleWriter, flags: u16) ModuleWriter
+    append*: (writer: ModuleWriter, text: Slice<u8>) ModuleWriter
+    append_range*: (writer: ModuleWriter, source: Slice<u8>, begin: usize, count: usize) ModuleWriter
+    append_if*: (writer: ModuleWriter, text: Slice<u8>, enabled: bool) ModuleWriter
+    append_span*: (writer: ModuleWriter, source: Slice<u8>, span: Span) ModuleWriter
+    append_unsigned*: (writer: ModuleWriter, value: usize) ModuleWriter
+    indent*: (writer: ModuleWriter, depth: usize) ModuleWriter
+    write_body*: (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
+                  signature: CheckedSignature, body: LoweredBody) ModuleWriter
+    finish*: (writer: ModuleWriter, signatures: Ptr<SignatureTable>, fd: usize) Res<CompileError>
+    into_text*: (writer: ModuleWriter) TextWriter
+    release*: (writer: ModuleWriter) ()
 })

@@ -1,34 +1,18 @@
 {TypeCode, TypeId} = primitives
 {DiagnosticCode, error_at} = diagnostic
 {Span, empty_span} = syntax
-{ExprId, StmtId, Arguments, CheckedExpr, CheckedField, CheckedExprNode, CheckedStmtNode, CheckedAssignment, CheckedSelection,
- CheckedGuardReturn, CheckedLoop, CheckedResultArm, CheckedResultMatch, CheckedVariantMatch, CheckedMemoryCall, CheckedReplace,
- SelectionTest, propagates_error, selection_subject} = checked_body
-{RecordFields, type_owns_storage, type_borrows_bytes, record_by_type, is_record_borrow, is_shared_record, is_mutable_record,
- record_value_type} = signature_table
+{ExprId, Arguments, CheckedExpr, CheckedField, CheckedExprNode, CheckedAssignment, CheckedSelection,
+ CheckedMemoryCall, CheckedReplace,
+ BindingKey, binding_key, local_key, parameter_key, propagates_error, CheckedGuardReturn} = checked_body
+{IrFlowId, IrFlowNode, IrLoop, IrMatch, IrArm} = ir_control
+{RecordFields, type_owns_storage, type_borrows_bytes, record_by_type, is_record_borrow, is_shared_record, is_mutable_record} = signature_table
 {Vector, new_dyn_vec, extend} = storage
 
-BindingId = | Parameter: usize | Local: usize | NoBinding
 OwnerPart = { | whole: usize = 0 }
-OwnershipChange = { binding: BindingId, name: Span, part: usize, live: u8 }
+OwnershipChange = { binding: usize, name: Span, part: usize, live: u8 }
 OwnershipStatus = | Checking | Failed: CompileError
 Ownership = { changes: Vector<OwnershipChange>, status: OwnershipStatus }
 Access = | Move | Inspect
-
-is_parameter = (binding: BindingId, index: usize) bool {
-    binding ? | .Parameter(value) => value == index | _ => false
-}
-
-is_local = (binding: BindingId, start: usize) bool {
-    binding ? | .Local(value) => value == start | _ => false
-}
-
-same_binding = (left: BindingId, right: BindingId) bool {
-    left ?
-        | .Parameter(index) => is_parameter(right, index)
-        | .Local(start) => is_local(right, start)
-        | .NoBinding => false
-}
 
 failed = (status: OwnershipStatus) bool {
     status ? | .Failed(_) => true | .Checking => false
@@ -38,29 +22,29 @@ failure = (state: Ownership, code: DiagnosticCode, span: Span) Ownership {
     Ownership(changes: state.changes, status: OwnershipStatus.Failed(error_at(code, span)))
 }
 
-put_owner = (state: Ownership, binding: BindingId, name: Span, live: u8) Ownership {
+put_owner = (state: Ownership, binding: usize, name: Span, live: u8) Ownership {
     put_owner_part(state, binding, name, OwnerPart.whole, live)
 }
 
-put_owner_part = (state: Ownership, binding: BindingId, name: Span, part: usize, live: u8) Ownership {
+put_owner_part = (state: Ownership, binding: usize, name: Span, part: usize, live: u8) Ownership {
     failed(state.status) ? state
     state.changes.push(OwnershipChange(binding: binding, name: name, part: part, live: live)) ?
         | .Ok(changes) => Ownership(changes: changes, status: OwnershipStatus.Checking())
         | .Err(changes) => Ownership(changes: changes, status: OwnershipStatus.Failed(error_at(DiagnosticCode.AllocationFailed(), name)))
 }
 
-is_live = (changes: Ptr<Vector<OwnershipChange>>, binding: BindingId, part: usize, require_intact: bool) bool {
+is_live = (changes: Ptr<Vector<OwnershipChange>>, binding: usize, part: usize, require_intact: bool) bool {
     index ::= changes.len();
     while(index != 0, {
         index = index - 1;
         change = changes.at(index);
-        same_binding(change.binding, binding) &&
+        change.binding == binding &&
             (require_intact || change.part == OwnerPart.whole || change.part == part) ? change.live != 0
     });
     false
 }
 
-use_owner = (state: Ownership, binding: BindingId, span: Span, access: Access) Ownership {
+use_owner = (state: Ownership, binding: usize, span: Span, access: Access) Ownership {
     !is_live(state.changes, binding, OwnerPart.whole, true) ? failure(state, DiagnosticCode.UseAfterMove(), span)
     access ?
         | .Inspect => state
@@ -118,14 +102,14 @@ same_changed_owner = (before: Ptr<Vector<OwnershipChange>>, after: Ptr<Vector<Ow
     index :: usize = 0;
     while(index < before.len(), {
         prior = before.at(index);
-        same_binding(prior.binding, binding) &&
+        prior.binding == binding &&
             is_live(before, binding, prior.part, false) != is_live(after, binding, prior.part, false) ? false
         index = index + 1;
     });
     true
 }
 
-check_ownership = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CompileError> {
+check_ownership = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) Res<CompileError> {
     state ::= Ownership(changes: new_dyn_vec<OwnershipChange>(), status: OwnershipStatus.Checking());
     index :: usize = 0;
     while(index < signature.parameters.count && !failed(state.status), {
@@ -133,12 +117,12 @@ check_ownership = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, sign
         state = track_parameter(state, signatures, index, parameter.type_id, parameter.name);
         index = index + 1;
     });
-    finish_ownership(check_scope(body, signatures, body.first_statement(), state))
+    finish_ownership(check_scope(body, control, signatures, control.first(), state))
 }
 
 track_parameter = (state: Ownership, signatures: Ptr<SignatureTable>, index: usize, type_id: TypeId, name: Span) Ownership {
     !type_owns_storage(signatures, type_id) ? state
-    put_owner(state, BindingId.Parameter(index), name, 1)
+    put_owner(state, parameter_key(index), name, 1)
 }
 
 finish_ownership = (state: Ownership) Res<CompileError> {
@@ -149,33 +133,28 @@ finish_ownership = (state: Ownership) Res<CompileError> {
         | .Checking => Res.None()
 }
 
-StatementStep = { next: StmtId, state: Ownership }
-
-check_scope = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, first: StmtId, initial: Ownership) Ownership {
-    step ::= StatementStep(next: first, state: initial);
-    while(step.next.index != 0 && !failed(step.state.status), {
-        step = check_statement(body, signatures, step.next, step.state);
+check_scope = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>,
+               first: IrFlowId, initial: Ownership) Ownership {
+    next ::= first;
+    state ::= initial;
+    while(next.index != 0 && !failed(state.status), {
+        step = control.step(next);
+        state = check_statement(body, control, signatures, step.node, state);
+        next = step.next;
     });
-    step.state
+    state
 }
 
-check_statement = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: StmtId, state: Ownership) StatementStep {
-    body.statement(id) ? .Some(statement) =>
-        StatementStep(next: statement.next, state: check_statement_node(body, signatures, statement.node, state))
-    StatementStep(next: id, state: failure(state, DiagnosticCode.UnsupportedSyntax(), empty_span()))
-}
-
-check_statement_node = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, node: CheckedStmtNode,
-                         state: Ownership) Ownership {
+check_statement = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>,
+                   node: IrFlowNode, state: Ownership) Ownership {
     node ?
-        | .Let(binding) => check_let(body, signatures, binding, state)
-        | .Set(binding) => check_assignment(body, signatures, binding, state)
+        | .Let(binding) => check_assignment(body, signatures, binding, state, false)
+        | .Set(binding) => check_assignment(body, signatures, binding, state, true)
         | .Return(value) => check_return(body, signatures, value, state)
         | .Evaluate(value) => check_expr(body, signatures, value, state, Access.Move())
-        | .ResultMatch(matched) => check_result_match(body, signatures, matched, state)
-        | .VariantMatch(matched) => check_variant_match(body, signatures, matched, state)
+        | .Match(matched) => check_match(body, control, signatures, matched, state)
         | .Guard(guard) => check_guard(body, signatures, guard, state)
-        | .Loop(loop) => check_loop(body, signatures, loop, state)
+        | .Loop(loop) => check_loop(body, control, signatures, loop, state)
 }
 
 check_return = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, value: ExprId, state: Ownership) Ownership {
@@ -196,90 +175,66 @@ memory_view = (call: CheckedMemoryCall) bool {
     call.op ? | .View => true | _ => false
 }
 
-check_let = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, binding: CheckedAssignment, state: Ownership) Ownership {
-    checked = check_expr(body, signatures, binding.value, state, Access.Move());
-    !type_owns_storage(signatures, binding.type_id) ? checked
-    put_owner(checked, BindingId.Local(binding.name.begin), binding.name, 1)
-}
-
 check_assignment = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, binding: CheckedAssignment,
-                    state: Ownership) Ownership {
+                    state: Ownership, overwrites: bool) Ownership {
     checked = check_expr(body, signatures, binding.value, state, Access.Move());
     failed(checked.status) || !type_owns_storage(signatures, binding.type_id) ? checked
-    target = BindingId.Local(binding.name.begin);
-    is_live(checked.changes, target, OwnerPart.whole, false) ?
-        failure(checked, DiagnosticCode.OwnedAssignment(), expression_span(body, binding.value))
+    target = local_key(binding.name);
+    overwrites && is_live(checked.changes, target, OwnerPart.whole, false) ?
+        failure(checked, DiagnosticCode.OwnedAssignment(), body.span_of(binding.value))
     put_owner(checked, target, binding.name, 1)
 }
 
-expression_span = (body: Ptr<CheckedBody>, id: ExprId) Span {
-    body.expr(id) ? .Some(expr) => expr.span
-    empty_span()
-}
-
 check_guard = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, guard: CheckedGuardReturn, state: Ownership) Ownership {
-    checked = check_expr(body, signatures, guard.condition, state, Access.Move());
+    checked = check_expr(body, signatures, guard.test.subject, state, Access.Move());
     failed(checked.status) ? checked
-    span = expression_span(body, guard.result);
+    span = body.span_of(guard.result);
     fork = fork_ownership(checked, span);
-    branch = track_payload(fork, guard.payload, owns_guard_payload(body, signatures, guard.condition));
+    branch = track_payload(fork, guard.test.binding.name, type_owns_storage(signatures, guard.test.binding.type_id));
     returning = check_return(body, signatures, guard.result, branch);
     join_ownership(checked, returning, false, span)
 }
 
-owns_guard_payload = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, condition: ExprId) bool {
-    body.expr(condition) ? .Some(expr) =>
-        expr.type_id.index == TypeCode.optional_address || type_owns_storage(signatures, record_value_type(signatures, expr.type_id))
-    false
-}
-
-check_loop = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, loop: CheckedLoop, state: Ownership) Ownership {
-    span = expression_span(body, loop.condition);
+check_loop = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>,
+              loop: IrLoop, state: Ownership) Ownership {
+    span = body.span_of(loop.condition);
     iteration = fork_ownership(state, span);
     checked = check_expr(body, signatures, loop.condition, iteration, Access.Move());
-    body_ownership = check_loop_body(body, signatures, loop, state, checked, span);
+    body_ownership = check_loop_body(body, control, signatures, loop.body, state, checked, span);
     join_ownership(state, body_ownership, true, span)
 }
 
-check_loop_body = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, loop: CheckedLoop,
+check_loop_body = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>, first: IrFlowId,
                    entry: Ptr<Ownership>, checked: Ownership, span: Span) Ownership {
     failed(checked.status) ? checked
     !same_liveness_since(entry.changes, checked.changes, entry.changes.len()) ?
         failure(checked, DiagnosticCode.InconsistentOwnership(), span)
-    check_scope(body, signatures, loop.first, checked)
+    check_scope(body, control, signatures, first, checked)
 }
 
-check_result_match = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, matched: CheckedResultMatch,
-                      state: Ownership) Ownership {
-    consumed = check_expr(body, signatures, matched.subject, state, Access.Move());
-    failed(consumed.status) ? consumed
-    span = expression_span(body, matched.subject);
-    ok = check_result_arm(body, signatures, matched.ok, fork_ownership(consumed, span));
-    remaining = join_ownership(consumed, ok, false, span);
-    check_result_arm(body, signatures, matched.error, remaining)
-}
-
-check_result_arm = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arm: CheckedResultArm,
-                    state: Ownership) Ownership {
-    branch = track_payload(state, arm.name, type_owns_storage(signatures, arm.type_id));
-    check_return(body, signatures, arm.value, branch)
+check_arm = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arm: IrArm, state: Ownership) Ownership {
+    binding = arm.binding;
+    branch = track_payload(state, binding.name, type_owns_storage(signatures, binding.type_id));
+    check_return(body, signatures, arm.result, branch)
 }
 
 track_payload = (state: Ownership, name: Span, owns_storage: bool) Ownership {
     !owns_storage || name.end == 0 ? state
-    put_owner(state, BindingId.Local(name.begin), name, 1)
+    put_owner(state, local_key(name), name, 1)
 }
 
-check_variant_match = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, matched: CheckedVariantMatch,
-                       initial: Ownership) Ownership {
+check_match = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signatures: Ptr<SignatureTable>,
+               matched: IrMatch, initial: Ownership) Ownership {
     state ::= check_expr(body, signatures, matched.subject, initial, Access.Move());
     index :: usize = 0;
     while(index < matched.arms.count && !failed(state.status), {
-        value = body.argument(matched.arms, index).value;
-        span = expression_span(body, value);
-        arm = check_return(body, signatures, value, fork_ownership(state, span));
-        state = join_ownership(state, arm, false, span);
+        arm = control.arm(matched.arms, index).exit;
         index = index + 1;
+        // Each arm exits the function. Only earlier arms need a copy of the incoming state.
+        (index == matched.arms.count) ? check_arm(body, signatures, arm, state)
+        span = body.span_of(arm.result);
+        branch = check_arm(body, signatures, arm, fork_ownership(state, span));
+        state = join_ownership(state, branch, false, span);
     });
     state
 }
@@ -295,8 +250,8 @@ check_expr_node = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, expr
                    state: Ownership, access: Access) Ownership {
     owns = type_owns_storage(signatures, expr.type_id);
     expr.node ?
-        | .Parameter(index) => use_binding(state, BindingId.Parameter(index), expr.span, owns, access)
-        | .Local(local) => use_binding(state, BindingId.Local(local.name.begin), expr.span, owns, access)
+        | .Parameter(index) => use_binding(state, parameter_key(index), expr.span, owns, access)
+        | .Local(local) => use_binding(state, local_key(local.name), expr.span, owns, access)
         | .Borrow(value) => check_expr(body, signatures, value, state, Access.Inspect())
         | .Field(field) => check_field(body, signatures, field, expr.span, owns, state, access)
         | .Call(call) => check_call(body, signatures, call.arguments, expr, state, access)
@@ -306,7 +261,7 @@ check_expr_node = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, expr
         | .Binary(binary) => check_pair(body, signatures, binary.left, binary.right, state)
         | .LogicalAnd(logical) => check_logical(body, signatures, logical.left, logical.right, state)
         | .LogicalOr(logical) => check_logical(body, signatures, logical.left, logical.right, state)
-        | .Not(logical) => check_expr(body, signatures, logical.operand, state, Access.Move())
+        | .Not(value) => check_expr(body, signatures, value, state, Access.Move())
         | .Widen(value) => check_expr(body, signatures, value, state, Access.Move())
         | .Shift(shift) => check_expr(body, signatures, shift.value, state, Access.Move())
         | .SliceLength(value) => check_expr(body, signatures, value, state, Access.Inspect())
@@ -378,7 +333,7 @@ stable_slice_root = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, ex
     expr.node ?
         | .Parameter(_) => true
         | .StaticBytes(_) => true
-        | .Local(local) => local.writable == 0 && stable_local_slice(body, signatures, local.name)
+        | .Local(local) => local.writable == 0 && stable_slice_input(body, signatures, local.initializer)
         | .Borrow(value) => stable_borrow_input(body, signatures, value)
         | .Field(field) => stable_slice_field(body, signatures, field)
         | .Record(fields) => stable_slice_inputs(body, signatures, fields)
@@ -404,32 +359,6 @@ stable_borrow_input = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, 
         !type_owns_storage(signatures, expr.type_id) &&
         type_borrows_bytes(signatures, expr.type_id) &&
         stable_slice_root(body, signatures, expr)
-    false
-}
-
-local_initializer = (body: Ptr<CheckedBody>, name: Span, statement: StmtId) ExprId {
-    body.statement(statement) ? .Some(entry) => declaration_initializer(entry.node, name)
-    ExprId(index: 0)
-}
-
-declaration_initializer = (node: CheckedStmtNode, name: Span) ExprId {
-    node ?
-        | .Let(binding) => matching_initializer(binding, name)
-        | _ => ExprId(index: 0)
-}
-
-matching_initializer = (binding: CheckedAssignment, name: Span) ExprId {
-    (binding.name.begin == name.begin) ? binding.value
-    ExprId(index: 0)
-}
-
-stable_local_slice = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, name: Span) bool {
-    index :: usize = 1;
-    while(!(body.statement_count() < index), {
-        origin = local_initializer(body, name, StmtId(index: index));
-        origin.index != 0 ? stable_slice_input(body, signatures, origin)
-        index = index + 1;
-    });
     false
 }
 
@@ -465,7 +394,7 @@ check_heap_view = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, argu
 check_slice_index = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, slice: ExprId, offset: ExprId,
                      state: Ownership) Ownership {
     is_heap_view(body, slice) && !is_scalar_value(body, offset) ?
-        failure(state, DiagnosticCode.EscapingSliceBorrow(), expression_span(body, slice))
+        failure(state, DiagnosticCode.EscapingSliceBorrow(), body.span_of(slice))
     viewed = check_expr(body, signatures, slice, state, Access.Inspect());
     check_expr(body, signatures, offset, viewed, Access.Move())
 }
@@ -474,7 +403,7 @@ check_byte_copy = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, argu
     slice = body.argument(arguments, 2).value;
     is_heap_view(body, slice) && !(is_scalar_value(body, body.argument(arguments, 3).value) &&
         is_scalar_value(body, body.argument(arguments, 4).value)) ?
-        failure(initial, DiagnosticCode.EscapingSliceBorrow(), expression_span(body, slice))
+        failure(initial, DiagnosticCode.EscapingSliceBorrow(), body.span_of(slice))
     state ::= initial;
     index :: usize = 0;
     while(index < arguments.count && !failed(state.status), {
@@ -503,7 +432,7 @@ plain_scalar_node = (node: CheckedExprNode) bool {
     node ? | .Integer(_) => true | .Parameter(_) => true | .Local(_) => true | _ => false
 }
 
-use_binding = (state: Ownership, binding: BindingId, span: Span, owns: bool, access: Access) Ownership {
+use_binding = (state: Ownership, binding: usize, span: Span, owns: bool, access: Access) Ownership {
     !owns ? state
     use_owner(state, binding, span, access)
 }
@@ -522,18 +451,18 @@ move_record_field = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, fi
     type_id = record.type_id;
     is_record_borrow(signatures, type_id) ? failure(state, DiagnosticCode.PartialOwnerMove(), span)
     record_by_type(signatures, type_id) ? .Some(signature) =>
-        consume_field(body, signatures, field, signature.record, named_binding(record), span, state)
+        consume_field(body, signatures, field, signature.record, binding_key(record.node), span, state)
     failure(state, DiagnosticCode.PartialOwnerMove(), span)
 }
 
 consume_field = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, field: CheckedField,
-                 fields: RecordFields, binding: BindingId, span: Span, state: Ownership) Ownership {
-    is_named(binding) ? move_named_field(signatures, fields, binding, field.slot, span, state)
+                 fields: RecordFields, binding: usize, span: Span, state: Ownership) Ownership {
+    binding != BindingKey.missing ? move_named_field(signatures, fields, binding, field.slot, span, state)
     single_owned_field(signatures, fields) ? check_expr(body, signatures, field.receiver, state, Access.Move())
     failure(state, DiagnosticCode.PartialOwnerMove(), span)
 }
 
-move_named_field = (signatures: Ptr<SignatureTable>, fields: RecordFields, binding: BindingId,
+move_named_field = (signatures: Ptr<SignatureTable>, fields: RecordFields, binding: usize,
                     slot: usize, span: Span, state: Ownership) Ownership {
     // Part zero represents the entire binding. Field slots start at one in the log.
     part = slot + 1;
@@ -543,7 +472,7 @@ move_named_field = (signatures: Ptr<SignatureTable>, fields: RecordFields, bindi
 }
 
 live_sibling = (signatures: Ptr<SignatureTable>, fields: RecordFields,
-                changes: Ptr<Vector<OwnershipChange>>, binding: BindingId, moved: usize) bool {
+                changes: Ptr<Vector<OwnershipChange>>, binding: usize, moved: usize) bool {
     slot :: usize = 0;
     while(slot < fields.count, {
         field = signatures.field(fields, slot);
@@ -578,15 +507,11 @@ check_logical = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, left: 
 
 check_selection = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, matched: CheckedSelection,
                    span: Span, state: Ownership) Ownership {
-    subject = check_expr(body, signatures, selection_subject(matched.test), state, Access.Move());
+    subject = check_expr(body, signatures, matched.test.subject, state, Access.Move());
     failed(subject.status) ? subject
-    is_boolean_selection(matched.test) ? check_boolean_selection(body, signatures, matched, subject, span)
+    (matched.test.binding.type_id.index == 0) ? check_boolean_selection(body, signatures, matched, subject, span)
     when_true = check_conditional_value(body, signatures, matched.when_true, subject);
     check_conditional_value(body, signatures, matched.when_false, when_true)
-}
-
-is_boolean_selection = (test: SelectionTest) bool {
-    test ? | .Boolean(_) => true | .Present(_) => false
 }
 
 check_boolean_selection = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, matched: CheckedSelection,
@@ -610,7 +535,7 @@ merge_selection = (entry: Ownership, when_true: Ownership, when_false: Ownership
 
 check_conditional_value = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, value: ExprId, state: Ownership) Ownership {
     failed(state.status) ? state
-    span = expression_span(body, value);
+    span = body.span_of(value);
     evaluated = check_expr(body, signatures, value, fork_ownership(state, span), Access.Move());
     join_ownership(state, evaluated, true, span)
 }
@@ -629,7 +554,7 @@ check_application = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, ar
             | true => Access.Inspect()
             | false => Access.Move();
         staged_owner && argument_propagates(body, id) ?
-            failure(state, DiagnosticCode.TryAfterOwnedArgument(), expression_span(body, id))
+            failure(state, DiagnosticCode.TryAfterOwnedArgument(), body.span_of(id))
         state = check_expr(body, signatures, id, state, argument_access);
         staged_owner = staged_owner || (propagates && moving(argument_access) && owned_argument(body, signatures, id));
         index = index + 1;
@@ -643,12 +568,43 @@ check_application = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, ar
     state
 }
 
+Loan = { index: usize, root: usize, span: Span, bytes: bool }
+
 check_call_loans = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments,
                     index: usize, id: ExprId, scoped_bytes: bool, state: Ownership) Ownership {
-    live = check_argument_loan(body, signatures, id, state);
-    exclusive = check_mutable_loan(body, signatures, arguments, index, id, live);
-    !(scoped_bytes && is_scoped_byte_view(body, signatures, id)) ? exclusive
-    check_scoped_byte_loan(body, signatures, arguments, index, id, exclusive)
+    body.expr(id) ? .Some(expr) =>
+        check_call_loan(body, signatures, arguments, index, expr, scoped_bytes, state)
+    state
+}
+
+check_call_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments,
+                   index: usize, expr: CheckedExpr, scoped_bytes: bool, state: Ownership) Ownership {
+    live = check_loan_node(body, signatures, expr.node, state);
+    failed(live.status) ? live
+    bytes = scoped_bytes && is_scoped_byte_value(body, signatures, expr);
+    !(bytes || is_mutable_record(signatures, expr.type_id)) ? live
+    loan = Loan(index: index, root: loan_binding(body, expr), span: expr.span, bytes: bytes);
+    check_loan_peers(body, signatures, arguments, loan, live)
+}
+
+check_loan_peers = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments,
+                    loan: Loan, state: Ownership) Ownership {
+    peer :: usize = 0;
+    while(peer < arguments.count, {
+        other = body.argument(arguments, peer).value;
+        peer != loan.index && overlaps_loan(body, signatures, other, loan) ?
+            failure(state, DiagnosticCode.OverlappingRecordBorrow(), loan.span)
+        loan.bytes && loan.index < peer && !argument_preserves_byte_view(body, signatures, other, loan.root) ?
+            failure(state, DiagnosticCode.EscapingSliceBorrow(), loan.span)
+        peer = peer + 1;
+    });
+    state
+}
+
+overlaps_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId, loan: Loan) bool {
+    loan.bytes ? conflicts_with_byte_loan(body, signatures, id, loan.root)
+    body.expr(id) ? .Some(expr) => matches_loan_binding(body, signatures, expr, loan.root)
+    false
 }
 
 argument_propagates = (body: Ptr<CheckedBody>, id: ExprId) bool {
@@ -674,41 +630,26 @@ is_scoped_byte_value = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
         | _ => false
 }
 
-check_scoped_byte_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments,
-                          index: usize, view: ExprId, state: Ownership) Ownership {
-    failed(state.status) ? state
-    root = loan_binding_at(body, view);
-    peer :: usize = 0;
-    while(peer < arguments.count, {
-        peer != index && conflicts_with_byte_loan(body, signatures, body.argument(arguments, peer).value, root) ?
-            failure(state, DiagnosticCode.OverlappingRecordBorrow(), expression_span(body, view))
-        index < peer && !argument_preserves_byte_view(body, signatures, body.argument(arguments, peer).value, root) ?
-            failure(state, DiagnosticCode.EscapingSliceBorrow(), expression_span(body, view))
-        peer = peer + 1;
-    });
-    state
-}
-
-conflicts_with_byte_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, peer: ExprId, root: BindingId) bool {
+conflicts_with_byte_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, peer: ExprId, root: usize) bool {
     body.expr(peer) ? .Some(expr) => byte_loan_conflict(body, signatures, expr, root)
     true
 }
 
-byte_loan_conflict = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, peer: CheckedExpr, root: BindingId) bool {
+byte_loan_conflict = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, peer: CheckedExpr, root: usize) bool {
     type_id = peer.type_id;
     !(is_mutable_record(signatures, type_id) || type_owns_storage(signatures, type_id)) ? false
     other = loan_binding(body, peer);
-    !is_named(root) || !is_named(other) || same_binding(root, other)
+    root == BindingKey.missing || other == BindingKey.missing || root == other
 }
 
 argument_preserves_byte_view = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
-                                root: BindingId) bool {
+                                root: usize) bool {
     body.expr(id) ? .Some(expr) => preserves_byte_view(body, signatures, expr.node, root)
     false
 }
 
 preserves_byte_view = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, node: CheckedExprNode,
-                       root: BindingId) bool {
+                       root: usize) bool {
     node ?
         | .Parameter(_) => true
         | .Local(_) => true
@@ -723,7 +664,7 @@ preserves_byte_view = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, 
 }
 
 application_preserves_byte_view = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments,
-                                   root: BindingId) bool {
+                                   root: usize) bool {
     index :: usize = 0;
     while(index < arguments.count, {
         operand = body.argument(arguments, index).value;
@@ -734,74 +675,29 @@ application_preserves_byte_view = (body: Ptr<CheckedBody>, signatures: Ptr<Signa
     true
 }
 
-check_mutable_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments, index: usize, id: ExprId, state: Ownership) Ownership {
-    body.expr(id) ? .Some(expr) =>
-        require_exclusive_loan(body, signatures, arguments, index, expr, state)
-    state
-}
-
-require_exclusive_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments, index: usize,
-                          expr: CheckedExpr, state: Ownership) Ownership {
-    (!is_mutable_record(signatures, expr.type_id) || failed(state.status)) ? state
-    binding = loan_binding(body, expr);
-    check_loan_peers(body, signatures, arguments, index, binding, expr.span, state)
-}
-
-check_loan_peers = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, arguments: Arguments, index: usize, binding: BindingId, span: Span,
-                    state: Ownership) Ownership {
-    peer :: usize = 0;
-    while(peer < arguments.count, {
-        peer != index && overlaps_loan(body, signatures, body.argument(arguments, peer).value, binding) ?
-            failure(state, DiagnosticCode.OverlappingRecordBorrow(), span)
-        peer = peer + 1;
-    });
-    state
-}
-
-overlaps_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId, binding: BindingId) bool {
-    body.expr(id) ? .Some(expr) => matches_loan_binding(body, signatures, expr, binding)
-    false
-}
-
-matches_loan_binding = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, expr: CheckedExpr, binding: BindingId) bool {
-    !same_binding(loan_binding(body, expr), binding) ? false
+matches_loan_binding = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, expr: CheckedExpr, binding: usize) bool {
+    binding == BindingKey.missing || loan_binding(body, expr) != binding ? false
     is_record_borrow(signatures, expr.type_id) ? true
     expr.node ? | .RecordBytes(_) => true | _ => false
 }
 
-loan_binding = (body: Ptr<CheckedBody>, expr: CheckedExpr) BindingId {
+loan_binding = (body: Ptr<CheckedBody>, expr: CheckedExpr) usize {
     expr.node ?
         | .Borrow(value) => loan_binding_at(body, value)
         | .Field(field) => loan_binding_at(body, field.receiver)
         | .RecordBytes(value) => loan_binding_at(body, value)
         | .Call(call) => call_loan_binding(body, call.arguments)
-        | _ => named_binding(expr)
+        | _ => binding_key(expr.node)
 }
 
-call_loan_binding = (body: Ptr<CheckedBody>, arguments: Arguments) BindingId {
+call_loan_binding = (body: Ptr<CheckedBody>, arguments: Arguments) usize {
     (arguments.count == 1) ? loan_binding_at(body, body.argument(arguments, 0).value)
-    BindingId.NoBinding()
+    BindingKey.missing
 }
 
-named_binding = (expr: CheckedExpr) BindingId {
-    expr.node ?
-        | .Parameter(index) => BindingId.Parameter(index)
-        | .Local(local) => BindingId.Local(local.name.begin)
-        | _ => BindingId.NoBinding()
-}
-
-is_named = (binding: BindingId) bool {
-    binding ? | .NoBinding => false | _ => true
-}
-
-loan_binding_at = (body: Ptr<CheckedBody>, id: ExprId) BindingId {
+loan_binding_at = (body: Ptr<CheckedBody>, id: ExprId) usize {
     body.expr(id) ? .Some(expr) => loan_binding(body, expr)
-    BindingId.NoBinding()
-}
-
-check_argument_loan = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId, state: Ownership) Ownership {
-    body.expr(id) ? .Some(expr) => check_loan_node(body, signatures, expr.node, state)
-    state
+    BindingKey.missing
 }
 
 check_loan_node = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, node: CheckedExprNode, state: Ownership) Ownership {

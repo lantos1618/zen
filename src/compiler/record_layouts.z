@@ -1,61 +1,39 @@
 {TypeCode, TypeId} = primitives
 {DiagnosticCode, error_at} = diagnostic
 {new_dyn_vec, push_mut} = storage
-{RecordId, CheckedSignature, is_variant_signature, declaration_error,
- scalar_storage_properties, make_record_layouts} = signature_table
+{RecordId, CheckedSignature, StorageProperty, compact_tag, is_variant_signature, declaration_error,
+ scalar_storage_properties, make_record_layouts, find_record_layout} = signature_table
 {empty_span} = syntax
 
-find_layout = (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId> {
-    index :: usize = 0;
-    while(index < order.len(), {
-        layout = order.at(index);
-        (layout.signature_index == signature_index) ? Res.Some(layout)
-        index = index + 1;
-    });
-    Res.None()
-}
-
 layout_contains = (order: Ptr<Vector<RecordId>>, signature_index: usize) bool {
-    find_layout(order, signature_index) ? .Some(_) => true
+    find_record_layout(order, signature_index) ? .Some(_) => true
     false
 }
 
-record_layout_ready = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
-                       order: Ptr<Vector<RecordId>>, record: CheckedSignature) bool {
-    index :: usize = 0;
-    while(index < record.record.count, {
-        type_id = fields.at(record.record.start + index).type_id;
-        !field_layout_ready(entries, order, type_id) ? false
-        index = index + 1;
-    });
-    true
-}
-
-field_layout_ready = (entries: Ptr<SignatureBuilder>, order: Ptr<Vector<RecordId>>, type_id: TypeId) bool {
-    (type_id.index < TypeCode.first_record) ? true
-    find_type_layout(entries, order, type_id) ? .Some(_) => true
-    false
-}
+LayoutProperty = { | unresolved: u8 = 0x80 }
 
 field_storage_properties = (entries: Ptr<SignatureBuilder>, order: Ptr<Vector<RecordId>>, type_id: TypeId) u8 {
     (type_id.index < TypeCode.first_record) ? scalar_storage_properties(type_id)
     find_type_layout(entries, order, type_id) ? .Some(layout) => layout.storage_properties
-    0
+    LayoutProperty.unresolved
 }
 
 find_type_layout = (entries: Ptr<SignatureBuilder>, order: Ptr<Vector<RecordId>>, type_id: TypeId) Res<RecordId> {
-    entries.find_record_type(type_id) ? .Some(record) => find_layout(order, record.signature_index)
+    entries.find_record_type(type_id) ? .Some(record) => find_record_layout(order, record.signature_index)
     Res.None()
 }
 
-layout_storage_properties = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
-                             order: Ptr<Vector<RecordId>>, record: CheckedSignature, ready: bool) u8 {
-    !ready ? 0
+pending_layout = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
+                   order: Ptr<Vector<RecordId>>, record: CheckedSignature, index: usize) u8 {
+    layout_contains(order, index) ? LayoutProperty.unresolved
     properties :: u8 = 0;
-    index :: usize = 0;
-    while(index < record.record.count, {
-        properties = properties | field_storage_properties(entries, order, fields.at(record.record.start + index).type_id);
-        index = index + 1;
+    slot :: usize = 0;
+    while(slot < record.record.count, {
+        type_id = fields.at(record.record.start + slot).type_id;
+        field = field_storage_properties(entries, order, type_id);
+        (field == LayoutProperty.unresolved) ? field
+        properties = properties | field;
+        slot = slot + 1;
     });
     properties
 }
@@ -85,17 +63,30 @@ order_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<Check
             index = nominal_entry_index(entries, slot);
             (index == entries.len()) ? discard_layout_order(order, error_at(DiagnosticCode.InvalidCheckedBody(), empty_span()))
             record = entries.at(index);
-            ready = !layout_contains(order, index) && record_layout_ready(entries, fields, order, record);
-            properties = layout_storage_properties(entries, fields, order, record, ready);
-            ready && properties != 0 && is_variant_signature(record) ?
+            properties = pending_layout(entries, fields, order, record, index);
+            ready = properties != LayoutProperty.unresolved;
+            borrowed_or_owned = StorageProperty.owns | StorageProperty.borrows_bytes;
+            variant = is_variant_signature(record);
+            ready && variant && (properties & borrowed_or_owned) != 0 ?
                 discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.UnsupportedVariantPayload(), record.name))
-            ready && !add_layout(order, index, properties) ?
+            flags = properties | variant_storage_flags(fields, record, variant && ready);
+            ready && !add_layout(order, index, flags) ?
                 discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.AllocationFailed(), record.name))
             slot = slot + 1;
         });
         (order.len() == before) ? report_recursive_layout(entries, order)
     });
     Res.Ok(order)
+}
+
+variant_storage_flags = (fields: Ptr<Vector<CheckedRecordField>>, entry: CheckedSignature, variant: bool) u8 {
+    !variant ? 0
+    count = entry.constants.count;
+    (count != 2) ? StorageProperty.checks_tag
+    first = fields.at(entry.record.start).type_id;
+    second = fields.at(entry.record.start + 1).type_id;
+    (compact_tag(count, first, second) < count) ? StorageProperty.checks_tag | StorageProperty.cannot_copy
+    StorageProperty.checks_tag
 }
 
 report_recursive_layout = (entries: Ptr<SignatureBuilder>, order: Vector<RecordId>) Res<Vector<RecordId>, CompileError> {

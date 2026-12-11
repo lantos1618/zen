@@ -1,11 +1,47 @@
-{CheckedMatch, CheckedStmt, ResultSlot, StmtId} = checked_body
-{DiagnosticCode, error_at} = diagnostic
+{Arguments, CheckedAssignment, CheckedBody, CheckedGuardReturn, CheckedTest, PayloadBinding,
+ ExprId, CheckedMatch, CheckedStmt, ResultSlot, StmtId} = checked_body
+{CompileError, DiagnosticCode, error_at} = diagnostic
+{TypeId, TypeCode} = primitives
+{SignatureTable, CheckedSignature, ResultCases, is_variant_signature, optional_payload_type,
+ record_by_type, result_cases, variant_payload_type} = signature_table
+{Vector, new_dyn_vec, push_mut} = storage
 {Index, IndexEntry, new_index} = index
-{TypeCode} = primitives
-{CheckedSignature, ResultCases, is_variant_signature, optional_payload_type, record_by_type,
- result_cases, variant_payload_type} = signature_table
-{new_dyn_vec, push_mut} = storage
 {Span, empty_span} = syntax
+
+IrFlowId* = { index*: usize }
+IrLoop* = { condition*: ExprId, body*: IrFlowId }
+IrArm* = { result*: ExprId, binding*: PayloadBinding }
+IrCaseTag* = { number*: usize }
+IrMatchArm* = { tags*: Arguments, exit*: IrArm }
+IrMatch* = { subject*: ExprId, arms*: Arguments, is_result*: usize }
+
+IrFlowNode* =
+    | Let: CheckedAssignment
+    | Set: CheckedAssignment
+    | Evaluate: ExprId
+    | Return: ExprId
+    | Guard: CheckedGuardReturn
+    | Loop: IrLoop
+    | Match: IrMatch
+
+IrFlowStep* = { next*: IrFlowId, node*: IrFlowNode }
+
+VerifiedControl* = {
+    entry: IrFlowId,
+    steps:: Vector<IrFlowStep>,
+    arms:: Vector<IrMatchArm>,
+    tags:: Vector<IrCaseTag>,
+
+    first* = (self: Ptr<VerifiedControl>) IrFlowId { self.entry },
+    step* = (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep { self.steps.at(id.index - 1) },
+    arm* = (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm { self.arms.at(arms.start + index) },
+    tag* = (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize { self.tags.at(tags.start + index).number },
+    release* = (self: VerifiedControl) () {
+        self.steps.release();
+        self.arms.release();
+        self.tags.release()
+    },
+}
 
 invalid_flow = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
 out_of_memory = () CompileError { error_at(DiagnosticCode.AllocationFailed(), empty_span()) }
@@ -18,7 +54,7 @@ is_exit = (node: IrFlowNode) bool {
     node ? | .Return(_) => true | .Match(_) => true | _ => false
 }
 
-valid_test = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, test: CheckedTest) bool {
+valid_test* = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, test: CheckedTest) bool {
     binding = test.binding;
     subject = body.type_of(test.subject);
     (binding.type_id.index == 0) ? binding.name.end == 0 && subject.index == TypeCode.bool
@@ -32,36 +68,6 @@ lower_arm = (body: Ptr<CheckedBody>, subject: ExprId, value: ExprId, expected: T
         (binding.name.end != 0 && (!(binding.name.begin < binding.name.end) || binding.type_id.index == 0))) ?
         Res.Err(invalid_flow(body.span_of(value)))
     Res.Ok(IrArm(result: value, binding: binding))
-}
-
-// Keep the wildcard as one arm. Its concrete tags are resolved here, including
-// the exhaustiveness check, so backends only see valid, disjoint case labels.
-index_match_tags = (seen: MutPtr<Index>, body: Ptr<CheckedBody>, matched: CheckedMatch, count: usize, is_result: bool) Res<CompileError> {
-    span = body.span_of(matched.subject);
-    (!body.has_arguments(matched.arms) || matched.arms.count == 0) ? Res.Some(invalid_flow(span))
-    index :: usize = 0;
-    while(index < matched.arms.count, {
-        arm = body.argument(matched.arms, index);
-        (count < arm.slot || (is_result && (arm.slot != index || arm.binding.end == 0)) ||
-            (arm.slot == count && (arm.binding.end != 0 || index + 1 != matched.arms.count))) ?
-            Res.Some(invalid_flow(span))
-        !seen.add(IndexEntry(key: arm.slot, value: index)) ? Res.Some(out_of_memory())
-        index = index + 1;
-    });
-    !seen.sort() ? Res.Some(out_of_memory())
-    Res.None()
-}
-
-verify_match_tags = (seen: Ptr<Index>, count: usize, span: Span) Res<CompileError> {
-    index :: usize = 1;
-    while(index < seen.len(), {
-        (seen.at(index - 1).key == seen.at(index).key) ? Res.Some(invalid_flow(span))
-        index = index + 1;
-    });
-    last = seen.at(seen.len() - 1).key;
-    (last != count && seen.len() != count) ||
-        (last == count && count < seen.len()) ? Res.Some(invalid_flow(span))
-    Res.None()
 }
 
 append_remaining_tags = (control: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: usize) Res<CompileError> {
@@ -89,7 +95,43 @@ append_arm_tags = (control: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: us
 }
 
 MatchCases = | Result: ResultCases | Variant: CheckedSignature
-MatchLayout = { cases: MatchCases, count: usize, is_result: bool }
+MatchLayout = {
+    cases: MatchCases,
+    count: usize,
+    is_result: bool,
+
+    // Keep the wildcard as one arm. Its concrete tags are resolved here, including
+    // the exhaustiveness check, so backends only see valid, disjoint case labels.
+    index_tags = (self: Ptr<MatchLayout>, body: Ptr<CheckedBody>, matched: CheckedMatch) Res<Index, CompileError> {
+        span = body.span_of(matched.subject);
+        (!body.has_arguments(matched.arms) || matched.arms.count == 0) ? Res.Err(invalid_flow(span))
+        seen ::= new_index();
+        index :: usize = 0;
+        while(index < matched.arms.count, {
+            arm = body.argument(matched.arms, index);
+            (self.count < arm.slot || (self.is_result && (arm.slot != index || arm.binding.end == 0)) ||
+                (arm.slot == self.count && (arm.binding.end != 0 || index + 1 != matched.arms.count))) ?
+                discard_match_index(seen, invalid_flow(span))
+            !seen.add(IndexEntry(key: arm.slot, value: index)) ? discard_match_index(seen, out_of_memory())
+            index = index + 1;
+        });
+        !seen.sort() ? discard_match_index(seen, out_of_memory())
+        self.verify_tags(seen, span) ? .Some(error) => discard_match_index(seen, error)
+        Res.Ok(seen)
+    },
+
+    verify_tags = (self: Ptr<MatchLayout>, seen: Ptr<Index>, span: Span) Res<CompileError> {
+        index :: usize = 1;
+        while(index < seen.len(), {
+            (seen.at(index - 1).key == seen.at(index).key) ? Res.Some(invalid_flow(span))
+            index = index + 1;
+        });
+        last = seen.at(seen.len() - 1).key;
+        (last != self.count && seen.len() != self.count) ||
+            (last == self.count && self.count < seen.len()) ? Res.Some(invalid_flow(span))
+        Res.None()
+    },
+}
 
 match_payload = (signatures: Ptr<SignatureTable>, cases: MatchCases, slot: usize) TypeId {
     cases ?
@@ -141,19 +183,15 @@ lower_match = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatu
 
 lower_match_arms = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
                     matched: CheckedMatch, layout: MatchLayout, expected: TypeId) Res<IrFlowNode, CompileError> {
-    seen ::= new_index();
-    indexed = index_match_tags(seen, body, matched, layout.count, layout.is_result);
-    result = lower_indexed_match(control, body, signatures, matched, layout, expected, seen, indexed);
+    seen = layout.index_tags(body, matched).try();
+    result = append_match_arms(control, body, signatures, matched, layout, expected, seen);
     seen.release();
     result
 }
 
-lower_indexed_match = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                       matched: CheckedMatch, layout: MatchLayout, expected: TypeId, seen: Ptr<Index>,
-                       indexed: Res<CompileError>) Res<IrFlowNode, CompileError> {
-    indexed ? .Some(error) => Res.Err(error)
-    verify_match_tags(seen, layout.count, body.span_of(matched.subject)) ? .Some(error) => Res.Err(error)
-    append_match_arms(control, body, signatures, matched, layout, expected, seen)
+discard_match_index = (seen: Index, error: CompileError) Res<Index, CompileError> {
+    seen.release();
+    Res.Err(error)
 }
 
 lower_statement = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
@@ -277,7 +315,7 @@ last_step = (control: Ptr<VerifiedControl>, first: IrFlowId) IrFlowStep {
     tail
 }
 
-lower_control = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, result_type: TypeId) Res<VerifiedControl, CompileError> {
+lower_control* = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, result_type: TypeId) Res<VerifiedControl, CompileError> {
     control ::= VerifiedControl(entry: IrFlowId(index: body.first_statement().index), steps: new_dyn_vec<IrFlowStep>(),
         arms: new_dyn_vec<IrMatchArm>(), tags: new_dyn_vec<IrCaseTag>());
     build_steps(control, body, signatures, result_type) ? .Some(error) => discard_control(control, error)
@@ -289,15 +327,3 @@ discard_control = (control: VerifiedControl, error: CompileError) Res<VerifiedCo
     control.release();
     Res.Err(error)
 }
-
-VerifiedControl.impl({
-    first = (self: Ptr<VerifiedControl>) IrFlowId { self.entry }
-    step = (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep { self.steps.at(id.index - 1) }
-    arm = (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm { self.arms.at(arms.start + index) }
-    tag = (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize { self.tags.at(tags.start + index).number }
-    release = (self: VerifiedControl) () {
-        self.steps.release();
-        self.arms.release();
-        self.tags.release()
-    }
-})

@@ -1,13 +1,86 @@
-{TypeCode, no_type} = primitives
-{CheckedCall, CheckedExprNode, CheckedLogical, CheckedMemoryCall,
- BindingKey, binding_key, local_key, parameter_key, evaluation_propagates, is_simple_expression, memory_argument_type, memory_signature, propagates_error} = checked_body
-{DiagnosticCode, error_at} = diagnostic
-{Parameters, is_nominal_signature, result_cases, result_error_matches} = signature_table
-{new_dyn_vec, push_mut} = storage
-{IndexEntry, new_index} = index
-{lower_control, valid_test} = ir_control
+{TypeId, TypeCode, no_type} = primitives
+{Arguments, CheckedArgument, CheckedBody, CheckedExpr, CheckedReplace, CheckedTry, ExprId,
+ ExpressionEvaluation, MemoryOp, CheckedSelection, CheckedCall, CheckedExprNode, CheckedLogical,
+ CheckedMemoryCall, BindingKey, binding_key, local_key, parameter_key, evaluation_propagates,
+ memory_argument_type, memory_signature} = checked_body
+{CompileError, DiagnosticCode, error_at} = diagnostic
+{IrFlowId, IrFlowStep, IrMatchArm, VerifiedControl, lower_control, valid_test} = ir_control
+{CheckedSignature, FunctionId, SignatureTable, Parameters, is_nominal_signature, result_cases,
+ result_error_matches} = signature_table
+{Vector, new_dyn_vec, push_mut} = storage
+{Index, IndexEntry, new_index} = index
+{Span, empty_span} = syntax
 {check_ownership} = ownership
-{empty_span} = syntax
+
+BranchWhen* = | True | False
+IrBranch* = { condition*: ExprId, right*: ExprId, when*: BranchWhen }
+IrOperands* = { left*: ExprId, right*: ExprId }
+IrMemoryTarget* = { op*: MemoryOp }
+IrCallTarget* = | Function: FunctionId | Memory: IrMemoryTarget
+IrCallOperand* = { value*: ExprId, temporary_type*: TypeId }
+IrCallPlan* = { target*: IrCallTarget, arguments*: Arguments, capture_before*: usize, evaluation*: ExpressionEvaluation }
+IrStep* =
+    | Direct
+    | EvaluateFirst: ExprId
+    | Call: IrCallPlan
+    | OrderedOperands: IrOperands
+    | ReadRecord: IrOperands
+    | BuildRecord: Arguments
+    | Replace: CheckedReplace
+    | Branch: IrBranch
+    | ReturnError: CheckedTry
+    | Select: CheckedSelection
+
+IrRegion* = { step*: IrStep, temporary_type*: TypeId }
+
+LoweredBody* = {
+    source*: Slice<u8>,
+    checked: CheckedBody,
+    control: VerifiedControl,
+    regions: Vector<IrRegion>,
+    binding_uses: Index,
+
+    region* = (self: Ptr<LoweredBody>, value: ExprId) Res<IrRegion> {
+        (value.index == 0) ? Res.None()
+        self.regions.get(value.index - 1)
+    },
+
+    call_plan* = (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan> {
+        self.region(value) ? .Some(region) => region_call(region.step)
+        Res.None()
+    },
+
+    call_operand* = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrCallOperand {
+        value = self.argument(plan.arguments, slot).value;
+        temporary_type = (slot < plan.capture_before) ?
+            | true => self.regions.at(value.index - 1).temporary_type
+            | false => no_type();
+        IrCallOperand(value: value, temporary_type: temporary_type)
+    },
+
+    expr* = (self: Ptr<LoweredBody>, value: ExprId) Res<CheckedExpr> { self.checked.expr(value) },
+    type_of* = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.checked.type_of(value) },
+    flow_step* = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.control.step(id) },
+    match_arm* = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.control.arm(arms, index) },
+    variant_tag* = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.control.tag(tags, index) },
+    argument* = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) CheckedArgument { self.checked.argument(arguments, index) },
+    entry* = (self: Ptr<LoweredBody>) IrFlowId { self.control.first() },
+    expression_count* = (self: Ptr<LoweredBody>) usize { self.checked.expression_count() },
+    uses_parameter* = (self: Ptr<LoweredBody>, index: usize) bool {
+        last_binding_use(self.binding_uses, parameter_key(index)) != 0
+    },
+
+    uses_local_after* = (self: Ptr<LoweredBody>, name: Span, after: ExprId) bool {
+        after.index < last_binding_use(self.binding_uses, local_key(name))
+    },
+
+    release* = (self: LoweredBody) () {
+        self.checked.release();
+        self.control.release();
+        self.regions.release();
+        self.binding_uses.release()
+    },
+}
 
 lower_branch = (logical: CheckedLogical, when: BranchWhen) IrStep {
     IrStep.Branch(IrBranch(condition: logical.left, right: logical.right, when: when))
@@ -80,17 +153,17 @@ verify_call_arguments = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTab
     while(index < arguments.count, {
         argument = checked.argument(arguments, index);
         (argument.slot != index || argument.binding.end != 0 || !(previous < argument.value.index) ||
-            !(argument.value.index < id.index)) ? Res.Err(invalid_body(span))
+            !argument.value.valid_prefix(id)) ? Res.Err(invalid_body(span))
         operand = checked.expression_at(argument.value);
         expected = call_argument_type(signatures, parameters, plan.target, index);
         (expected.index == 0 || operand.type_id.index != expected.index) ? Res.Err(invalid_body(operand.span))
-        compound = !is_simple_expression(operand);
+        compound = !operand.is_simple();
         // An ordinary call can evaluate its last compound operand inline after earlier temporaries.
         capture_before = (compound && saw_compound) ?
             | true => index
             | false => capture_before;
         saw_compound = saw_compound || compound;
-        propagates = propagates || propagates_error(operand);
+        propagates = propagates || operand.propagates_error();
         previous = argument.value.index;
         index = index + 1;
     });
@@ -105,20 +178,16 @@ call_argument_type = (signatures: Ptr<SignatureTable>, parameters: Parameters, t
         | .Memory(memory) => memory_argument_type(index, memory_signature(memory.op).second_parameter)
 }
 
-valid_prefix = (value: ExprId, id: ExprId) bool {
-    value.index != 0 && value.index < id.index
-}
-
 valid_selection = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
                    type_id: TypeId, matched: CheckedSelection) bool {
-    valid_prefix(matched.test.subject, id) && valid_prefix(matched.when_true, id) &&
-        valid_prefix(matched.when_false, id) && valid_test(checked, signatures, matched.test) &&
+    matched.test.subject.valid_prefix(id) && matched.when_true.valid_prefix(id) &&
+        matched.when_false.valid_prefix(id) && valid_test(checked, signatures, matched.test) &&
         checked.type_of(matched.when_true).index == type_id.index && checked.type_of(matched.when_false).index == type_id.index
 }
 
 valid_try = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
              type_id: TypeId, attempt: CheckedTry, return_type: TypeId) bool {
-    (attempt.return_type.index != return_type.index || !valid_prefix(attempt.operand, id)) ? false
+    (attempt.return_type.index != return_type.index || !attempt.operand.valid_prefix(id)) ? false
     result_cases(signatures, checked.type_of(attempt.operand)) ? .Some(cases) =>
         cases.ok.index == type_id.index && result_error_matches(signatures, return_type, cases.error)
     false
@@ -130,9 +199,9 @@ valid_region = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, sign
         | .Parameter(parameter) => parameter < signature.parameters.count
         | .Local(local) => local.initializer.index < id.index &&
             (local.initializer.index == 0 || checked.type_of(local.initializer).index == expression.type_id.index)
-        | .Binary(binary) => valid_prefix(binary.left, id) && valid_prefix(binary.right, id)
-        | .SliceIndex(index) => valid_prefix(index.slice, id) && valid_prefix(index.offset, id)
-        | .RecordAt(index) => valid_prefix(index.slice, id) && valid_prefix(index.offset, id)
+        | .Binary(binary) => binary.left.valid_prefix(id) && binary.right.valid_prefix(id)
+        | .SliceIndex(index) => index.slice.valid_prefix(id) && index.offset.valid_prefix(id)
+        | .RecordAt(index) => index.slice.valid_prefix(id) && index.offset.valid_prefix(id)
         | .Try(attempt) => valid_try(checked, signatures, id, expression.type_id, attempt, signature.result_type)
         | .Select(matched) => valid_selection(checked, signatures, id, expression.type_id, matched)
         | _ => true
@@ -154,7 +223,7 @@ store_call = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr,
 }
 
 store_region = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr, step: IrStep) Res<CompileError> {
-    temporary_type = is_simple_expression(expression) ? | true => no_type() | false => expression.type_id;
+    temporary_type = expression.is_simple() ? | true => no_type() | false => expression.type_id;
     regions.push_mut(IrRegion(step: step, temporary_type: temporary_type)) ?
         .Some(_) => Res.Some(error_at(DiagnosticCode.AllocationFailed(), expression.span))
     Res.None()
@@ -204,7 +273,7 @@ lower_expressions = (checked: CheckedBody, control: VerifiedControl, signatures:
     Res.Ok(LoweredBody(source: source, checked: checked, control: control, regions: regions, binding_uses: uses))
 }
 
-lower_body = (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>,
+lower_body* = (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>,
               signature: CheckedSignature) Res<LoweredBody, CompileError> {
     lower_control(checked, signatures, signature.result_type) ?
         | .Ok(control) => lower_expressions(checked, control, signatures, source, signature)
@@ -215,49 +284,6 @@ discard_checked = (checked: CheckedBody, error: CompileError) Res<LoweredBody, C
     checked.release();
     Res.Err(error)
 }
-
-LoweredBody.impl({
-    region = (self: Ptr<LoweredBody>, value: ExprId) Res<IrRegion> {
-        (value.index == 0) ? Res.None()
-        self.regions.get(value.index - 1)
-    }
-
-    call_plan = (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan> {
-        self.region(value) ? .Some(region) => region_call(region.step)
-        Res.None()
-    }
-
-    call_operand = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrCallOperand {
-        value = self.argument(plan.arguments, slot).value;
-        temporary_type = (slot < plan.capture_before) ?
-            | true => self.regions.at(value.index - 1).temporary_type
-            | false => no_type();
-        IrCallOperand(value: value, temporary_type: temporary_type)
-    }
-
-    expr = (self: Ptr<LoweredBody>, value: ExprId) Res<CheckedExpr> { self.checked.expr(value) }
-    type_of = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.checked.type_of(value) }
-    flow_step = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.control.step(id) }
-    match_arm = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.control.arm(arms, index) }
-    variant_tag = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.control.tag(tags, index) }
-    argument = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) CheckedArgument { self.checked.argument(arguments, index) }
-    entry = (self: Ptr<LoweredBody>) IrFlowId { self.control.first() }
-    expression_count = (self: Ptr<LoweredBody>) usize { self.checked.expression_count() }
-    uses_parameter = (self: Ptr<LoweredBody>, index: usize) bool {
-        last_binding_use(self.binding_uses, parameter_key(index)) != 0
-    }
-
-    uses_local_after = (self: Ptr<LoweredBody>, name: Span, after: ExprId) bool {
-        after.index < last_binding_use(self.binding_uses, local_key(name))
-    }
-
-    release = (self: LoweredBody) () {
-        self.checked.release();
-        self.control.release();
-        self.regions.release();
-        self.binding_uses.release()
-    }
-})
 
 region_call = (step: IrStep) Res<IrCallPlan> {
     step ? | .Call(call) => Res.Some(call) | _ => Res.None()

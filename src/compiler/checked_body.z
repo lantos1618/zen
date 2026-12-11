@@ -1,88 +1,188 @@
-{TypeCode, no_type} = primitives
-{empty_span} = syntax
+{TypeId, TypeCode, no_type} = primitives
+{FunctionId, SourceFile} = signature_table
+{Span, StringLiteral, empty_span} = syntax
+{Vector} = storage
 
-make_checked_body = (expressions: Vector<CheckedExpr>, arguments: Vector<CheckedArgument>,
+ExprId* = {
+    index*: usize,
+    valid_prefix* = (self: ExprId, limit: ExprId) bool { self.index != 0 && self.index < limit.index },
+}
+StmtId* = { index*: usize }
+BindingKey* = { | missing: usize = 0 }
+
+Arguments* = { start*: usize, count*: usize }
+CheckedArgument* = { slot*: usize, value*: ExprId, binding*: Span }
+ExpressionEvaluation* = | Inline | Propagate
+
+CheckedCall* = { callee*: FunctionId, arguments*: Arguments }
+MemoryOp* = | View | Copy | StoreByte
+CheckedMemoryCall* = { op*: MemoryOp, arguments*: Arguments }
+MemorySignature* = { arity*: usize, second_parameter*: TypeId, result_type*: TypeId }
+
+CheckedReplace* = { receiver*: ExprId, value*: ExprId }
+CheckedLocalRef* = { name*: Span, writable*: u8, initializer*: ExprId }
+CheckedShift* = { value*: ExprId, count*: usize }
+
+CheckedBinaryOp* =
+    | Equal
+    | NotEqual
+    | LessThan
+    | BitAnd
+    | BitOr
+    | Add
+    | Subtract
+    | Multiply
+    | Remainder
+    | Divide
+
+CheckedBinary* = { op*: CheckedBinaryOp, left*: ExprId, right*: ExprId }
+CheckedLogical* = { left*: ExprId, right*: ExprId }
+CheckedField* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, slot*: usize }
+CheckedSliceIndex* = { slice*: ExprId, offset*: ExprId }
+TaggedFamily* = | Optional | Result | Variant
+CheckedTagged* = { family*: TaggedFamily, tag*: usize, payload*: ExprId }
+CheckedTry* = { operand*: ExprId, return_type*: TypeId }
+PayloadBinding* = { name*: Span, type_id*: TypeId }
+CheckedTest* = { subject*: ExprId, binding*: PayloadBinding }
+CheckedSelection* = { test*: CheckedTest, when_true*: ExprId, when_false*: ExprId }
+CheckedStaticBytes* = { literal*: StringLiteral, file*: SourceFile }
+
+CheckedExprNode* =
+    | Parameter: usize
+    | Integer: usize
+    | Tagged: CheckedTagged
+    | StaticBytes: CheckedStaticBytes
+    | Local: CheckedLocalRef
+    | Call: CheckedCall
+    | Memory: CheckedMemoryCall
+    | Replace: CheckedReplace
+    | Widen: ExprId
+    | Shift: CheckedShift
+    | Record: Arguments
+    | Field: CheckedField
+    | Binary: CheckedBinary
+    | SliceLength: ExprId
+    | SliceIndex: CheckedSliceIndex
+    | RecordAt: CheckedSliceIndex
+    | RecordBytes: ExprId
+    | Try: CheckedTry
+    | Select: CheckedSelection
+    | Unit
+    | Borrow: ExprId
+    | LogicalAnd: CheckedLogical
+    | LogicalOr: CheckedLogical
+    | Not: ExprId
+
+CheckedExpr* = {
+    span*: Span,
+    type_id*: TypeId,
+    node*: CheckedExprNode,
+    evaluation*: ExpressionEvaluation,
+
+    propagates_error* = (self: CheckedExpr) bool { evaluation_propagates(self.evaluation) },
+
+    is_simple* = (self: CheckedExpr) bool {
+        self.node ?
+            | .Parameter(_) => true
+            | .Integer(_) => true
+            | .Local(local) => local.writable == 0 || self.type_id.index < TypeCode.first_record
+            | .Borrow(_) => true
+            | _ => false
+    },
+}
+
+CheckedAssignment* = { type_id*: TypeId, name*: Span, value*: ExprId, writable*: u8 }
+CheckedGuardReturn* = { test*: CheckedTest, result*: ExprId }
+CheckedLoop* = { condition*: ExprId, first*: StmtId }
+CheckedMatch* = { subject*: ExprId, arms*: Arguments }
+ResultSlot* = { | ok: usize = 0 | error: usize = 1 | count: usize = 2 }
+
+CheckedStmtNode* =
+    | Let: CheckedAssignment
+    | Set: CheckedAssignment
+    | Guard: CheckedGuardReturn
+    | Loop: CheckedLoop
+    | Return: ExprId
+    | Evaluate: ExprId
+    | Match: CheckedMatch
+
+CheckedStmt* = { next*: StmtId, node*: CheckedStmtNode }
+CheckedBody* = {
+    expressions:: Vector<CheckedExpr>,
+    statements:: Vector<CheckedStmt>,
+    arguments:: Vector<CheckedArgument>,
+    first: StmtId,
+
+    argument* = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) CheckedArgument {
+        self.arguments.at(arguments.start + index)
+    },
+
+    expression_count* = (self: Ptr<CheckedBody>) usize { self.expressions.len() },
+    statement_count* = (self: Ptr<CheckedBody>) usize { self.statements.len() },
+    has_arguments* = (self: Ptr<CheckedBody>, range: Arguments) bool {
+        count = self.arguments.len();
+        !(count < range.start) && !(count - range.start < range.count)
+    },
+    first_statement* = (self: Ptr<CheckedBody>) StmtId { self.first },
+
+    expr* = (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr> {
+        (id.index == 0) ? Res.None()
+        self.expressions.get(id.index - 1)
+    },
+
+    type_of* = (self: Ptr<CheckedBody>, id: ExprId) TypeId {
+        self.expr(id) ? .Some(expression) => expression.type_id
+        no_type()
+    },
+
+    span_of* = (self: Ptr<CheckedBody>, id: ExprId) Span {
+        self.expr(id) ? .Some(expression) => expression.span
+        empty_span()
+    },
+
+    expression_at* = (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr {
+        self.expressions.at(id.index - 1)
+    },
+
+    statement* = (self: Ptr<CheckedBody>, id: StmtId) Res<CheckedStmt> {
+        (id.index == 0) ? Res.None()
+        self.statements.get(id.index - 1)
+    },
+
+    release* = (self: CheckedBody) () {
+        self.expressions.release();
+        self.statements.release();
+        self.arguments.release()
+    },
+}
+
+make_checked_body* = (expressions: Vector<CheckedExpr>, arguments: Vector<CheckedArgument>,
                      statements: Vector<CheckedStmt>, first: StmtId) CheckedBody {
     CheckedBody(expressions: expressions, arguments: arguments, statements: statements, first: first)
 }
 
-evaluation_propagates = (evaluation: ExpressionEvaluation) bool {
+evaluation_propagates* = (evaluation: ExpressionEvaluation) bool {
     evaluation ? | .Propagate => true | .Inline => false
 }
 
-memory_signature = (op: MemoryOp) MemorySignature {
+memory_signature* = (op: MemoryOp) MemorySignature {
     op ?
         | .View => MemorySignature(arity: 1, second_parameter: TypeId(index: TypeCode.usize), result_type: TypeId(index: TypeCode.slice))
         | .Copy => MemorySignature(arity: 4, second_parameter: TypeId(index: TypeCode.slice), result_type: TypeId(index: TypeCode.optional_address))
         | .StoreByte => MemorySignature(arity: 2, second_parameter: TypeId(index: TypeCode.byte), result_type: TypeId(index: TypeCode.optional_address))
 }
 
-memory_argument_type = (slot: usize, second: TypeId) TypeId {
+memory_argument_type* = (slot: usize, second: TypeId) TypeId {
     (slot == 0) ? TypeId(index: TypeCode.optional_address)
     (slot == 2) ? second
     TypeId(index: TypeCode.usize)
 }
 
-propagates_error = (expr: CheckedExpr) bool { evaluation_propagates(expr.evaluation) }
-
-is_simple_expression = (expr: CheckedExpr) bool {
-    expr.node ?
-        | .Parameter(_) => true
-        | .Integer(_) => true
-        | .Local(local) => local.writable == 0 || expr.type_id.index < TypeCode.first_record
-        | .Borrow(_) => true
-        | _ => false
-}
-
-CheckedBody.impl({
-    argument = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) CheckedArgument {
-        self.arguments.at(arguments.start + index)
-    }
-
-    expression_count = (self: Ptr<CheckedBody>) usize { self.expressions.len() }
-    statement_count = (self: Ptr<CheckedBody>) usize { self.statements.len() }
-    has_arguments = (self: Ptr<CheckedBody>, range: Arguments) bool {
-        count = self.arguments.len();
-        !(count < range.start) && !(count - range.start < range.count)
-    }
-    first_statement = (self: Ptr<CheckedBody>) StmtId { self.first }
-
-    expr = (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr> {
-        (id.index == 0) ? Res.None()
-        self.expressions.get(id.index - 1)
-    }
-
-    type_of = (self: Ptr<CheckedBody>, id: ExprId) TypeId {
-        self.expr(id) ? .Some(expression) => expression.type_id
-        no_type()
-    }
-
-    span_of = (self: Ptr<CheckedBody>, id: ExprId) Span {
-        self.expr(id) ? .Some(expression) => expression.span
-        empty_span()
-    }
-
-    expression_at = (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr {
-        self.expressions.at(id.index - 1)
-    }
-
-    statement = (self: Ptr<CheckedBody>, id: StmtId) Res<CheckedStmt> {
-        (id.index == 0) ? Res.None()
-        self.statements.get(id.index - 1)
-    }
-
-    release = (self: CheckedBody) () {
-        self.expressions.release();
-        self.statements.release();
-        self.arguments.release()
-    }
-})
-
 // Positive even keys denote parameter positions. Odd keys denote source offsets.
-parameter_key = (index: usize) usize { index + index + 2 }
-local_key = (name: Span) usize { name.begin + name.begin + 1 }
+parameter_key* = (index: usize) usize { index + index + 2 }
+local_key* = (name: Span) usize { name.begin + name.begin + 1 }
 
-binding_key = (node: CheckedExprNode) usize {
+binding_key* = (node: CheckedExprNode) usize {
     node ?
         | .Parameter(index) => parameter_key(index)
         | .Local(local) => local_key(local.name)

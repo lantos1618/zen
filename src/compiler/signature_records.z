@@ -47,13 +47,14 @@ check_record_declaration = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit
     record = read_record_declaration(tree, node);
     record.generic && argument_type.index == 0 && !matches_record_specialization(unit, record, storage.specialization()) ?
         Res.Err(declaration_error(unit.origin, DiagnosticCode.MissingSpecialization(), record.declarator))
-    (record.field_count == 0) ? Res.Err(declaration_error(unit.origin, DiagnosticCode.UnsupportedRecordShape(), record.span))
+    count = record.fields.count();
+    (count == 0) ? Res.Err(declaration_error(unit.origin, DiagnosticCode.UnsupportedRecordShape(), record.span))
     exported :: u8 = record.exported ? | true => 1 | false => 0;
     generic :: u8 = record.generic ? | true => 1 | false => 0;
     empty = empty_span();
     Res.Ok(CheckedSignature(name: record.name, parameters: empty_parameters(), exported: exported,
         result_type: next_record_type(storage), origin: unit.origin, native: NativeBinding(header: empty, symbol: empty),
-        record: RecordFields(start: next_field_start(storage), count: record.field_count),
+        record: RecordFields(start: next_field_start(storage), count: count),
         constants: ConstantMembers(start: 0, count: 0), generic: generic,
         argument_type: argument_type, method_owner: no_type(), body: 0))
 }
@@ -195,21 +196,9 @@ matches_type_lookup = (sources: ModuleSources, tree: Ptr<Cst>, node: CstNodeId, 
             catalog_type_visible(sources.interface, name, use)
 }
 
-check_module_traits = (sources: ModuleSources) Res<CompileError> {
-    header = sources.header;
-    cst = header.cst;
-    row ::= cst.child(0, CstField.any);
-    while(row < cst.len(), {
-        check_module_trait(sources, row) ? .Some(error) => Res.Some(error)
-        row = next_top_level(cst, row);
-    });
-    Res.None()
-}
-
 check_module_trait = (sources: ModuleSources, impl: usize) Res<CompileError> {
     header = sources.header;
     cst = header.cst;
-    !cst.is_kind(impl, CstKind.impl) ? Res.None()
     trait = cst.child(impl, CstField.trait);
     (trait == cst.len()) ? Res.None()
     name = cst.span_at(trait);
@@ -337,8 +326,8 @@ append_resolved_catalog_application = (storage: SignatureBuilder, unit: Ptr<Reco
 collect_catalog_member_types = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, field: RecordFieldReader,
                                scope: FieldTypeScope) Res<SignatureBuilder, CompileError> {
     reader ::= field;
-    updated = collect_catalog_member_type(storage, unit, scope, reader.read()).try();
-    !reader.advance() ? Res.Ok(updated)
+    updated = collect_catalog_member_type(storage, unit, scope, reader.read_field()).try();
+    !reader.advance_field() ? Res.Ok(updated)
     collect_catalog_member_types(updated, unit, reader, scope)
 }
 
@@ -371,7 +360,7 @@ collect_catalog_nominal = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, ind
     file = unit.file();
     tree = cst_view(file.cst);
     record = read_record_declaration(tree, nominal.declaration);
-    updated = collect_catalog_member_types(storage, unit, record.read_fields(), record_field_scope(record, signature.argument_type)).try();
+    updated = collect_catalog_member_types(storage, unit, record.fields, record_field_scope(record, signature.argument_type)).try();
     (signature.argument_type.index == 0) ? collect_catalog_record_types(updated, unit, index + 1)
     start = next_top_level(file.cst, catalog_module_of(file.cst, signature.name));
     with_functions = collect_catalog_signature_types(updated, unit, start).try();
@@ -571,7 +560,7 @@ add_record_field = (fields: MutPtr<LayoutFields>, unit: Ptr<RecordUnit>, start: 
 
 collect_record_field = (fields: MutPtr<LayoutFields>, storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>,
                         start: usize, scope: FieldTypeScope, reader: Ptr<RecordFieldReader>) Res<CompileError> {
-    resolve_record_field(storage, unit, scope, reader.read()) ?
+    resolve_record_field(storage, unit, scope, reader.read_field()) ?
         | .Ok(field) => add_record_field(fields, unit, start, field)
         | .Err(error) => Res.Some(error)
 }
@@ -579,12 +568,12 @@ collect_record_field = (fields: MutPtr<LayoutFields>, storage: Ptr<SignatureBuil
 collect_members = (fields: MutPtr<LayoutFields>, storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>,
                    record: RecordDeclarationAst, argument_type: TypeId) Res<CompileError> {
     scope = record_field_scope(record, argument_type);
-    reader ::= record.read_fields();
+    reader ::= record.fields;
     start = fields.entries.len();
-    more ::= record.field_count != 0;
+    more ::= true;
     while(more, {
         collect_record_field(fields, storage, unit, start, scope, reader) ? .Some(error) => Res.Some(error)
-        more = reader.advance();
+        more = reader.advance_field();
     });
     Res.None()
 }

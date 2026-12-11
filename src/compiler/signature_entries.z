@@ -1,21 +1,39 @@
-{TypeCode, read_scalar_type, no_type} = primitives
-{DiagnosticCode, error_at} = diagnostic
+{TypeId, TypeCode, read_scalar_type, no_type} = primitives
+{CompileError, DiagnosticCode, error_at} = diagnostic
+{ImplSource} = impls
+{CheckedSignature, DeclarationOrigin, ModuleSources, Parameters, SignatureBuilder, CheckedConstant,
+ ConstantMembers, ConstantValue, NativeBinding, RecordFields, SourceFile, constant_in_range,
+ declaration_file, declaration_error, lookup_signature, SignatureLookup, interface_record_origin} = signature_table
+{CstNodeId, Span, Cst, CstField, CstKind, CstLayout, child, cst_view, empty_span, has_node,
+ is_kind, next_child, read_string_literal, same_name, span_at, type_name_is} = syntax
 {TypeSpelling} = type_syntax
-{CheckedConstant, ConstantMembers, ConstantValue, NativeBinding, RecordFields, SourceFile, constant_in_range, declaration_file,
- declaration_error, lookup_signature, SignatureLookup, interface_record_origin} = signature_table
-{Cst, CstField, CstKind, CstLayout, child, cst_view, empty_span, has_node, is_kind, next_child, read_string_literal, same_name, span_at, type_name_is} = syntax
 
-RecordUnit.impl({
-    file = (self: Ptr<RecordUnit>) ImplSource {
+SignatureRows* = {
+    name*: usize,
+    parameters*: Parameters,
+    exported*: bool,
+    result_type*: TypeId,
+    header*: usize,
+    symbol*: usize,
+    generic*: bool,
+    argument_type*: TypeId,
+    method_owner*: TypeId,
+    body*: usize,
+}
+
+RecordUnit* = {
+    sources*: ModuleSources, origin*: DeclarationOrigin,
+
+    file* = (self: Ptr<RecordUnit>) ImplSource {
         sources = self.sources;
         declaration_file(self.origin) ?
             | .Header => sources.header
             | .Interface => sources.interface
             | _ => sources.local
-    }
-})
+    },
+}
 
-empty_parameters = () Parameters { Parameters(start: 0, count: 0) }
+empty_parameters* = () Parameters { Parameters(start: 0, count: 0) }
 
 find_ffi_binding = (source: Slice<u8>, cst: Slice<u8>, name: Span, start: usize) usize {
     row ::= start;
@@ -27,7 +45,7 @@ find_ffi_binding = (source: Slice<u8>, cst: Slice<u8>, name: Span, start: usize)
     cst.len()
 }
 
-quoted_content = (span: Span) Span {
+quoted_content* = (span: Span) Span {
     Span(begin: span.begin + 1, end: span.end - 1)
 }
 
@@ -54,7 +72,7 @@ is_hex_literal = (source: Slice<u8>, spelling: Span) bool {
         ascii_lower(source[spelling.begin + 1]) == prefix[1]
 }
 
-parse_literal = (source: Slice<u8>, spelling: Span, max_value: usize) Res<usize> {
+parse_literal* = (source: Slice<u8>, spelling: Span, max_value: usize) Res<usize> {
     is_hex_literal(source, spelling) ? parse_digits(source, spelling.begin + 2, spelling.end, 16, max_value)
     parse_digits(source, spelling.begin, spelling.end, 10, max_value)
 }
@@ -102,7 +120,7 @@ valid_native_signature = (self: Ptr<SignatureBuilder>, rows: SignatureRows) bool
     rows.result_type.index == TypeCode.unit && parameters.count == 1 && self.parameter_at(start).type_id.index == TypeCode.owned_address
 }
 
-read_native_binding = (self: Ptr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, rows: SignatureRows) Res<SignatureRows, CompileError> {
+read_native_binding* = (self: Ptr<SignatureBuilder>, source: Slice<u8>, cst: Slice<u8>, rows: SignatureRows) Res<SignatureRows, CompileError> {
     name = span_at(cst, rows.name);
     !valid_native_signature(self, rows) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
     binding = find_ffi_binding(source, cst, name, child(cst, 0, CstField.any));
@@ -123,18 +141,18 @@ read_native_binding = (self: Ptr<SignatureBuilder>, source: Slice<u8>, cst: Slic
                          generic: rows.generic, argument_type: rows.argument_type, method_owner: no_type(), body: 0))
 }
 
-function_rows = (cst: Slice<u8>, name: usize, parameters: Parameters, exported: bool, result_type: TypeId, body: usize, owner: TypeId) SignatureRows {
+function_rows* = (cst: Slice<u8>, name: usize, parameters: Parameters, exported: bool, result_type: TypeId, body: usize, owner: TypeId) SignatureRows {
     SignatureRows(name: name, parameters: parameters, exported: exported, result_type: result_type,
                   header: cst.len(), symbol: cst.len(), generic: false,
                   argument_type: no_type(), method_owner: owner, body: body)
 }
 
-discard_signatures = (signatures: SignatureBuilder, error: CompileError) Res<SignatureBuilder, CompileError> {
+discard_signatures* = (signatures: SignatureBuilder, error: CompileError) Res<SignatureBuilder, CompileError> {
     signatures.release();
     Res.Err(error)
 }
 
-append_signature = (signatures: SignatureBuilder, source_cst: Slice<u8>, declaration_cst: Slice<u8>,
+append_signature* = (signatures: SignatureBuilder, source_cst: Slice<u8>, declaration_cst: Slice<u8>,
                     rows: SignatureRows, origin: DeclarationOrigin) Res<SignatureBuilder, CompileError> {
     name = span_at(source_cst, rows.name);
     entry = CheckedSignature(
@@ -155,7 +173,7 @@ append_signature = (signatures: SignatureBuilder, source_cst: Slice<u8>, declara
     append_checked_signature(signatures, entry, CstNodeId(offset: 0))
 }
 
-append_checked_signature = (signatures: SignatureBuilder, entry: CheckedSignature, node: CstNodeId) Res<SignatureBuilder, CompileError> {
+append_checked_signature* = (signatures: SignatureBuilder, entry: CheckedSignature, node: CstNodeId) Res<SignatureBuilder, CompileError> {
     builder ::= signatures;
     builder.append_entry(entry, node) ? .Some(error) => discard_signatures(builder, error)
     Res.Ok(builder)
@@ -166,15 +184,15 @@ byte_flag = (enabled: bool) u8 {
     0
 }
 
-is_variant_declaration = (cst: Slice<u8>, row: usize) bool {
+is_variant_declaration* = (cst: Slice<u8>, row: usize) bool {
     cst.is_kind(row, CstKind.declaration) && cst.is_kind(cst.child(row, CstField.value), CstKind.variant)
 }
 
-is_constant_group = (cst: Slice<u8>, row: usize) bool {
+is_constant_group* = (cst: Slice<u8>, row: usize) bool {
     cst.is_kind(row, CstKind.declaration) && cst.is_kind(cst.child(row, CstField.value), CstKind.constant_group)
 }
 
-collect_header_constants = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+collect_header_constants* = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
     cst = header.file().cst;
     (row == cst.len()) ? Res.Ok(storage)
     next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
@@ -183,11 +201,11 @@ collect_header_constants = (storage: SignatureBuilder, header: Ptr<RecordUnit>, 
     collect_header_constants(updated, header, next)
 }
 
-append_constant_group = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+append_constant_group* = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
     append_member_group(storage, unit, CstNodeId(offset: row), no_type())
 }
 
-append_member_group = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, node: CstNodeId,
+append_member_group* = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, node: CstNodeId,
                        type_id: TypeId) Res<SignatureBuilder, CompileError> {
     file = unit.file();
     tree = cst_view(file.cst);
@@ -293,14 +311,14 @@ duplicate_member = (type_id: TypeId) DiagnosticCode {
     DiagnosticCode.DuplicateVariantCase()
 }
 
-next_field_start = (signatures: Ptr<SignatureBuilder>) usize {
+next_field_start* = (signatures: Ptr<SignatureBuilder>) usize {
     count = signatures.len();
     (count == 0) ? 0
     fields = signatures.at(count - 1).record;
     fields.start + fields.count
 }
 
-catalog_entry_registered = (storage: Ptr<SignatureBuilder>, name: Span, argument_type: TypeId, owner: TypeId) bool {
+catalog_entry_registered* = (storage: Ptr<SignatureBuilder>, name: Span, argument_type: TypeId, owner: TypeId) bool {
     index :: usize = 0;
     while(index < storage.len(), {
         entry = storage.at(index);
@@ -311,7 +329,7 @@ catalog_entry_registered = (storage: Ptr<SignatureBuilder>, name: Span, argument
     false
 }
 
-catalog_function_origin = (origin: DeclarationOrigin) bool {
+catalog_function_origin* = (origin: DeclarationOrigin) bool {
     origin ?
         | .InterfaceTemplate => true
         | .InterfaceFunction => true

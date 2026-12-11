@@ -11,7 +11,7 @@ collect_records*: (unit: Ptr<RecordUnit>, signatures: SignatureBuilder) Res<Sign
 collect_record_instances*: (storage: SignatureBuilder, imported: Ptr<RecordUnit>, caller: Ptr<RecordUnit>,
                             first: usize, end: usize) Res<SignatureBuilder, CompileError>
 TypeDeclarationLookup* = | DirectRecord | ImportedNominal | ImportedTrait | SelectedTrait
-check_module_traits*: (sources: ModuleSources) Res<CompileError>
+check_module_trait*: (sources: ModuleSources, impl: usize) Res<CompileError>
 find_type_declaration*: (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, spelling: Slice<u8>, use: Span,
                          start: Res<CstNodeId>, lookup: TypeDeclarationLookup) Res<CstNodeId>
 catalog_bound_error*: (unit: Ptr<RecordUnit>, argument: CheckedSignature, trait: Span) Res<CompileError>

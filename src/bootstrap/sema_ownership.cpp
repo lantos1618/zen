@@ -77,18 +77,11 @@ private:
         return fn_.expressions.at(slot - fn_.parameters.size()).type;
     }
 
-    void require_live(std::size_t slot, Span span, const LiveOwners& live,
-                      std::size_t offset, std::size_t count) const {
-        for (std::size_t i = offset; i < offset + count; ++i) {
-            if (!live.count({slot, i})) throw Diagnostic{DiagnosticCode::UseAfterMove, span};
-        }
-    }
-
     void use_owner(std::size_t slot, Span span, LiveOwners& live, bool move,
                    std::size_t offset, std::size_t count) const {
-        require_live(slot, span, live, offset, count);
-        if (move) {
-            for (std::size_t i = offset; i < offset + count; ++i) live.erase({slot, i});
+        for (std::size_t i = offset; i < offset + count; ++i) {
+            const auto present = move ? live.erase({slot, i}) : live.count({slot, i});
+            if (!present) throw Diagnostic{DiagnosticCode::UseAfterMove, span};
         }
     }
 
@@ -155,10 +148,10 @@ private:
         return std::nullopt;
     }
 
-    void check_borrow(ExprId id, const LiveOwners& live) const {
+    void check_borrow(ExprId id, LiveOwners& live) const {
         if (const auto loan = record_loan(id); loan && loan->owner) {
             const auto owner = *loan->owner;
-            require_live(owner, fn_.expressions.at(id).span, live, 0, owner_parts(owner_type(owner), module_));
+            use_owner(owner, fn_.expressions.at(id).span, live, false, 0, owner_parts(owner_type(owner), module_));
         }
     }
 

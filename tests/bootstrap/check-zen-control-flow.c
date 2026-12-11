@@ -12,9 +12,10 @@ size_t zen_trace_optional_match(size_t fd, bool present);
 size_t zen_trace_boolean_match(size_t fd, size_t limit);
 size_t zen_trace_fallible_loop(size_t fd, size_t limit, size_t fail_at);
 size_t zen_trace_record_operands(size_t fd, bool enabled);
+size_t zen_trace_inline_methods(size_t fd, size_t value);
 
 enum probe {
-    nested_loops, empty_loop, variant_match, optional_match, boolean_match, fallible_loop, record_operands
+    nested_loops, empty_loop, variant_match, optional_match, boolean_match, fallible_loop, record_operands, inline_methods
 };
 
 static const char *const probe_names[] = {
@@ -25,6 +26,7 @@ static const char *const probe_names[] = {
     [boolean_match] = "trace_boolean_match",
     [fallible_loop] = "trace_fallible_loop",
     [record_operands] = "trace_record_operands",
+    [inline_methods] = "trace_inline_methods",
 };
 
 struct example {
@@ -51,6 +53,8 @@ static size_t execute(const struct example *example, int fd) {
         return zen_trace_fallible_loop((size_t)fd, example->first, example->second);
     case record_operands:
         return zen_trace_record_operands((size_t)fd, example->first != 0);
+    case inline_methods:
+        return zen_trace_inline_methods((size_t)fd, example->first);
     }
     return SIZE_MAX;
 }
@@ -111,6 +115,7 @@ int main(void) {
         {"error when the loop would otherwise exit", fallible_loop, 2, 2, 0, 12, "TBTBTE"},
         {"short circuit skips record and comparison operands", record_operands, 0, 0, 0, 0, "N"},
         {"record fields evaluate in source order before the right operand", record_operands, 1, 0, 0, 9, "SFRY"},
+        {"records scope inline methods independently of field order", inline_methods, 6, 0, 0, 13, "M"},
     };
     alarm(10);
     bool passed = true;

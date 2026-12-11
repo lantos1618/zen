@@ -3,7 +3,7 @@ const fs = require('node:fs');
 
 const host = fs.readFileSync('src/host/zen_host_parse.cpp', 'utf8');
 const header = fs.readFileSync('src/host/zen_host_parse.h', 'utf8');
-const compiler = fs.readFileSync('src/compiler/syntax.zh', 'utf8');
+const compiler = fs.readFileSync('src/compiler/syntax.z', 'utf8');
 const byteCompiler = fs.readFileSync('experiments/ir-to-c/compile_u8_binary.z', 'utf8');
 
 function zenConstants(source, group) {

@@ -136,22 +136,12 @@ matches_struct_node = (tree: Ptr<Cst>, node: Res<CstNodeId>, trait: bool) bool {
 matches_declaration_body = (tree: Ptr<Cst>, node: CstNodeId, trait: bool) bool {
     !tree.is_kind(node, CstKind.declaration) ? false
     tree.child(node, CstField.value) ? .Some(body) =>
-        tree.is_kind(body, CstKind.record) && has_trait_members(tree, tree.child(body, CstField.any)) == trait
+        tree.is_kind(body, CstKind.record) && first_member_is_trait_signature(tree, tree.child(body, CstField.any)) == trait
     false
 }
 
-has_trait_members = (tree: Ptr<Cst>, first: Res<CstNodeId>) bool {
-    first ? .Some(member) => scan_trait_members(tree, member)
-    false
-}
-
-scan_trait_members = (tree: Ptr<Cst>, first: CstNodeId) bool {
-    cursor ::= first;
-    more ::= true;
-    while(more, {
-        tree.child_has_kind(cursor, CstField.type, CstKind.signature) ? true
-        more = cursor.advance_sibling(tree);
-    });
+first_member_is_trait_signature = (tree: Ptr<Cst>, first: Res<CstNodeId>) bool {
+    first ? .Some(member) => tree.child_has_kind(member, CstField.type, CstKind.signature)
     false
 }
 

@@ -1,79 +1,165 @@
-{TypeCode, no_type} = primitives
-{empty_span, same_name_in} = syntax
-{DiagnosticSource, error_at, source_error_at} = diagnostic
-{no_specialization} = generics
-{new_dyn_vec, push_mut, truncate_mut} = storage
+{CompileError, DiagnosticCode, DiagnosticSource, error_at, source_error_at} = diagnostic
+{Vector, new_dyn_vec, push_mut, truncate_mut} = storage
+{CstNodeId, Span, StringLiteral, empty_span, same_name_in} = syntax
+{Specialization, no_specialization} = generics
+{ImplSource} = impls
+{TypeId, TypeCode, no_type} = primitives
 
-SignatureBuilder.impl({
-    len = (self: Ptr<SignatureBuilder>) usize { self.entries.len() }
-    at = (self: Ptr<SignatureBuilder>, index: usize) CheckedSignature { self.entries.at(index) }
-    parameter_count = (self: Ptr<SignatureBuilder>) usize { self.parameters.len() }
-    parameter_at = (self: Ptr<SignatureBuilder>, index: usize) CheckedParameter { self.parameters.at(index) }
-    constant_count = (self: Ptr<SignatureBuilder>) usize { self.constants.len() }
-    nominal_count = (self: Ptr<SignatureBuilder>) usize { self.types.nominal_end.index - TypeCode.first_record }
+ResultCases* = { ok*: TypeId, error*: TypeId }
+FunctionId* = { index*: usize }
+SignatureLookup* = | Unqualified | Method: TypeId
+Parameters* = { start*: usize, count*: usize }
+CheckedParameter* = { name*: Span, type_id*: TypeId }
+ConstantValue* = | Integer: usize | Bytes: StringLiteral
+CheckedConstant* = { name*: Span, type_id*: TypeId, value*: ConstantValue }
+ConstantMembers* = { start*: usize, count*: usize }
+NativeBinding* = { header*: Span, symbol*: Span }
+RecordFields* = { start*: usize, count*: usize }
+CheckedRecordField* = { name*: Span, type_id*: TypeId, exported*: u8, writable*: u8 }
+RecordId* = { signature_index*: usize, storage_properties*: u8 }
+NominalType* = { signature_index*: usize, declaration*: CstNodeId }
+TypeNode* = | Nominal: NominalType | Ptr: TypeId | MutPtr: TypeId | Optional: TypeId | Result: ResultCases
+TypeSlot* = { node*: TypeNode }
+TypeArena* = { nodes:: Vector<TypeSlot>, nominal_end:: TypeId }
+TypeForm* = { | resolved: u8 = 0 | shared: u8 = 1 | mutable: u8 = 2 | optional: u8 = 3 | result: u8 = 4 }
+TypeAnnotation* = { form*: u8, type_id*: TypeId, error_type*: TypeId }
+DeclarationOrigin* = | Implementation | Header | HeaderGeneric | HeaderTemplate | InterfaceRecord | InterfaceTemplate | InterfaceMethod | InterfaceConstant | InterfaceFunction | InterfaceDependency | InterfaceSupport
 
-    nominal_at = (self: Ptr<SignatureBuilder>, index: usize) Res<NominalType> {
+CheckedSignature* = {
+    name*: Span,
+    parameters*: Parameters,
+    exported*: u8,
+    result_type*: TypeId,
+    origin*: DeclarationOrigin,
+    native*: NativeBinding,
+    record*: RecordFields,
+    constants*: ConstantMembers,
+    generic*: u8,
+    argument_type*: TypeId,
+    method_owner*: TypeId,
+    body*: usize,
+}
+
+ModuleSources* = { local*: ImplSource, header*: ImplSource, interface*: ImplSource }
+SourceFile* = | Body | Local | Header | Interface
+SignatureBuilder* = {
+    entries:: Vector<CheckedSignature>,
+    parameters:: Vector<CheckedParameter>,
+    constants:: Vector<CheckedConstant>,
+    types:: TypeArena,
+    specialization:: Specialization,
+
+    len* = (self: Ptr<SignatureBuilder>) usize { self.entries.len() },
+    at* = (self: Ptr<SignatureBuilder>, index: usize) CheckedSignature { self.entries.at(index) },
+    parameter_count* = (self: Ptr<SignatureBuilder>) usize { self.parameters.len() },
+    parameter_at* = (self: Ptr<SignatureBuilder>, index: usize) CheckedParameter { self.parameters.at(index) },
+    constant_count* = (self: Ptr<SignatureBuilder>) usize { self.constants.len() },
+    nominal_count* = (self: Ptr<SignatureBuilder>) usize { self.types.nominal_end.index - TypeCode.first_record },
+
+    nominal_at* = (self: Ptr<SignatureBuilder>, index: usize) Res<NominalType> {
         node = self.types.nodes.at(TypeCode.first_record - TypeCode.first_arena_type + index).node;
         node ? | .Nominal(declaration) => Res.Some(declaration) | _ => Res.None()
-    }
+    },
 
-    find_record_type = (self: Ptr<SignatureBuilder>, type_id: TypeId) Res<NominalType> {
+    find_record_type* = (self: Ptr<SignatureBuilder>, type_id: TypeId) Res<NominalType> {
         !is_nominal_type_id(self.types.nominal_end, type_id) ? Res.None()
         self.nominal_at(type_id.index - TypeCode.first_record)
-    }
+    },
 
-    seed_optionals = (self: MutPtr<SignatureBuilder>) Res<CompileError> {
+    seed_optionals* = (self: MutPtr<SignatureBuilder>) Res<CompileError> {
         // These slots follow the corresponding IDs in TypeCode.
         !(push_builtin_optional(self.types, TypeCode.word) &&
           push_builtin_optional(self.types, TypeCode.owned_address) &&
           push_builtin_optional(self.types, TypeCode.usize)) ?
             Res.Some(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
         Res.None()
-    }
+    },
 
-    intern_type = (self: MutPtr<SignatureBuilder>, annotation: TypeAnnotation, span: Span) Res<TypeId, CompileError> {
+    intern_type* = (self: MutPtr<SignatureBuilder>, annotation: TypeAnnotation, span: Span) Res<TypeId, CompileError> {
         (annotation.form == TypeForm.resolved) ? Res.Ok(annotation.type_id)
         intern_derived_type(self.types, annotation, span)
-    }
+    },
 
-    specialization = (self: Ptr<SignatureBuilder>) Specialization { self.specialization }
+    specialization* = (self: Ptr<SignatureBuilder>) Specialization { self.specialization },
 
-    set_specialization = (self: MutPtr<SignatureBuilder>, specialization: Specialization) () {
+    set_specialization* = (self: MutPtr<SignatureBuilder>, specialization: Specialization) () {
         self.specialization.replace(specialization);
         ()
-    }
+    },
 
-    append_entry = (self: MutPtr<SignatureBuilder>, entry: CheckedSignature, node: CstNodeId) Res<CompileError> {
+    append_entry* = (self: MutPtr<SignatureBuilder>, entry: CheckedSignature, node: CstNodeId) Res<CompileError> {
         index = self.entries.len();
         error = declaration_error(entry.origin, DiagnosticCode.AllocationFailed(), entry.name);
         self.entries.push_mut(entry) ? .Some(_) => Res.Some(error)
         is_nominal_signature(entry) && !register_nominal(self.types, NominalType(signature_index: index, declaration: node)) ?
             rollback_entry(self.entries, index, error)
         Res.None()
-    }
+    },
 
-    append_parameter = (self: MutPtr<SignatureBuilder>, parameter: CheckedParameter) Res<CompileError> {
+    append_parameter* = (self: MutPtr<SignatureBuilder>, parameter: CheckedParameter) Res<CompileError> {
         self.parameters.push_mut(parameter) ? .Some(_) => Res.Some(error_at(DiagnosticCode.AllocationFailed(), parameter.name))
         Res.None()
-    }
+    },
 
-    append_constant = (self: MutPtr<SignatureBuilder>, member: CheckedConstant, origin: DeclarationOrigin) Res<CompileError> {
+    append_constant* = (self: MutPtr<SignatureBuilder>, member: CheckedConstant, origin: DeclarationOrigin) Res<CompileError> {
         self.constants.push_mut(member) ? .Some(_) =>
             Res.Some(declaration_error(origin, DiagnosticCode.AllocationFailed(), member.name))
         Res.None()
-    }
+    },
 
-    freeze = (self: SignatureBuilder, layouts: RecordLayouts, sources: ModuleSources) SignatureTable {
+    freeze* = (self: SignatureBuilder, layouts: RecordLayouts, sources: ModuleSources) SignatureTable {
         SignatureTable(storage: self, layouts: layouts, sources: sources)
-    }
+    },
 
-    release = (self: SignatureBuilder) () {
+    release* = (self: SignatureBuilder) () {
         self.entries.release();
         self.parameters.release();
         self.constants.release();
         self.types.nodes.release()
-    }
-})
+    },
+}
+
+RecordLayouts* = {
+    fields: Vector<CheckedRecordField>, order: Vector<RecordId>,
+
+    release* = (self: RecordLayouts) () {
+        self.fields.release();
+        self.order.release()
+    },
+}
+
+SignatureTable* = {
+    storage: SignatureBuilder,
+    layouts: RecordLayouts,
+    sources: ModuleSources,
+
+    len* = (self: Ptr<SignatureTable>) usize { self.storage.len() },
+    at* = (self: Ptr<SignatureTable>, index: usize) CheckedSignature { self.storage.at(index) },
+    type_slot_count* = (self: Ptr<SignatureTable>) usize { self.storage.types.nodes.len() },
+    type_slot* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<TypeSlot> {
+        arena_slot(self.storage.types, type_id)
+    },
+    parameter* = (self: Ptr<SignatureTable>, list: Parameters, index: usize) CheckedParameter {
+        self.storage.parameter_at(list.start + index)
+    },
+
+    field* = (self: Ptr<SignatureTable>, list: RecordFields, index: usize) CheckedRecordField {
+        self.layouts.fields.at(list.start + index)
+    },
+    record_count* = (self: Ptr<SignatureTable>) usize { self.layouts.order.len() },
+    ordered_record* = (self: Ptr<SignatureTable>, index: usize) CheckedSignature {
+        self.at(self.layouts.order.at(index).signature_index)
+    },
+
+    sources* = (self: Ptr<SignatureTable>) ModuleSources { self.sources },
+    specialization* = (self: Ptr<SignatureTable>) Specialization { self.storage.specialization() },
+    release* = (self: SignatureTable) () {
+        self.storage.release();
+        self.layouts.release()
+    },
+}
+
+StorageProperty* = { | owns: u8 = 1 | borrows_bytes: u8 = 2 | checks_tag: u8 = 4 | cannot_copy: u8 = 8 }
 
 register_nominal = (types: MutPtr<TypeArena>, declaration: NominalType) bool {
     end = types.nominal_end.index;
@@ -136,123 +222,85 @@ rollback_entry = (entries: MutPtr<Vector<CheckedSignature>>, count: usize, error
     Res.Some(error)
 }
 
-SignatureTable.impl({
-    len = (self: Ptr<SignatureTable>) usize { self.storage.len() }
-    at = (self: Ptr<SignatureTable>, index: usize) CheckedSignature { self.storage.at(index) }
-    type_slot_count = (self: Ptr<SignatureTable>) usize { self.storage.types.nodes.len() }
-    type_slot = (self: Ptr<SignatureTable>, type_id: TypeId) Res<TypeSlot> {
-        arena_slot(self.storage.types, type_id)
-    }
-    parameter = (self: Ptr<SignatureTable>, list: Parameters, index: usize) CheckedParameter {
-        self.storage.parameter_at(list.start + index)
-    }
-
-    field = (self: Ptr<SignatureTable>, list: RecordFields, index: usize) CheckedRecordField {
-        self.layouts.fields.at(list.start + index)
-    }
-    record_count = (self: Ptr<SignatureTable>) usize { self.layouts.order.len() }
-    ordered_record = (self: Ptr<SignatureTable>, index: usize) CheckedSignature {
-        self.at(self.layouts.order.at(index).signature_index)
-    }
-
-    sources = (self: Ptr<SignatureTable>) ModuleSources { self.sources }
-    specialization = (self: Ptr<SignatureTable>) Specialization { self.storage.specialization() }
-    header_record_type = (self: Ptr<SignatureTable>, spelling: Slice<u8>, name: Span) TypeId {
-        header_record_type(self.storage, self.sources, spelling, name)
-    }
-
-    release = (self: SignatureTable) () {
-        self.storage.release();
-        self.layouts.release()
-    }
-})
-
-make_record_layouts = (fields: Vector<CheckedRecordField>, order: Vector<RecordId>) RecordLayouts {
+make_record_layouts* = (fields: Vector<CheckedRecordField>, order: Vector<RecordId>) RecordLayouts {
     RecordLayouts(fields: fields, order: order)
 }
 
-RecordLayouts.impl({
-    release = (self: RecordLayouts) () {
-        self.fields.release();
-        self.order.release()
-    }
-})
-
-empty_signature_builder = () SignatureBuilder {
+empty_signature_builder* = () SignatureBuilder {
     SignatureBuilder(entries: new_dyn_vec<CheckedSignature>(), parameters: new_dyn_vec<CheckedParameter>(),
                      constants: new_dyn_vec<CheckedConstant>(),
                      types: TypeArena(nodes: new_dyn_vec<TypeSlot>(), nominal_end: TypeId(index: TypeCode.first_record)),
                      specialization: no_specialization())
 }
 
-is_record_signature = (signature: CheckedSignature) bool {
+is_record_signature* = (signature: CheckedSignature) bool {
     signature.record.count != 0 && !is_variant_signature(signature)
 }
 
-is_variant_signature = (signature: CheckedSignature) bool {
+is_variant_signature* = (signature: CheckedSignature) bool {
     !(signature.result_type.index < TypeCode.first_record) && signature.constants.count != 0
 }
 
-variant_payload_type = (signatures: Ptr<SignatureTable>, variant: CheckedSignature, tag: usize) TypeId {
+variant_payload_type* = (signatures: Ptr<SignatureTable>, variant: CheckedSignature, tag: usize) TypeId {
     !(tag < variant.record.count) ? no_type()
     signatures.field(variant.record, tag).type_id
 }
 
 // A tag equal to the case count means the variant uses a full tag.
-compact_variant_tag = (signatures: Ptr<SignatureTable>, variant: CheckedSignature) usize {
+compact_variant_tag* = (signatures: Ptr<SignatureTable>, variant: CheckedSignature) usize {
     (variant.constants.count != 2) ? variant.constants.count
     compact_tag(variant.constants.count, variant_payload_type(signatures, variant, 0), variant_payload_type(signatures, variant, 1))
 }
 
-compact_tag = (count: usize, first: TypeId, second: TypeId) usize {
+compact_tag* = (count: usize, first: TypeId, second: TypeId) usize {
     (count != 2 || (first.index == 0) == (second.index == 0)) ? count
     (first.index != 0) ? 0
     1
 }
 
-is_nominal_signature = (signature: CheckedSignature) bool {
+is_nominal_signature* = (signature: CheckedSignature) bool {
     is_record_signature(signature) || is_variant_signature(signature)
 }
 
-record_type_of = (signature: CheckedSignature) TypeId {
+record_type_of* = (signature: CheckedSignature) TypeId {
     is_nominal_signature(signature) ? signature.result_type
     no_type()
 }
 
-is_header_template = (signature: CheckedSignature) bool {
+is_header_template* = (signature: CheckedSignature) bool {
     signature.origin ?
         | .HeaderTemplate => true
         | _ => false
 }
 
-is_header_generic = (signature: CheckedSignature) bool {
+is_header_generic* = (signature: CheckedSignature) bool {
     signature.origin ?
         | .HeaderGeneric => true
         | _ => false
 }
 
-is_interface_template = (signature: CheckedSignature) bool {
+is_interface_template* = (signature: CheckedSignature) bool {
     signature.origin ?
         | .InterfaceTemplate => true
         | _ => false
 }
 
-interface_record_origin = (origin: DeclarationOrigin) bool {
+interface_record_origin* = (origin: DeclarationOrigin) bool {
     origin ?
         | .InterfaceRecord => true
         | .InterfaceDependency => true
         | _ => false
 }
 
-declaration_source = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) Slice<u8> {
+declaration_source* = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) Slice<u8> {
     declaration_spelling(signatures.sources, signature)
 }
 
-declaration_spelling = (sources: ModuleSources, signature: CheckedSignature) Slice<u8> {
+declaration_spelling* = (sources: ModuleSources, signature: CheckedSignature) Slice<u8> {
     source_for_file(sources, sources.local.text, declaration_file(signature.origin))
 }
 
-declaration_file = (origin: DeclarationOrigin) SourceFile {
+declaration_file* = (origin: DeclarationOrigin) SourceFile {
     origin ?
         | .Header => SourceFile.Header()
         | .HeaderGeneric => SourceFile.Header()
@@ -261,7 +309,7 @@ declaration_file = (origin: DeclarationOrigin) SourceFile {
         | _ => SourceFile.Interface()
 }
 
-source_for_file = (sources: ModuleSources, body: Slice<u8>, file: SourceFile) Slice<u8> {
+source_for_file* = (sources: ModuleSources, body: Slice<u8>, file: SourceFile) Slice<u8> {
     file ?
         | .Body => body
         | .Local => sources.local.text
@@ -269,11 +317,11 @@ source_for_file = (sources: ModuleSources, body: Slice<u8>, file: SourceFile) Sl
         | .Interface => sources.interface.text
 }
 
-find_signature = (source: Slice<u8>, signatures: Ptr<SignatureTable>, name: Span) Res<FunctionId> {
+find_signature* = (source: Slice<u8>, signatures: Ptr<SignatureTable>, name: Span) Res<FunctionId> {
     lookup_signature(signatures.storage, signatures.sources, source, name, SignatureLookup.Unqualified())
 }
 
-declaration_error = (origin: DeclarationOrigin, code: DiagnosticCode, span: Span) CompileError {
+declaration_error* = (origin: DeclarationOrigin, code: DiagnosticCode, span: Span) CompileError {
     source_error_at(code, diagnostic_source(declaration_file(origin)), span)
 }
 
@@ -284,7 +332,7 @@ diagnostic_source = (file: SourceFile) DiagnosticSource {
         | _ => DiagnosticSource.Input()
 }
 
-constant_in_range = (storage: Ptr<SignatureBuilder>, spelling: Slice<u8>, members: ConstantMembers,
+constant_in_range* = (storage: Ptr<SignatureBuilder>, spelling: Slice<u8>, members: ConstantMembers,
                      source: Slice<u8>, name: Span) Res<CheckedConstant> {
     index :: usize = 0;
     while(index < members.count, {
@@ -295,17 +343,17 @@ constant_in_range = (storage: Ptr<SignatureBuilder>, spelling: Slice<u8>, member
     Res.None()
 }
 
-find_constant = (source: Slice<u8>, signatures: Ptr<SignatureTable>, group: CheckedSignature,
+find_constant* = (source: Slice<u8>, signatures: Ptr<SignatureTable>, group: CheckedSignature,
                  name: Span) Res<CheckedConstant> {
     spelling = declaration_source(signatures, group);
     constant_in_range(signatures.storage, spelling, group.constants, source, name)
 }
 
-find_method = (source: Slice<u8>, signatures: Ptr<SignatureTable>, owner: TypeId, name: Span) Res<FunctionId> {
+find_method* = (source: Slice<u8>, signatures: Ptr<SignatureTable>, owner: TypeId, name: Span) Res<FunctionId> {
     lookup_signature(signatures.storage, signatures.sources, source, name, SignatureLookup.Method(owner))
 }
 
-lookup_signature = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, name_source: Slice<u8>,
+lookup_signature* = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, name_source: Slice<u8>,
                     name: Span, lookup: SignatureLookup) Res<FunctionId> {
     lookup ?
         | .Unqualified => lookup_by_owner(storage, sources, name_source, name, no_type(), true)
@@ -331,7 +379,7 @@ is_catalog_private = (signature: CheckedSignature) bool {
     signature.origin ? | .InterfaceDependency => true | .InterfaceSupport => true | _ => false
 }
 
-result_cases = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<ResultCases> {
+result_cases* = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<ResultCases> {
     result_cases_in(signatures.storage.types, type_id)
 }
 
@@ -345,21 +393,21 @@ result_node_cases = (node: TypeNode) Res<ResultCases> {
     node ? | .Result(cases) => Res.Some(cases) | _ => Res.None()
 }
 
-result_error_matches = (signatures: Ptr<SignatureTable>, type_id: TypeId, error_type: TypeId) bool {
+result_error_matches* = (signatures: Ptr<SignatureTable>, type_id: TypeId, error_type: TypeId) bool {
     result_cases(signatures, type_id) ? .Some(cases) => cases.error.index == error_type.index
     false
 }
 
-is_optional_record = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+is_optional_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     !(optional_payload_type(signatures, type_id).index < TypeCode.first_record)
 }
 
-optional_record_type = (signatures: Ptr<SignatureTable>, payload: TypeId) TypeId {
+optional_record_type* = (signatures: Ptr<SignatureTable>, payload: TypeId) TypeId {
     find_derived_type(signatures.storage.types.nodes, signatures.storage.types.nominal_end,
         TypeAnnotation(form: TypeForm.optional, type_id: payload, error_type: no_type()))
 }
 
-optional_payload_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+optional_payload_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
     optional_payload_in(signatures.storage.types, type_id)
 }
 
@@ -393,61 +441,65 @@ borrowed_node = (node: TypeNode) Res<BorrowedPointer> {
         | _ => Res.None()
 }
 
-is_shared_record = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+is_shared_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     borrowed_pointer(signatures.storage.types, type_id) ? .Some(pointer) => !pointer.writable
     false
 }
 
-is_mutable_record = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+is_mutable_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     borrowed_pointer(signatures.storage.types, type_id) ? .Some(pointer) => pointer.writable
     false
 }
 
-is_record_borrow = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+is_record_borrow* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     borrowed_pointer(signatures.storage.types, type_id) ? .Some(_) => true
     false
 }
 
-record_value_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+record_value_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
     storage_value_type(signatures.storage, type_id)
 }
 
-storage_value_type = (storage: Ptr<SignatureBuilder>, type_id: TypeId) TypeId {
-    borrowed_pointer(storage.types, type_id) ? .Some(pointer) => pointer.pointee
+storage_value_type* = (storage: Ptr<SignatureBuilder>, type_id: TypeId) TypeId {
     payload = optional_payload_in(storage.types, type_id);
     (payload.index != 0) ? payload
     result_cases_in(storage.types, type_id) ? .Some(_) => no_type()
+    receiver_value_type(storage, type_id)
+}
+
+receiver_value_type* = (storage: Ptr<SignatureBuilder>, type_id: TypeId) TypeId {
+    borrowed_pointer(storage.types, type_id) ? .Some(pointer) => pointer.pointee
     type_id
 }
 
-find_nominal_type = (storage: Ptr<SignatureBuilder>, type_id: TypeId) Res<CheckedSignature> {
+find_nominal_type* = (storage: Ptr<SignatureBuilder>, type_id: TypeId) Res<CheckedSignature> {
     storage.find_record_type(type_id) ? .Some(record) => Res.Some(storage.at(record.signature_index))
     Res.None()
 }
 
-record_by_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature> {
+record_by_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature> {
     find_nominal_type(signatures.storage, type_id)
 }
 
-needs_tag_validation = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+needs_tag_validation* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     (storage_properties(signatures, type_id) & StorageProperty.checks_tag) != 0
 }
 
-can_copy_record_bytes = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+can_copy_record_bytes* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     signatures.storage.find_record_type(type_id) ? .Some(record) =>
         (record_storage_properties(signatures.layouts.order, record.signature_index) & StorageProperty.cannot_copy) == 0
     false
 }
 
-type_owns_storage = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+type_owns_storage* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     !is_record_borrow(signatures, type_id) && (storage_properties(signatures, type_id) & StorageProperty.owns) != 0
 }
 
-type_borrows_bytes = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+type_borrows_bytes* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     (storage_properties(signatures, type_id) & StorageProperty.borrows_bytes) != 0
 }
 
-scalar_storage_properties = (type_id: TypeId) u8 {
+scalar_storage_properties* = (type_id: TypeId) u8 {
     (type_id.index == TypeCode.optional_address || type_id.index == TypeCode.owned_address) ?
         StorageProperty.owns | StorageProperty.cannot_copy
     (type_id.index == TypeCode.slice) ? StorageProperty.borrows_bytes | StorageProperty.cannot_copy
@@ -463,7 +515,7 @@ storage_properties = (signatures: Ptr<SignatureTable>, type_id: TypeId) u8 {
     0
 }
 
-find_record_layout = (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId> {
+find_record_layout* = (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId> {
     index :: usize = 0;
     while(index < order.len(), {
         layout = order.at(index);
@@ -482,7 +534,7 @@ result_storage_properties = (signatures: Ptr<SignatureTable>, cases: ResultCases
     storage_properties(signatures, cases.ok) | storage_properties(signatures, cases.error)
 }
 
-header_record_type = (self: Ptr<SignatureBuilder>, sources: ModuleSources, spelling: Slice<u8>, name: Span) TypeId {
+header_record_type* = (self: Ptr<SignatureBuilder>, sources: ModuleSources, spelling: Slice<u8>, name: Span) TypeId {
     index :: usize = 0;
     count = self.len();
     while(index < count, {
@@ -495,7 +547,7 @@ header_record_type = (self: Ptr<SignatureBuilder>, sources: ModuleSources, spell
     no_type()
 }
 
-header_record_origin = (origin: DeclarationOrigin) bool {
+header_record_origin* = (origin: DeclarationOrigin) bool {
     origin ?
         | .Header => true
         | .InterfaceRecord => true

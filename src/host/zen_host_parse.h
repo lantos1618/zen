@@ -16,6 +16,7 @@ enum {
 
 enum {
     ZEN_CST_ROW_BYTES = 12,
+    ZEN_CST_FIELD_OFFSET = 1,
     ZEN_CST_PARENT_OFFSET = 2,
     ZEN_CST_BEGIN_OFFSET = 4,
     ZEN_CST_END_OFFSET = 8,

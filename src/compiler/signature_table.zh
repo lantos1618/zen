@@ -72,6 +72,7 @@ SignatureBuilder.impl({
 
 RecordLayouts* = { fields: Vector<CheckedRecordField>, order: Vector<RecordId> }
 
+find_record_layout*: (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId>
 make_record_layouts*: (fields: Vector<CheckedRecordField>, order: Vector<RecordId>) RecordLayouts
 
 RecordLayouts.impl({
@@ -87,6 +88,8 @@ SignatureTable* = {
 SignatureTable.impl({
     len*: (self: Ptr<SignatureTable>) usize
     at*: (self: Ptr<SignatureTable>, index: usize) CheckedSignature
+    type_slot_count*: (self: Ptr<SignatureTable>) usize
+    type_slot*: (self: Ptr<SignatureTable>, type_id: TypeId) Res<TypeSlot>
     parameter*: (self: Ptr<SignatureTable>, list: Parameters, index: usize) CheckedParameter
     field*: (self: Ptr<SignatureTable>, list: RecordFields, index: usize) CheckedRecordField
     record_count*: (self: Ptr<SignatureTable>) usize
@@ -117,6 +120,9 @@ interface_record_origin*: (origin: DeclarationOrigin) bool
 record_value_type*: (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId
 storage_value_type*: (storage: Ptr<SignatureBuilder>, type_id: TypeId) TypeId
 record_by_type*: (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature>
+StorageProperty* = { | owns: u8 = 1 | borrows_bytes: u8 = 2 | checks_tag: u8 = 4 | cannot_copy: u8 = 8 }
+needs_tag_validation*: (signatures: Ptr<SignatureTable>, type_id: TypeId) bool
+can_copy_record_bytes*: (signatures: Ptr<SignatureTable>, type_id: TypeId) bool
 type_owns_storage*: (signatures: Ptr<SignatureTable>, type_id: TypeId) bool
 type_borrows_bytes*: (signatures: Ptr<SignatureTable>, type_id: TypeId) bool
 scalar_storage_properties*: (type_id: TypeId) u8
@@ -124,6 +130,7 @@ find_method*: (source: Slice<u8>, signatures: Ptr<SignatureTable>, owner: TypeId
 is_record_signature*: (signature: CheckedSignature) bool
 is_variant_signature*: (signature: CheckedSignature) bool
 variant_payload_type*: (signatures: Ptr<SignatureTable>, variant: CheckedSignature, tag: usize) TypeId
+compact_tag*: (count: usize, first: TypeId, second: TypeId) usize
 compact_variant_tag*: (signatures: Ptr<SignatureTable>, variant: CheckedSignature) usize
 
 empty_signature_builder*: () SignatureBuilder

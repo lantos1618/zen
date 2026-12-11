@@ -1,5 +1,5 @@
 {no_type} = primitives
-{NamedTypeApplication, read_named_type_application} = type_syntax
+{NamedTypeApplication, TypeSpelling, read_named_type_application} = type_syntax
 {DiagnosticCode, error_at, header_error_at, source_error_at} = diagnostic
 {ImplSource} = impls
 {ArgumentSource, Specialization, SpecializationParameter, read_specialization_parameter} = generics
@@ -42,9 +42,8 @@ collect_catalog_imports = (storage: SignatureBuilder, sources: ModuleSources, pa
     unit = RecordUnit(sources: sources, origin: catalog_origin(pass));
     header = ImportScope(caller: sources.header, unit: unit, from_header: true, pass: pass);
     local = ImportScope(caller: sources.local, unit: unit, from_header: false, pass: pass);
-    collect_catalog_scope(storage, header, CstLayout.row_width) ?
-        | .Ok(updated) => collect_catalog_scope(updated, local, CstLayout.row_width)
-        | .Err(error) => Res.Err(error)
+    updated = collect_catalog_scope(storage, header, CstLayout.row_width).try();
+    collect_catalog_scope(updated, local, CstLayout.row_width)
 }
 
 catalog_origin = (pass: ImportPass) DeclarationOrigin {
@@ -65,9 +64,8 @@ collect_catalog_scope = (storage: SignatureBuilder, scope: Ptr<ImportScope>, sta
 collect_catalog_exports = (storage: SignatureBuilder, scope: Ptr<ImportScope>, declaration: usize,
                            first: usize) Res<SignatureBuilder, CompileError> {
     cst = scope.caller.cst;
-    collect_selected_imports(storage, scope, declaration, cst.child(declaration, CstField.name), first) ?
-        | .Ok(updated) => collect_catalog_scope(updated, scope, next_top_level(cst, declaration))
-        | .Err(error) => Res.Err(error)
+    updated = collect_selected_imports(storage, scope, declaration, cst.child(declaration, CstField.name), first).try();
+    collect_catalog_scope(updated, scope, next_top_level(cst, declaration))
 }
 
 collect_selected_imports = (storage: SignatureBuilder, scope: Ptr<ImportScope>, declaration: usize,
@@ -85,9 +83,8 @@ continue_imports = (registered: Res<SignatureBuilder, CompileError>, scope: Ptr<
                     selected: usize, first: usize) Res<SignatureBuilder, CompileError> {
     cst = scope.caller.cst;
     next = cst.next_child(declaration, selected + CstLayout.row_width, CstField.name);
-    registered ?
-        | .Ok(updated) => collect_selected_imports(updated, scope, declaration, next, first)
-        | .Err(error) => Res.Err(error)
+    updated = registered.try();
+    collect_selected_imports(updated, scope, declaration, next, first)
 }
 
 register_import = (storage: SignatureBuilder, scope: Ptr<ImportScope>, selected: usize,
@@ -138,9 +135,8 @@ catalog_parameter_error = (imported: CompileError, checked: CompileError) Compil
 
 collect_requested_template = (storage: SignatureBuilder, header: Ptr<RecordUnit>,
                               imported: Ptr<RecordUnit>) Res<SignatureBuilder, CompileError> {
-    collect_templates(storage, header, header.file().cst.child(0, CstField.any)) ?
-        | .Ok(registered) => begin_imported_templates(registered, imported, imported.file().cst.child(0, CstField.any))
-        | .Err(error) => Res.Err(error)
+    registered = collect_templates(storage, header, header.file().cst.child(0, CstField.any)).try();
+    begin_imported_templates(registered, imported, imported.file().cst.child(0, CstField.any))
 }
 
 template_receiver_application = (unit: Ptr<RecordUnit>, parameter: usize) Res<NamedTypeApplication> {
@@ -148,7 +144,7 @@ template_receiver_application = (unit: Ptr<RecordUnit>, parameter: usize) Res<Na
     cst = file.cst;
     annotation = cst.child(parameter, CstField.type);
     outer = cst.span_at(cst.child(annotation, CstField.name));
-    (file.text.type_name_is(outer, "Ptr") || file.text.type_name_is(outer, "MutPtr")) ?
+    (file.text.type_name_is(outer, TypeSpelling.shared) || file.text.type_name_is(outer, TypeSpelling.mutable)) ?
         read_named_type_application(cst, cst.child(cst.child(annotation, CstField.arguments), CstField.any))
     read_named_type_application(cst, annotation)
 }
@@ -309,16 +305,18 @@ specialize_catalog_record = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, r
                              application: NamedTypeApplication, receiver: bool, family: usize) Res<SignatureBuilder, CompileError> {
     !requested_catalog_template(storage, unit, row, receiver, family) ? Res.Ok(storage)
     cst = unit.file().cst;
-    read_specialization_parameter(cst, cst.child(row, CstField.value)) ? .Some(parameter) =>
-        specialize_matching_family(storage, unit, row, cst.span_at(record_member_name(cst, family)), application.argument,
-                                   parameter, receiver)
+    parameter = read_specialization_parameter(cst, cst.child(row, CstField.value));
+    parameter ? .Some(bound) =>
+        specialize_matching_family(storage, unit, row, family, application.argument, bound, receiver)
     Res.Ok(storage)
 }
 
-specialize_matching_family = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize, family: Span, argument: Span,
+specialize_matching_family = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize, family: usize, argument: Span,
                              parameter: SpecializationParameter, receiver: bool) Res<SignatureBuilder, CompileError> {
-    !same_name(unit.file().text, argument, parameter.name) ? Res.Ok(storage)
-    specialize_catalog_instances(storage, unit, row, family, parameter, receiver, 0)
+    file = unit.file();
+    !same_name(file.text, argument, parameter.name) ? Res.Ok(storage)
+    name = file.cst.span_at(record_member_name(file.cst, family));
+    specialize_catalog_instances(storage, unit, row, name, parameter, receiver, 0)
 }
 
 specialize_catalog_instances = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
@@ -328,9 +326,8 @@ specialize_catalog_instances = (storage: SignatureBuilder, unit: Ptr<RecordUnit>
     record = storage.at(index);
     !(interface_record_origin(record.origin) && record.name.begin == family.begin && record.argument_type.index != 0) ?
         specialize_catalog_instances(storage, unit, row, family, parameter, receiver, index + 1)
-    instantiate_catalog_template(storage, unit, row, record, parameter, receiver) ?
-        | .Ok(updated) => specialize_catalog_instances(updated, unit, row, family, parameter, receiver, index + 1)
-        | .Err(error) => Res.Err(error)
+    updated = instantiate_catalog_template(storage, unit, row, record, parameter, receiver).try();
+    specialize_catalog_instances(updated, unit, row, family, parameter, receiver, index + 1)
 }
 
 instantiate_catalog_template = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize,
@@ -473,9 +470,8 @@ collect_imported_impls = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, 
     owner = interface_record_type(storage, imported, target);
     (owner.index == 0) ? collect_imported_impls(storage, imported, next)
     body = cst.child(row, CstField.body);
-    collect_impl_imports(storage, imported, body, cst.child(body, CstField.any), owner) ?
-        | .Ok(updated) => collect_imported_impls(updated, imported, next)
-        | .Err(error) => Res.Err(error)
+    updated = collect_impl_imports(storage, imported, body, cst.child(body, CstField.any), owner).try();
+    collect_imported_impls(updated, imported, next)
 }
 
 collect_impl_imports = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, body: usize,
@@ -487,9 +483,8 @@ collect_impl_imports = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, bo
     called = catalog_impl_is_called(storage, imported.sources, owner, name);
     !cst.is_kind(row, CstKind.impl_signature) || !called ?
         collect_impl_imports(storage, imported, body, next, owner)
-    append_impl_import(storage, imported, row, owner) ?
-        | .Ok(updated) => collect_impl_imports(updated, imported, body, next, owner)
-        | .Err(error) => Res.Err(error)
+    updated = append_impl_import(storage, imported, row, owner).try();
+    collect_impl_imports(updated, imported, body, next, owner)
 }
 
 catalog_impl_is_called = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, owner: TypeId, name: Span) bool {
@@ -524,16 +519,15 @@ collect_templates = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: us
     (row == cst.len()) ? Res.Ok(storage)
     next = cst.next_child(0, row + CstLayout.row_width, CstField.any);
     function = cst.child(row, CstField.value);
-    is_generic_header_record(header, row) && !selected_template_record(header, row, storage.specialization()) ?
-        collect_template_declaration(storage, header, row, cst.child(row, CstField.name), next)
-    !cst.is_kind(function, CstKind.function) ? collect_templates(storage, header, next)
-    register_template_function(storage, header, row, function) ?
-        | .Ok(updated) => collect_templates(updated, header, next)
-        | .Err(error) => Res.Err(error)
+    generic = is_generic_header_record(header, row) && !selected_template_record(header, row, storage.specialization());
+    !(generic || cst.is_kind(function, CstKind.function)) ? collect_templates(storage, header, next)
+    updated = register_header_template(storage, header, row, function, generic).try();
+    collect_templates(updated, header, next)
 }
 
-register_template_function = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize,
-                              function: usize) Res<SignatureBuilder, CompileError> {
+register_header_template = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize,
+                            function: usize, generic: bool) Res<SignatureBuilder, CompileError> {
+    generic ? register_template(storage, header, row, header.file().cst.child(row, CstField.name))
     requests_constructor(storage, header, function) ? collect_template(storage, header, row, function)
     register_template(storage, header, row, function)
 }
@@ -554,13 +548,6 @@ is_specialization_constructor = (storage: Ptr<SignatureBuilder>, header: Ptr<Rec
     read_named_type_application(cst, cst.child(function, CstField.result)) ? .Some(applied) =>
         same_name(file.text, applied.name, binding.record) && same_name(file.text, applied.argument, binding.parameter)
     false
-}
-
-collect_template_declaration = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize, owner: usize,
-                                next: usize) Res<SignatureBuilder, CompileError> {
-    register_template(storage, header, row, owner) ?
-        | .Ok(updated) => collect_templates(updated, header, next)
-        | .Err(error) => Res.Err(error)
 }
 
 register_template = (storage: SignatureBuilder, header: Ptr<RecordUnit>, row: usize, owner: usize) Res<SignatureBuilder, CompileError> {

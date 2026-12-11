@@ -1,4 +1,5 @@
-{CstField, CstKind, read_cst} = syntax
+{TypeCode, no_type} = primitives
+{CstField, CstKind, read_cst, type_name_is} = syntax
 
 read_type_syntax = (tree: Ptr<Cst>, node: CstNodeId) TypeSyntax {
     tree.is_kind(node, CstKind.identifier) ? TypeSyntax.Named(tree.span_at(node))
@@ -38,4 +39,30 @@ single_named_argument = (tree: Ptr<Cst>, application: TypeApplication) Res<Named
 has_single_type_argument = (tree: Ptr<Cst>, application: TypeApplication) bool {
     argument ::= application.first;
     !argument.advance_sibling(tree)
+}
+
+builtin_application_type = (source: Slice<u8>, tree: Ptr<Cst>, application: TypeApplication) TypeId {
+    !has_single_type_argument(tree, application) ? no_type()
+    name = application.name;
+    tree.is_kind(application.first, CstKind.identifier) ?
+        builtin_named_application(source, name, tree.span_at(application.first))
+    !source.type_name_is(name, TypeSpelling.result) ? no_type()
+    read_named_application_node(tree, application.first) ? .Some(inner) => optional_address_type(source, inner)
+    no_type()
+}
+
+builtin_named_application = (source: Slice<u8>, name: Span, argument: Span) TypeId {
+    byte = source.type_name_is(argument, TypeSpelling.byte);
+    byte && source.type_name_is(name, TypeSpelling.slice) ? TypeId(index: TypeCode.slice)
+    byte && source.type_name_is(name, TypeSpelling.owned) ? TypeId(index: TypeCode.owned_address)
+    !source.type_name_is(name, TypeSpelling.result) ? no_type()
+    source.type_name_is(argument, TypeSpelling.usize) ? TypeId(index: TypeCode.optional_usize)
+    source.type_name_is(argument, TypeSpelling.word) ? TypeId(index: TypeCode.optional_word)
+    no_type()
+}
+
+optional_address_type = (source: Slice<u8>, inner: NamedTypeApplication) TypeId {
+    source.type_name_is(inner.name, TypeSpelling.owned) && source.type_name_is(inner.argument, TypeSpelling.byte) ?
+        TypeId(index: TypeCode.optional_address)
+    no_type()
 }

@@ -101,7 +101,6 @@ void GenericFunctions::check_instances(const FunctionNames& functions, const Met
             BodyChecker body(instance.source, *instance.declaration, visible_functions, visible_records,
                              module_, visible_methods, visible_native, *this, &instance.types, scope);
             body.check(instance.function);
-            check_ownership(*instance.declaration, module_.functions[instance.function.index], module_);
         } catch (Diagnostic& error) {
             if (scope) error.span = instance.use;
             throw;

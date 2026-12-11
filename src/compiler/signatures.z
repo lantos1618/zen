@@ -1,7 +1,7 @@
 {DiagnosticCode, error_at} = diagnostic
 {Specialization, select_specialization} = generics
-{check_impl_pairs} = impls
-{is_record_node} = imports
+{ImplSource, check_impl_pairs} = impls
+{is_record_node, next_top_level} = imports
 {RecordUnit, SignatureRows, append_constant_group, append_signature, collect_header_constants,
  discard_signatures, is_constant_group, is_variant_declaration} = signature_entries
 {ImportPass, collect_catalog_imports, collect_requested_template} = signature_imports
@@ -10,51 +10,45 @@
 {DeclarationOrigin, RecordLayouts, SignatureBuilder, empty_signature_builder,
  lookup_signature, SignatureLookup} = signature_table
 {check_module_header, collect_methods, has_declaration, read_signature_rows} = signature_types
-{Cst, CstField, CstKind, CstLayout, child, cst_view, empty_span, is_kind, next_child, span_at} = syntax
+{Cst, CstField, CstKind, CstLayout, child, cst_view, is_kind, span_at} = syntax
 
-collect_signature = (signatures: SignatureBuilder, sources: ModuleSources, declaration: usize,
-                     rows: SignatureRows) Res<SignatureBuilder, CompileError> {
+append_local_signature = (signatures: SignatureBuilder, sources: ModuleSources,
+                          rows: SignatureRows) Res<SignatureBuilder, CompileError> {
     local = sources.local;
-    cst = local.cst;
-    name = cst.span_at(rows.name);
+    name = local.cst.span_at(rows.name);
     lookup_signature(signatures, sources, local.text, name, SignatureLookup.Unqualified()) ? .Some(_) =>
         discard_signatures(signatures, error_at(DiagnosticCode.DuplicateFunction(), name))
-    next = cst.next_child(0, declaration + CstLayout.row_width, CstField.any);
-    append_signature(signatures, cst, cst, rows, DeclarationOrigin.Implementation()) ?
-        | .Ok(table) => collect_signatures(table, sources, next)
-        | .Err(error) => Res.Err(error)
+    append_signature(signatures, local.cst, local.cst, rows, DeclarationOrigin.Implementation())
 }
 
-collect_past_ffi = (signatures: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
-    local = sources.local;
+check_ffi_declaration = (signatures: SignatureBuilder, local: ImplSource, row: usize) Res<SignatureBuilder, CompileError> {
     cst = local.cst;
     name = cst.span_at(cst.child(row, CstField.callee));
     !has_declaration(local.text, cst, local.text, name, CstKind.signature) ?
         discard_signatures(signatures, error_at(DiagnosticCode.UnknownFFIDeclaration(), name))
-    collect_signatures(signatures, sources, cst.next_child(0, row + CstLayout.row_width, CstField.any))
+    Res.Ok(signatures)
 }
 
-collect_local_constants = (storage: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
-    unit = RecordUnit(sources: sources, origin: DeclarationOrigin.Implementation());
-    next = sources.local.cst.next_child(0, row + CstLayout.row_width, CstField.any);
-    append_constant_group(storage, unit, row) ?
-        | .Ok(updated) => collect_signatures(updated, sources, next)
-        | .Err(error) => Res.Err(error)
-}
-
-collect_signatures = (table: SignatureBuilder, sources: ModuleSources, declaration: usize) Res<SignatureBuilder, CompileError> {
+collect_declaration = (table: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
     signatures ::= table;
     cst = sources.local.cst;
-    (declaration == cst.len()) ? Res.Ok(signatures)
     tree = cst_view(cst);
-    (cst.is_kind(declaration, CstKind.import_declaration) || is_record_node(tree, tree.node_at(declaration)) ||
-        is_variant_declaration(cst, declaration) || cst.is_kind(declaration, CstKind.impl)) ?
-        collect_signatures(signatures, sources, cst.next_child(0, declaration + CstLayout.row_width, CstField.any))
-    is_constant_group(cst, declaration) ? collect_local_constants(signatures, sources, declaration)
-    cst.is_kind(declaration, CstKind.ffi) ? collect_past_ffi(signatures, sources, declaration)
-    read_signature_rows(signatures, sources, declaration) ?
-        | .Ok(rows) => collect_signature(signatures, sources, declaration, rows)
+    (cst.is_kind(row, CstKind.import_declaration) || is_record_node(tree, tree.node_at(row)) ||
+        is_variant_declaration(cst, row)) ? Res.Ok(signatures)
+    cst.is_kind(row, CstKind.impl) ? collect_methods(signatures, sources, row)
+    cst.is_kind(row, CstKind.ffi) ? check_ffi_declaration(signatures, sources.local, row)
+    unit = RecordUnit(sources: sources, origin: DeclarationOrigin.Implementation());
+    is_constant_group(cst, row) ? append_constant_group(signatures, unit, row)
+    read_signature_rows(signatures, sources, row) ?
+        | .Ok(rows) => append_local_signature(signatures, sources, rows)
         | .Err(error) => discard_signatures(signatures, error)
+}
+
+collect_signatures = (storage: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
+    cst = sources.local.cst;
+    (row == cst.len()) ? Res.Ok(storage)
+    updated = collect_declaration(storage, sources, row).try();
+    collect_signatures(updated, sources, next_top_level(cst, row))
 }
 
 finish_signatures = (storage: SignatureBuilder, layouts: RecordLayouts, imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>,
@@ -74,8 +68,7 @@ collect_callable_signatures = (storage: SignatureBuilder, imported: Ptr<RecordUn
     imports = collect_catalog_imports(storage, sources, ImportPass.Functions()).try();
     groups = collect_header_constants(imports, header, header.file().cst.child(0, CstField.any)).try();
     templates = collect_requested_template(groups, header, imported).try();
-    methods = collect_methods(templates, sources, first).try();
-    collect_signatures(methods, sources, first)
+    collect_signatures(templates, sources, first)
 }
 
 discard_layouts = (layouts: RecordLayouts, error: CompileError) Res<SignatureTable, CompileError> {
@@ -101,24 +94,12 @@ load_record_layouts = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, hea
         | .Err(error) => reject_storage(storage, error)
 }
 
-load_local_declarations = (imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>, local: Ptr<RecordUnit>, first: usize,
-                           public_symbols: SignatureBuilder) Res<SignatureTable, CompileError> {
-    collect_records(local, public_symbols) ?
-        | .Ok(symbols) => load_record_instances(symbols, imported, header, local, first)
-        | .Err(error) => Res.Err(error)
-}
-
-load_record_instances = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>,
-                          local: Ptr<RecordUnit>, first: usize) Res<SignatureTable, CompileError> {
+load_layouts = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>,
+                local: Ptr<RecordUnit>, first: usize) Res<SignatureTable, CompileError> {
     with_header = collect_record_instances(storage, imported, header, CstLayout.row_width, header.file().text.len()).try();
     with_source = collect_record_instances(with_header, imported, local, CstLayout.row_width, local.file().text.len()).try();
-    load_catalog_layouts(with_source, imported, header, local, first)
-}
-
-load_catalog_layouts = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>,
-                        local: Ptr<RecordUnit>, first: usize) Res<SignatureTable, CompileError> {
+    types = collect_catalog_imports(with_source, imported.sources, ImportPass.Types()).try();
     dependencies = RecordUnit(sources: imported.sources, origin: DeclarationOrigin.InterfaceDependency());
-    types = collect_catalog_imports(storage, imported.sources, ImportPass.Types()).try();
     collected = collect_catalog_record_types(types, dependencies, 0).try();
     load_record_layouts(collected, imported, header, local, first)
 }
@@ -135,16 +116,10 @@ load_specialized_declarations = (imports: SignatureBuilder, sources: ModuleSourc
     local = RecordUnit(sources: sources, origin: DeclarationOrigin.Implementation());
     storage ::= imports;
     storage.set_specialization(binding);
-    collect_records(imported, storage) ?
-        | .Ok(symbols) => load_header_declarations(imported, header, local, first, symbols)
-        | .Err(error) => Res.Err(error)
-}
-
-load_header_declarations = (imported: Ptr<RecordUnit>, header: Ptr<RecordUnit>, local: Ptr<RecordUnit>, first: usize,
-                             symbols: SignatureBuilder) Res<SignatureTable, CompileError> {
-    collect_records(header, symbols) ?
-        | .Ok(updated) => load_local_declarations(imported, header, local, first, updated)
-        | .Err(error) => Res.Err(error)
+    catalog = collect_records(imported, storage).try();
+    public = collect_records(header, catalog).try();
+    complete = collect_records(local, public).try();
+    load_layouts(complete, imported, header, local, first)
 }
 
 load_signatures = (sources: ModuleSources, first: usize) Res<SignatureTable, CompileError> {

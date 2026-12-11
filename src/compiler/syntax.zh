@@ -45,7 +45,9 @@ CstList.impl({
 CstLayout* = {
     | row_width: usize = 12
     | row_field_offset: usize = 1
+    | row_parent_offset: usize = 2
     | row_span_offset: usize = 4
+    | source_offset_width: usize = 4
     | span_width: usize = 8
 }
 
@@ -92,7 +94,9 @@ CstField* = {
 
 CstKind* = {
     | declaration: u8 = 1
+    | declaration_name: u8 = 2
     | function: u8 = 3
+    | parameters: u8 = 4
     | parameter: u8 = 5
     | block: u8 = 6
     | binary: u8 = 7
@@ -102,6 +106,7 @@ CstKind* = {
     | bit_and: u8 = 11
     | assignment: u8 = 12
     | immutable_parameter: u8 = 13
+    | export_marker: u8 = 14
     | let_statement: u8 = 15
     | mutable_marker: u8 = 16
     | return_guard: u8 = 17

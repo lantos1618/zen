@@ -75,19 +75,30 @@ std::variant<std::string, Diagnostic> make_header(const Ast& ast, const CheckedM
         });
         declarations << ") " << result;
     };
+    const auto write_function = [&](const Function& function, const CheckedFunction& checked) {
+        declarations << export_signature;
+        write_signature(function.parameters, [&](std::size_t index) {
+            return type_text(function.parameters[index].annotation, checked.parameters[index]);
+        }, type_text(*function.return_annotation, checked.result_type));
+    };
+    const auto write_record_fields = [&](const RecordDecl& record, auto field_type) {
+        declarations << "{ ";
+        writer_text::write_comma_list(declarations, record.fields.size(), [&](std::size_t index) {
+            const auto& field = record.fields[index];
+            declarations << source_text(ast.source, field.name);
+            if (field.exported) declarations << '*';
+            declarations << (field.writable ? mutable_field_separator : type_separator) << field_type(field.annotation, index);
+        });
+        declarations << " }\n\n";
+    };
     for (std::size_t i = 0; i < ast.records.size(); ++i) {
         const auto& record = ast.records[i];
         if (!record.exported) continue;
         const auto& checked = module.records[first_record + i];
-        declarations << checked.name << export_assignment << "{ ";
-        writer_text::write_comma_list(declarations, record.fields.size(), [&](std::size_t index) {
-            const auto& field = checked.fields[index];
-            declarations << field.name;
-            if (field.exported) declarations << '*';
-            declarations << (field.writable ? mutable_field_separator : type_separator)
-                         << type_text(record.fields[index].annotation, field.type);
+        declarations << checked.name << export_assignment;
+        write_record_fields(record, [&](TypeSyntaxId annotation, std::size_t index) {
+            return type_text(annotation, checked.fields[index].type);
         });
-        declarations << " }\n\n";
     }
     for (auto i = module.first_local_template; i < module.templates.size(); ++i) {
         const auto& generic = module.templates[i];
@@ -117,16 +128,11 @@ std::variant<std::string, Diagnostic> make_header(const Ast& ast, const CheckedM
             declarations << source_text(ast.source, parameter.name);
             if (parameter.trait) declarations << type_separator << source_text(ast.source, *parameter.trait);
         });
-        declarations << "> = { ";
-        writer_text::write_comma_list(declarations, record.fields.size(), [&](std::size_t index) {
-            const auto& field = record.fields[index];
-            field_dependencies(field_dependencies, field.annotation);
-            declarations << source_text(ast.source, field.name);
-            if (field.exported) declarations << '*';
-            declarations << (field.writable ? mutable_field_separator : type_separator)
-                         << source_text(ast.source, ast.type_syntax.at(field.annotation.index).span);
+        declarations << "> = ";
+        write_record_fields(record, [&](TypeSyntaxId annotation, std::size_t) {
+            field_dependencies(field_dependencies, annotation);
+            return source_text(ast.source, ast.type_syntax.at(annotation.index).span);
         });
-        declarations << " }\n\n";
     }
     const auto trait_type_text = [&](TypeSyntaxId id, const TraitType& type) {
         if (const auto* value = std::get_if<ValueType>(&type)) return type_text(id, *value);
@@ -182,11 +188,8 @@ std::variant<std::string, Diagnostic> make_header(const Ast& ast, const CheckedM
         }
         const auto& checked = module.functions[function_index++];
         if (!function.exported || function.derived_name) continue;
-        declarations << checked.name << export_signature;
-        write_signature(function.parameters, [&](std::size_t index) {
-            const auto& parameter = function.parameters[index];
-            return type_text(parameter.annotation, checked.parameters[index]);
-        }, type_text(*function.return_annotation, checked.result_type));
+        declarations << checked.name;
+        write_function(function, checked);
         declarations << '\n';
     }
     for (const auto& impl : ast.implementations) {
@@ -194,15 +197,14 @@ std::variant<std::string, Diagnostic> make_header(const Ast& ast, const CheckedM
         const auto type = module.find_record(owner).value();
         if (type.index < first_record) continue;
         const auto& definition = module.records.at(type.index);
-        const auto find_method = [&](const MethodBinding& binding) {
-            const auto name = source_text(ast.source, binding.method);
-            return std::find_if(definition.methods.begin(), definition.methods.end(), [&](const RecordMethod& method) {
-                return method.exported && method.name == name;
-            });
-        };
-        std::vector<const MethodBinding*> public_methods;
+        struct ExportedMethod { const MethodBinding* binding; FunctionId function; };
+        std::vector<ExportedMethod> public_methods;
         for (const auto& binding : impl.methods) {
-            if (find_method(binding) != definition.methods.end()) public_methods.push_back(&binding);
+            const auto name = source_text(ast.source, binding.method);
+            const auto method = std::find_if(definition.methods.begin(), definition.methods.end(), [&](const RecordMethod& entry) {
+                return entry.exported && entry.name == name;
+            });
+            if (method != definition.methods.end()) public_methods.push_back({&binding, method->function});
         }
         if (impl.trait ? public_methods.size() != impl.methods.size() : public_methods.empty()) continue;
         declarations << '\n' << owner << ".impl(";
@@ -214,18 +216,15 @@ std::variant<std::string, Diagnostic> make_header(const Ast& ast, const CheckedM
         }
         declarations << "{ ";
         writer_text::write_comma_list(declarations, public_methods.size(), [&](std::size_t index) {
-            const auto& binding = *public_methods[index];
+            const auto& [source, function] = public_methods[index];
+            const auto& binding = *source;
             declarations << source_text(ast.source, binding.method);
             if (const auto* alias = std::get_if<Span>(&binding.target)) {
                 declarations << writer_text::assignment << source_text(ast.source, *alias);
                 return;
             }
-            const auto& function = ast.functions.at(std::get<std::size_t>(binding.target));
-            const auto& checked = module.functions.at(find_method(binding)->function.index);
-            declarations << export_signature;
-            write_signature(function.parameters, [&](std::size_t i) {
-                return type_text(function.parameters[i].annotation, checked.parameters[i]);
-            }, type_text(*function.return_annotation, checked.result_type));
+            const auto& declaration = ast.functions.at(std::get<std::size_t>(binding.target));
+            write_function(declaration, module.functions.at(function.index));
         });
         declarations << " })\n";
     }

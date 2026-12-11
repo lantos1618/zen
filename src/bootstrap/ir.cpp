@@ -166,11 +166,7 @@ IrModule::Function IrModule::Function::lower(const CheckedFunction& fn, const Ch
             [&](const TaggedValue& value) {
                 std::optional<Value> payload;
                 if (value.payload) payload = self(self, *value.payload, steps);
-                return emit(MakeTagged{payload, value.case_index.value_or(payload ? 0u : 1u)});
-            },
-            [&](ResultValue value) {
-                const auto payload = self(self, value.value, steps);
-                return emit(MakeTagged{payload, result_case_index(value.tag)});
+                return emit(MakeTagged{payload, value.case_index});
             },
             [&](TryResult attempt) -> Value {
                 const auto subject = self(self, attempt.operand, steps);
@@ -237,44 +233,33 @@ IrModule::Function IrModule::Function::lower(const CheckedFunction& fn, const Ch
                 return emit(Binary{BinaryOp::Equal, operand, Constant{ScalarType::Bool, 0}, ScalarType::Bool});
             },
             [&](const MatchExpr& match) -> Value {
-                const auto condition = self(self, match.subject, steps);
-                const Reg dest{ir.register_count++};
-                Choice choice{condition, {}, {}};
-                choice.when_true.result = self(self, match.when_true, choice.when_true.body);
-                choice.when_false.result = self(self, match.when_false, choice.when_false.body);
-                steps.push_back({Instruction{dest, expr.type, Select{ir.choices.size()}}});
-                ir.choices.push_back(std::move(choice));
-                return dest;
-            },
-            [&](const TaggedMatch& match) -> Value {
                 const auto subject = self(self, match.subject, steps);
-                if (match.arms.empty()) return self(self, match.fallback->value, steps);
                 const auto& subject_type = fn.expressions.at(match.subject).type;
-                const auto lower_arm = [&](const TaggedMatchArm& arm, Region& region) {
+                const auto lower_arm = [&](const MatchArm& arm, Region& region) -> std::optional<TaggedBinding> {
+                    const auto binding = arm.pattern ? lower_binding(*arm.pattern) : std::nullopt;
                     region.result = self(self, arm.value, region.body);
-                    if (arm.pattern.binding) locals.at(*arm.pattern.binding).reset();
+                    if (arm.pattern && arm.pattern->binding) locals.at(*arm.pattern->binding).reset();
+                    return binding;
                 };
                 const auto lower_case = [&](const auto& next, std::size_t index, Steps& into) -> Value {
                     const auto& arm = match.arms.at(index);
-                    TaggedCondition condition{subject, subject_type, lower_binding(arm.pattern), std::nullopt,
-                                              arm.pattern.case_index, std::nullopt};
-                    Choice choice{condition, {}, {}};
-                    lower_arm(arm, choice.when_true);
-                    if (match.fallback && index + 1 == match.arms.size()) {
-                        choice.when_false.result = self(self, match.fallback->value, choice.when_false.body);
-                    } else if (!match.fallback && index + 2 == match.arms.size()) {
+                    Choice choice{subject, {}, {}};
+                    const auto first = lower_arm(arm, choice.when_true);
+                    std::optional<TaggedBinding> second;
+                    std::optional<std::uint32_t> second_case;
+                    if (index + 2 == match.arms.size()) {
                         const auto& last = match.arms.back();
-                        condition.second = lower_binding(last.pattern);
-                        condition.second_case = last.pattern.case_index;
-                        choice.condition = condition;
-                        lower_arm(last, choice.when_false);
+                        second = lower_arm(last, choice.when_false);
+                        if (last.pattern) second_case = last.pattern->case_index;
                     } else {
                         choice.when_false.result = next(next, index + 1, choice.when_false.body);
                     }
-                    const Reg dest{ir.register_count++};
-                    into.push_back({Instruction{dest, expr.type, Select{ir.choices.size()}}});
+                    if (match.kind == MatchKind::Tagged) {
+                        choice.condition = TaggedCondition{subject, subject_type, first, second, arm.pattern->case_index, second_case};
+                    }
+                    const auto choice_index = ir.choices.size();
                     ir.choices.push_back(std::move(choice));
-                    return dest;
+                    return ir.emit_value(into, expr.type, Select{choice_index});
                 };
                 return lower_case(lower_case, 0, steps);
             },
@@ -341,15 +326,16 @@ IrModule::Function IrModule::Function::lower(const CheckedFunction& fn, const Ch
             std::visit(Overloaded{
                 [&](ExprId id) { locals.at(id) = lower_expr(lower_expr, id, steps); },
                 [&](const CheckedLet& let) { locals.at(let.value) = lower_expr(lower_expr, let.value, steps); },
-                [&](const CheckedLocalDecl& decl) {
-                    const auto value = lower_local_value(decl.value, decl.type, steps);
-                    const Reg reg{ir.register_count++};
-                    steps.push_back({Instruction{reg, decl.type, InitLocal{value}}});
-                    mutable_locals.at(decl.local.index) = reg;
-                },
                 [&](const CheckedAssignment& assignment) {
                     const auto value = lower_local_value(assignment.value, assignment.type, steps);
-                    steps.push_back({SetLocal{mutable_locals.at(assignment.local.index).value(), value}});
+                    auto& slot = mutable_locals.at(assignment.local.index);
+                    if (assignment.initializes) {
+                        const Reg reg{ir.register_count++};
+                        steps.push_back({Instruction{reg, assignment.type, InitLocal{value}}});
+                        slot = reg;
+                    } else {
+                        steps.push_back({SetLocal{slot.value(), value}});
+                    }
                 },
                 [&](ReturnGuard guard) {
                     const auto condition = lower_expr(lower_expr, guard.condition, steps);

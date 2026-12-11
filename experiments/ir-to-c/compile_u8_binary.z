@@ -37,24 +37,68 @@ u32_at = (cst: Slice<u8>, offset: usize) usize {
         (cst[offset + 2].as_usize() << 16) | (cst[offset + 3].as_usize() << 24)
 }
 
-row_width = () usize { 12 }
+CstLayout = {
+    | row_width: usize = 12
+    | row_field_offset: usize = 1
+    | row_parent_offset: usize = 2
+    | row_span_offset: usize = 4
+    | source_offset_width: usize = 4
+}
+
+CstKind = {
+    | declaration: u8 = 1
+    | declaration_name: u8 = 2
+    | function: u8 = 3
+    | parameters: u8 = 4
+    | parameter: u8 = 5
+    | block: u8 = 6
+    | binary: u8 = 7
+    | parenthesized: u8 = 8
+    | identifier: u8 = 9
+    | number: u8 = 10
+    | assignment: u8 = 12
+    | immutable_parameter: u8 = 13
+    | export_marker: u8 = 14
+    | let_statement: u8 = 15
+    | return_guard: u8 = 17
+    | boolean: u8 = 18
+}
+
+CstField = {
+    | name: u16 = 1
+    | value: u16 = 2
+    | parameters: u16 = 3
+    | type: u16 = 4
+    | result: u16 = 5
+    | body: u16 = 6
+    | left: u16 = 7
+    | operator: u16 = 8
+    | right: u16 = 9
+    | export_marker: u16 = 10
+    | mutability: u16 = 11
+    | type_parameters: u16 = 12
+    | target: u16 = 13
+    | condition: u16 = 14
+    | pattern: u16 = 15
+}
 any_field = () u16 { 256 }
 
 // Returns size when no child matches.
 next_child = (cst: Slice<u8>, size: usize, parent: usize, start: usize, role: u16) usize {
-    width = row_width();
+    width = CstLayout.row_width;
     row ::= start;
     while(row + width - 1 < size, {
-        row_parent = cst[row + 2].as_usize() | (cst[row + 3].as_usize() << 8);
-        (row_parent * width == parent && (role == any_field() || cst[row + 1].as_u16() == role)) ? row
+        parent_offset = row + CstLayout.row_parent_offset;
+        row_parent = cst[parent_offset].as_usize() | (cst[parent_offset + 1].as_usize() << 8);
+        (row_parent * width == parent && (role == any_field() || cst[row + CstLayout.row_field_offset].as_u16() == role)) ? row
         row = row + width;
     });
     size
 }
 
 only_child = (cst: Slice<u8>, size: usize, parent: usize, role: u16) usize {
-    first = next_child(cst, size, parent, parent + row_width(), role);
-    (next_child(cst, size, parent, first + row_width(), role) == size) ? first
+    first = next_child(cst, size, parent, parent + CstLayout.row_width, role);
+    (next_child(cst, size, parent, first + CstLayout.row_width, role) == size) ? first
     size
 }
 
@@ -64,7 +108,8 @@ is_kind = (cst: Slice<u8>, size: usize, row: usize, kind: u8) bool {
 }
 
 node_span = (cst: Slice<u8>, row: usize) Span {
-    Span(begin: u32_at(cst, row + 4), end: u32_at(cst, row + 8))
+    begin = row + CstLayout.row_span_offset;
+    Span(begin: u32_at(cst, begin), end: u32_at(cst, begin + CstLayout.source_offset_width))
 }
 
 empty_span = () Span { Span(begin: 0, end: 0) }
@@ -79,11 +124,11 @@ empty_binding = () BindingAst {
 }
 
 read_parameter = (cst: Slice<u8>, size: usize, row: usize) ParameterAst {
-    name = only_child(cst, size, row, 1);
-    mode = only_child(cst, size, row, 11);
-    annotation = only_child(cst, size, row, 4);
-    valid = is_kind(cst, size, row, 5) && is_kind(cst, size, name, 9) &&
-        is_kind(cst, size, mode, 13) && is_kind(cst, size, annotation, 9);
+    name = only_child(cst, size, row, CstField.name);
+    mode = only_child(cst, size, row, CstField.mutability);
+    annotation = only_child(cst, size, row, CstField.type);
+    valid = is_kind(cst, size, row, CstKind.parameter) && is_kind(cst, size, name, CstKind.identifier) &&
+        is_kind(cst, size, mode, CstKind.immutable_parameter) && is_kind(cst, size, annotation, CstKind.identifier);
     empty = empty_span();
     !valid ? ParameterAst(name: empty, annotation: empty)
     ParameterAst(name: node_span(cst, name), annotation: node_span(cst, annotation))
@@ -91,7 +136,7 @@ read_parameter = (cst: Slice<u8>, size: usize, row: usize) ParameterAst {
 
 unparen = (cst: Slice<u8>, size: usize, row: usize) usize {
     node :: usize = row;
-    while(is_kind(cst, size, node, 8), {
+    while(is_kind(cst, size, node, CstKind.parenthesized), {
         node = only_child(cst, size, node, any_field());
     });
     node
@@ -99,24 +144,24 @@ unparen = (cst: Slice<u8>, size: usize, row: usize) usize {
 
 read_binary = (cst: Slice<u8>, size: usize, row: usize) BinaryExprAst {
     binary = unparen(cst, size, row);
-    !is_kind(cst, size, binary, 7) ? empty_binary()
-    left = unparen(cst, size, only_child(cst, size, binary, 7));
-    op = only_child(cst, size, binary, 8);
-    right = unparen(cst, size, only_child(cst, size, binary, 9));
-    literal = is_kind(cst, size, right, 10);
-    (!is_kind(cst, size, left, 9) || op == size || !(literal || is_kind(cst, size, right, 9))) ?
+    !is_kind(cst, size, binary, CstKind.binary) ? empty_binary()
+    left = unparen(cst, size, only_child(cst, size, binary, CstField.left));
+    op = only_child(cst, size, binary, CstField.operator);
+    right = unparen(cst, size, only_child(cst, size, binary, CstField.right));
+    literal = is_kind(cst, size, right, CstKind.number);
+    (!is_kind(cst, size, left, CstKind.identifier) || op == size || !(literal || is_kind(cst, size, right, CstKind.identifier))) ?
         empty_binary()
     BinaryExprAst(left: node_span(cst, left), op: node_span(cst, op),
                   right: node_span(cst, right), right_is_literal: literal)
 }
 
 read_binding = (cst: Slice<u8>, size: usize, row: usize) BindingAst {
-    !is_kind(cst, size, row, 15) ? empty_binding()
-    target = only_child(cst, size, row, 13);
-    op = only_child(cst, size, row, 8);
-    (!is_kind(cst, size, target, 9) || !is_kind(cst, size, op, 12) ||
-        next_child(cst, size, row, target + row_width(), any_field()) != op) ? empty_binding()
-    initializer = read_binary(cst, size, only_child(cst, size, row, 2));
+    !is_kind(cst, size, row, CstKind.let_statement) ? empty_binding()
+    target = only_child(cst, size, row, CstField.target);
+    op = only_child(cst, size, row, CstField.operator);
+    (!is_kind(cst, size, target, CstKind.identifier) || !is_kind(cst, size, op, CstKind.assignment) ||
+        next_child(cst, size, row, target + CstLayout.row_width, any_field()) != op) ? empty_binding()
+    initializer = read_binary(cst, size, only_child(cst, size, row, CstField.value));
     (initializer.op.end == 0) ? empty_binding()
     BindingAst(name: node_span(cst, target), initializer: initializer)
 }
@@ -125,51 +170,42 @@ build_function = (cst: Slice<u8>, used: usize) AstResult {
     size = (cst.len() < used) ?
         | true => 0
         | false => used;
-    name_field = 1;
-    value_field = 2;
-    parameter_field = 3;
-    type_field = 4;
-    return_field = 5;
-    body_field = 6;
-    operator_field = 8;
-    export_field = 10;
-    type_parameters_field = 12;
 
     decl = only_child(cst, size, 0, any_field());
-    decl_name = only_child(cst, size, decl, name_field);
-    name = only_child(cst, size, decl_name, name_field);
-    exported = only_child(cst, size, decl_name, export_field);
-    assignment = only_child(cst, size, decl, operator_field);
-    function = only_child(cst, size, decl, value_field);
-    parameters = only_child(cst, size, function, parameter_field);
-    first_row = next_child(cst, size, parameters, parameters + row_width(), any_field());
-    second_row = next_child(cst, size, parameters, first_row + row_width(), any_field());
+    decl_name = only_child(cst, size, decl, CstField.name);
+    name = only_child(cst, size, decl_name, CstField.name);
+    exported = only_child(cst, size, decl_name, CstField.export_marker);
+    assignment = only_child(cst, size, decl, CstField.operator);
+    function = only_child(cst, size, decl, CstField.value);
+    parameters = only_child(cst, size, function, CstField.parameters);
+    first_row = next_child(cst, size, parameters, parameters + CstLayout.row_width, any_field());
+    second_row = next_child(cst, size, parameters, first_row + CstLayout.row_width, any_field());
     first = read_parameter(cst, size, first_row);
     second = read_parameter(cst, size, second_row);
-    return_type = only_child(cst, size, function, return_field);
-    body = only_child(cst, size, function, body_field);
-    tail_row = only_child(cst, size, body, value_field);
-    head = next_child(cst, size, body, body + row_width(), any_field());
+    return_type = only_child(cst, size, function, CstField.result);
+    body = only_child(cst, size, function, CstField.body);
+    tail_row = only_child(cst, size, body, CstField.value);
+    head = next_child(cst, size, body, body + CstLayout.row_width, any_field());
     tail = read_binary(cst, size, tail_row);
 
-    plain_declaration = both(only_child(cst, size, decl, type_field) == size,
-                             both(only_child(cst, size, decl_name, type_parameters_field) == size,
-                                  only_child(cst, size, function, type_parameters_field) == size));
-    declaration_ok = both(plain_declaration, both(is_kind(cst, size, decl, 1),
-                                                  is_kind(cst, size, decl_name, 2)));
-    signature_ok = both(is_kind(cst, size, assignment, 12), is_kind(cst, size, function, 3));
-    parameter_ok = is_kind(cst, size, parameters, 4) && first.name.end != 0 &&
+    plain_declaration = both(only_child(cst, size, decl, CstField.type) == size,
+                             both(only_child(cst, size, decl_name, CstField.type_parameters) == size,
+                                  only_child(cst, size, function, CstField.type_parameters) == size));
+    declaration_ok = both(plain_declaration, both(is_kind(cst, size, decl, CstKind.declaration),
+                                                  is_kind(cst, size, decl_name, CstKind.declaration_name)));
+    signature_ok = both(is_kind(cst, size, assignment, CstKind.assignment), is_kind(cst, size, function, CstKind.function));
+    parameter_ok = is_kind(cst, size, parameters, CstKind.parameters) && first.name.end != 0 &&
         (second_row == size || second.name.end != 0) &&
-        next_child(cst, size, parameters, second_row + row_width(), any_field()) == size;
-    annotations_ok = is_kind(cst, size, return_type, 9);
-    names_ok = is_kind(cst, size, name, 9);
-    body_ok = is_kind(cst, size, body, 6) && tail.op.end != 0;
+        next_child(cst, size, parameters, second_row + CstLayout.row_width, any_field()) == size;
+    annotations_ok = is_kind(cst, size, return_type, CstKind.identifier);
+    names_ok = is_kind(cst, size, name, CstKind.identifier);
+    body_ok = is_kind(cst, size, body, CstKind.block) && tail.op.end != 0;
     valid = declaration_ok && signature_ok && parameter_ok && annotations_ok && names_ok && body_ok;
     !valid ? AstResult.Invalid()
     AstResult.Built(BinaryFunctionAst(
         name_begin: u32_at(cst, name + 4),
         name_end: u32_at(cst, name + 8),
-        exported: is_kind(cst, size, exported, 14),
+        exported: is_kind(cst, size, exported, CstKind.export_marker),
         first: first,
         second: second,
         return_type_begin: u32_at(cst, return_type + 4),
@@ -363,7 +399,7 @@ check_next = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctio
               scope: Scope, row: usize, instructions: InstructionList) Res<U8Function, CompileDiagnostic> {
     next_scope = Scope(first: scope.first, second: scope.second, parameter_count: scope.parameter_count,
                        instructions: instructions);
-    next = next_child(cst, size, ast.body_row, row + row_width(), any_field());
+    next = next_child(cst, size, ast.body_row, row + CstLayout.row_width, any_field());
     check_body(source, cst, size, ast, next_scope, next)
 }
 
@@ -397,7 +433,7 @@ boolean_constant = (value: bool) usize {
 finish_guard_binary = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
                        scope: Scope, row: usize, condition: U8Binary, result: U8Binary) Res<U8Function, CompileDiagnostic> {
     returns_bool = spelling_is(source, ast.return_type_begin, ast.return_type_end, "bool");
-    span = node_span(cst, unparen(cst, size, only_child(cst, size, row, 2)));
+    span = node_span(cst, unparen(cst, size, only_child(cst, size, row, CstField.value)));
     (returns_bool != result.returns_bool) ? Res.Err(CompileDiagnostic(code: 2, begin: span.begin, end: span.end))
     value = GuardValue(is_binary: true, literal: 0, binary: result);
     emit_guard(source, cst, size, ast, scope, row, condition, value)
@@ -417,17 +453,17 @@ literal_guard_value = (condition: U8Binary, value: usize) GuardValue {
 
 check_guard_value = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
                      scope: Scope, row: usize, condition: U8Binary) Res<U8Function, CompileDiagnostic> {
-    condition_span = node_span(cst, only_child(cst, size, row, 14));
+    condition_span = node_span(cst, only_child(cst, size, row, CstField.condition));
     !condition.returns_bool ?
         Res.Err(CompileDiagnostic(code: 2, begin: condition_span.begin, end: condition_span.end))
-    value_row = unparen(cst, size, only_child(cst, size, row, 2));
+    value_row = unparen(cst, size, only_child(cst, size, row, CstField.value));
     span = node_span(cst, row);
     (value_row == size) ? Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
     value = node_span(cst, value_row);
     binary = read_binary(cst, size, value_row);
     (binary.op.end != 0) ? check_guard_binary(source, cst, size, ast, scope, row, condition, binary)
-    boolean = is_kind(cst, size, value_row, 18);
-    !(boolean || is_kind(cst, size, value_row, 10)) ?
+    boolean = is_kind(cst, size, value_row, CstKind.boolean);
+    !(boolean || is_kind(cst, size, value_row, CstKind.number)) ?
         Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
     result_is_bool = spelling_is(source, ast.return_type_begin, ast.return_type_end, "bool");
     (result_is_bool != boolean) ? Res.Err(CompileDiagnostic(code: 2, begin: value.begin, end: value.end))
@@ -441,8 +477,8 @@ check_guard_value = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: Binary
 check_guard = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctionAst,
                scope: Scope, row: usize) Res<U8Function, CompileDiagnostic> {
     span = node_span(cst, row);
-    condition = read_binary(cst, size, only_child(cst, size, row, 14));
-    (condition.op.end == 0 || only_child(cst, size, row, 15) != size) ?
+    condition = read_binary(cst, size, only_child(cst, size, row, CstField.condition));
+    (condition.op.end == 0 || only_child(cst, size, row, CstField.pattern) != size) ?
         Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))
     check_binary(source, scope, condition) ?
         | .Ok(checked) => check_guard_value(source, cst, size, ast, scope, row, checked)
@@ -453,7 +489,7 @@ check_body = (source: Slice<u8>, cst: Slice<u8>, size: usize, ast: BinaryFunctio
               scope: Scope, row: usize) Res<U8Function, CompileDiagnostic> {
     (row == ast.tail_row) ? check_tail(source, ast, scope)
     (row == size) ? Res.Err(CompileDiagnostic(code: 1, begin: ast.body_begin, end: ast.body_end))
-    is_kind(cst, size, row, 17) ? check_guard(source, cst, size, ast, scope, row)
+    is_kind(cst, size, row, CstKind.return_guard) ? check_guard(source, cst, size, ast, scope, row)
     binding = read_binding(cst, size, row);
     span = node_span(cst, row);
     (binding.name.end == 0) ? Res.Err(CompileDiagnostic(code: 1, begin: span.begin, end: span.end))

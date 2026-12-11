@@ -1,6 +1,7 @@
 #pragma once
 
 #include "diagnostic.hpp"
+#include "primitives.hpp"
 
 #include <tree_sitter/api.h>
 
@@ -23,23 +24,6 @@ struct NumberLiteral { Span magnitude; bool negative; };
 struct StringLiteral {};
 struct BooleanLiteral { bool value; };
 struct UnitValue {};
-enum class BinaryOp { And, Or, ShiftLeft, Equal, NotEqual, LessThan, Add, Subtract, Multiply, Divide, Remainder };
-constexpr bool is_equality(BinaryOp op) {
-    return op == BinaryOp::Equal || op == BinaryOp::NotEqual;
-}
-
-constexpr bool is_overflow_checked(BinaryOp op) {
-    return op == BinaryOp::Add || op == BinaryOp::Subtract || op == BinaryOp::Multiply;
-}
-
-constexpr bool is_division(BinaryOp op) {
-    return op == BinaryOp::Divide || op == BinaryOp::Remainder;
-}
-
-constexpr bool accepts_float(BinaryOp op) {
-    return is_equality(op) || is_overflow_checked(op) || op == BinaryOp::Divide || op == BinaryOp::LessThan;
-}
-
 struct BinaryExpr { BinaryOp op; ExprId left; ExprId right; bool propagates = false; };
 struct Negate { ExprId operand; };
 struct LogicalExpr { ExprId left; ExprId right; bool short_circuit_value; bool propagates = false; };
@@ -48,9 +32,10 @@ struct MethodCall { ExprId receiver; Span name; ArgumentRange arguments; };
 struct FieldExpr { ExprId receiver; Span name; };
 struct CallExpr { Span callee; ArgumentRange arguments; };
 struct QualifiedCall { Span owner; Span member; ArgumentRange arguments; };
-struct OptionalValue { std::optional<ExprId> value; };
 enum class ResultCase : std::uint32_t { Ok = 0, Err = 1 };
-struct ResultValue { ExprId value; ResultCase tag; };
+enum class OptionalCase : std::uint32_t { Some = 0, None = 1 };
+enum class TaggedFamily { Optional, Result, Variant };
+struct TaggedValue { std::optional<ExprId> payload; std::uint32_t case_index; TaggedFamily family; };
 struct TryResult { ExprId operand; };
 struct MatchPayload { ExprId subject; ExprId scope_end; Span tag; };
 struct TaggedArm {
@@ -59,19 +44,20 @@ struct TaggedArm {
     std::uint32_t case_index = 0;
     bool ignores_payload = false;
 };
+enum class MatchKind { Boolean, Tagged };
+enum class BooleanCase : std::uint32_t { True, False };
+struct MatchArm {
+    ExprId value;
+    std::optional<TaggedArm> pattern;
+    Span span;
+};
 struct MatchExpr {
     ExprId subject;
-    ExprId when_true;
-    ExprId when_false;
+    std::vector<MatchArm> arms;
+    MatchKind kind = MatchKind::Boolean;
     bool propagates = false;
-};
-struct TaggedMatchArm { TaggedArm pattern; ExprId value; };
-struct TaggedFallback { Span pattern; ExprId value; };
-struct TaggedMatch {
-    ExprId subject;
-    std::vector<TaggedMatchArm> arms;
-    std::optional<TaggedFallback> fallback;
-    bool propagates = false;
+
+    bool has_fallback() const { return !arms.empty() && !arms.back().pattern; }
 };
 struct GenericCallExpr { std::uint32_t index; };
 struct IndexExpr { ExprId array; ExprId index; };
@@ -86,8 +72,8 @@ struct GenericCall {
 struct Expr {
     Span span;
     std::variant<NameExpr, NumberLiteral, StringLiteral, BooleanLiteral, UnitValue, BinaryExpr, Negate, LogicalExpr, LogicalNot,
-                 MethodCall, FieldExpr, CallExpr, QualifiedCall, OptionalValue, ResultValue, TryResult, MatchPayload,
-                 MatchExpr, TaggedMatch, GenericCallExpr, IndexExpr> node;
+                 MethodCall, FieldExpr, CallExpr, QualifiedCall, TaggedValue, TryResult, MatchPayload,
+                 MatchExpr, GenericCallExpr, IndexExpr> node;
 };
 
 struct NamedType {};
@@ -155,8 +141,7 @@ struct NativeDecl {
 };
 struct ImportDecl { Span module; std::vector<Span> names; };
 
-struct LetStmt { Span name; ExprId value; };
-struct MutableLetStmt { Span name; ExprId value; std::optional<TypeSyntaxId> annotation; };
+struct LetStmt { Span name; ExprId value; bool writable; std::optional<TypeSyntaxId> annotation; };
 struct ExprStmt { ExprId value; };
 struct ReturnGuard { ExprId condition; ExprId value; std::optional<TaggedArm> pattern; };
 
@@ -171,7 +156,7 @@ struct LoopStmt { ExprId condition; Block body; };
 
 struct Stmt {
     Span span;
-    std::variant<LetStmt, MutableLetStmt, ExprStmt, ReturnGuard, LoopStmt> node;
+    std::variant<LetStmt, ExprStmt, ReturnGuard, LoopStmt> node;
 };
 
 struct Function {
@@ -213,12 +198,9 @@ enum class SourceKind { Implementation, Interface };
 
 [[nodiscard]] std::string decode_string_literal(std::string_view source, Span literal);
 
-// Keep the Tree-sitter tree alive until this returns. The AST owns the source on success.
-[[nodiscard]] std::variant<Ast, Diagnostic> read_ast(std::string&& source, TSNode root, SourceKind kind);
-
-// Both roots use byte offsets in the same source buffer.
-[[nodiscard]] std::variant<Ast, Diagnostic> read_module_ast(
-    std::string&& source, TSNode implementation, TSNode interface);
+// Both trees use byte offsets in the same source buffer. The AST owns the source on success.
+[[nodiscard]] std::variant<Ast, Diagnostic> read_ast(
+    std::string&& source, TSNode root, SourceKind kind, TSNode contract = {});
 
 // Token views borrow the source. Sorting declarations makes interface comparison order-independent.
 using InterfaceDeclarations = std::vector<std::vector<std::string_view>>;

@@ -148,7 +148,8 @@ CstList.impl({
 })
 
 parent_at = (cst: Slice<u8>, row: usize) usize {
-    parent = cst[row + 2].as_usize() | (cst[row + 3].as_usize() << 8);
+    offset = row + CstLayout.row_parent_offset;
+    parent = cst[offset].as_usize() | (cst[offset + 1].as_usize() << 8);
     parent * CstLayout.row_width
 }
 
@@ -158,7 +159,7 @@ offset_at = (cst: Slice<u8>, at: usize) usize {
 }
 
 read_span = (bytes: Slice<u8>, offset: usize) Span {
-    Span(begin: offset_at(bytes, offset), end: offset_at(bytes, offset + 4))
+    Span(begin: offset_at(bytes, offset), end: offset_at(bytes, offset + CstLayout.source_offset_width))
 }
 
 span_at = (cst: Slice<u8>, row: usize) Span {

@@ -52,6 +52,17 @@ The bootstrap supports fixed-width integers, pointer-width integers, and `f32` a
 
 Omit `-o` to write to stdout. The C backend prefixes names with `zen_`, so the example exports `zen_tag_flags` with signature `uint8_t zen_tag_flags(uint8_t)`. [`std/bytes.z`](../std/bytes.z) provides checked big- and little-endian `u16` reads.
 
+The Zen-built compiler can print the verified IR it uses for C emission.
+
+```sh
+./dev/vm shell make build/zen-compiler
+./dev/vm shell ./build/zen-compiler --emit=ir tests/bootstrap/zen_control_flow.z
+```
+
+Start at `entry` and follow the `s` labels for control flow. The `values` section defines typed operands with `v` labels. Each step evaluates the operands it uses, so a loop reevaluates its condition at each visit and a match evaluates the selected arm. The C++ bootstrap prints its own IR format.
+
+The [reference interpreter](ir-interpreter.js) runs the scalar and control-flow subset exercised by the control-flow and ordered-call fixtures. Run `./dev/vm shell make check-zen-control-flow check-zen-ir` to compare its return values and traces against the same expectations as generated C.
+
 ## Bootstrap primitives
 
 [`src/bootstrap/primitives.cpp`](../src/bootstrap/primitives.cpp) declares the names built into the C++ bootstrap. Its typed tables feed name lookup and scalar C spellings. Add a Zen smoke test and a relevant boundary case when introducing a primitive.

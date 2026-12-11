@@ -14,9 +14,9 @@ BOOTSTRAP_TESTS = tests/bootstrap
 EXAMPLES = dev/examples
 IR_TO_C = experiments/ir-to-c
 ZEN_COMPILER = src/compiler
-ZEN_COMPILER_MODULES = syntax diagnostic storage primitives type_syntax ast impls generics signature_table record_layouts imports \
+ZEN_COMPILER_MODULES = syntax diagnostic storage index primitives type_syntax ast impls generics signature_table record_layouts imports \
                        signature_entries signature_types signature_records signature_imports signatures \
-                       checked_body sema_expr sema ir_validate ownership ir text_writer emit_c ir_write main
+                       checked_body sema_expr sema ir_control ownership ir text_writer emit_c ir_write main
 ZEN_COMPILER_INTERFACES = build/compiler-interfaces
 ZEN_COMPILER_HEADERS = $(addprefix $(ZEN_COMPILER_INTERFACES)/,$(addsuffix .zh,$(ZEN_COMPILER_MODULES) mem))
 ZEN_COMPILER_C = $(addprefix build/zen-compiler-,$(addsuffix .c,$(ZEN_COMPILER_MODULES)))
@@ -42,6 +42,8 @@ ZEN_ACCEPTANCE_PROGRAMS = zen-linear.c zen-return-guard.c \
 ZEN_ACCEPTANCE_PAIRED = zen-low-nibble.c zen-optional-word.c zen-span-record.c zen-record-layout.c zen-owned-block.c \
                        zen-std-bytes.c zen-std-mem.c zen-imported-allocator.c
 ZEN_ACCEPTANCE_C = $(ZEN_ACCEPTANCE_PROGRAMS) $(ZEN_ACCEPTANCE_PAIRED)
+ZEN_CONTROL_FLOW_C = zen-control-flow.c
+ZEN_COMPILER_TEST_C = $(ZEN_ACCEPTANCE_C) $(ZEN_CONTROL_FLOW_C)
 ZEN_ACCEPTANCE_BINS = $(call zen_acceptance_paths,check-zen-compiler)
 
 build/zen: $(FRONTEND) $(HEADERS) $(OBJ)/parser.o | build
@@ -52,7 +54,7 @@ build build/relinked $(OBJ) $(ZEN_COMPILER_INTERFACES):
 
 .PHONY: check-primitives check-host-file check-host-buffer check-host-writer \
         check-host-parse check-package-link check-numbers check-zen-compiler \
-        check-byte-writer check-airlock check-mailbox check-zen-self-build check-interface-discovery check-zen-ir
+        check-byte-writer check-airlock check-mailbox check-zen-self-build check-interface-discovery check-zen-ir check-zen-control-flow
 
 check-zen-self-build: build/relinked/zen-ffi-write.c build/zen-ffi-write.c
 	cmp $^
@@ -68,24 +70,26 @@ check-zen-self-build: build/relinked/zen-ffi-write.c build/zen-ffi-write.c
 check-interface-discovery: build/zen build/zen-compiler build/zen-relinked
 	CC="$(CC)" sh $(BOOTSTRAP_TESTS)/check-interface-discovery.sh $^
 
-check-zen-ir: build/zen build/zen-compiler build/zen-relinked
-	@set -eu; output=$$(mktemp -d build/zen-ir-check.XXXXXX); \
+check-zen-ir: build/zen-compiler build/zen-relinked
+	node $(BOOTSTRAP_TESTS)/check-zen-ir.js ./build/zen-compiler ./build/zen-relinked
+
+check-zen-control-flow: $(call zen_acceptance_paths,$(ZEN_CONTROL_FLOW_C)) \
+                        $(BOOTSTRAP_TESTS)/check-zen-control-flow.c $(OBJ)/zen-host-file.o
+	@set -eu; output=$$(mktemp -d build/zen-control-flow-check.XXXXXX); \
 	    trap 'rm -rf -- "$$output"' EXIT; \
-	    for source in $(BOOTSTRAP_TESTS)/zen_linear.z $(BOOTSTRAP_TESTS)/zen_ir_ordered_calls.z; do \
-	        ./build/zen --emit=ir "$$source" > "$$output/expected"; \
-	        for compiler in ./build/zen-compiler ./build/zen-relinked; do \
-	            "$$compiler" --emit=ir "$$source" > "$$output/actual"; \
-	            cmp "$$output/expected" "$$output/actual"; \
+	    for source in $(call zen_acceptance_paths,$(ZEN_CONTROL_FLOW_C)); do \
+	        case "$$source" in build/relinked/*) compiler=./build/zen-relinked ;; *) compiler=./build/zen-compiler ;; esac; \
+	        "$$compiler" --emit=ir $(BOOTSTRAP_TESTS)/zen_control_flow.z -o "$$output/control.ir"; \
+	        for level in -O0 -O2; do \
+	            printf 'Checking C and interpreted IR in %s (%s)\n' "$$source" "$$level"; \
+	            $(C11) "$$level" -Werror -I$(HOST) "$$source" $(BOOTSTRAP_TESTS)/check-zen-control-flow.c \
+	                $(OBJ)/zen-host-file.o $(LDFLAGS) -o "$$output/check"; \
+	            "$$output/check" > "$$output/results"; \
+	            node $(BOOTSTRAP_TESTS)/check-zen-control-flow.js "$$output/control.ir" "$$output/results"; \
 	        done; \
-	    done; \
-	    cat $(BOOTSTRAP_TESTS)/zen_linear.z $(BOOTSTRAP_TESTS)/zen_byte_loop.z > "$$output/general.z"; \
-	    for compiler in ./build/zen-compiler ./build/zen-relinked; do \
-	        status=0; "$$compiler" --emit=ir "$$output/general.z" > "$$output/actual" 2> "$$output/error" || status=$$?; \
-	        test "$$status" -eq 1; test ! -s "$$output/actual"; \
-	        grep -Fq 'IR output requires a supported linear function' "$$output/error"; \
 	    done
 
-check-zen-compiler: $(ZEN_ACCEPTANCE_BINS)
+check-zen-compiler: $(ZEN_ACCEPTANCE_BINS) check-zen-control-flow
 	@set -eu; output=$$(mktemp -d build/zen-compiler-check.XXXXXX); \
 	    trap 'rm -rf "$$output"' EXIT; \
 	    ulimit -c 0; \
@@ -96,7 +100,7 @@ check-zen-compiler: $(ZEN_ACCEPTANCE_BINS)
 	        test "$$status" -eq 1; test ! -s "$$output/generated.c"; \
 	        grep -Fx "$$diagnostic" "$$output/error"; \
 	    }; \
-	    for harness in $^; do \
+	    for harness in $(ZEN_ACCEPTANCE_BINS); do \
 	        directory=$${harness%/*}; \
 	        compiler=./build/zen-compiler; \
 	        if [ "$$directory" = build/relinked ]; then compiler=./build/zen-relinked; fi; \
@@ -109,6 +113,7 @@ check-zen-compiler: $(ZEN_ACCEPTANCE_BINS)
 	        reject reject_byte_loop_scope.z '82-88: unknown name'; \
 	        reject reject_match_arm_scope.z '128-135: unknown name'; \
 	        reject reject_ffi_slice_argument.z '177-178: expected Slice<u8>'; \
+	        reject reject_native_symbol_collision.z '92-105: generated C symbol is already used'; \
 	        reject reject_record_field.z '72-78: unknown record field'; \
 	        reject reject_recursive_layout.z '0-4: record has a recursive by-value layout'; \
 	        reject reject_block_use_after_move.z '106-111: use of a value after ownership was moved'; \
@@ -138,6 +143,7 @@ $(call zen_acceptance_paths,zen-return-guard.c): $(BOOTSTRAP_TESTS)/zen_guarded_
 $(call zen_acceptance_paths,zen-byte-loop.c): $(BOOTSTRAP_TESTS)/zen_byte_loop.z
 $(call zen_acceptance_paths,zen-ffi-write.c): $(BOOTSTRAP_TESTS)/zen_ffi_write.z
 $(call zen_acceptance_paths,zen-ir-ordered-calls.c): $(BOOTSTRAP_TESTS)/zen_ir_ordered_calls.z
+$(call zen_acceptance_paths,$(ZEN_CONTROL_FLOW_C)): $(BOOTSTRAP_TESTS)/zen_control_flow.z
 $(call zen_acceptance_paths,zen-slice-access.c): $(BOOTSTRAP_TESTS)/zen_slice_access.z
 $(call zen_acceptance_paths,zen-usize-arithmetic.c): $(BOOTSTRAP_TESTS)/zen_usize_arithmetic.z
 $(call zen_acceptance_paths,zen-payload-variant.c): $(BOOTSTRAP_TESTS)/zen_payload_variant.z
@@ -158,11 +164,11 @@ $(ZEN_RELINK_C) $(ZEN_RELINKED_ACCEPTANCE_MODULE_C):
 
 zen_entry_source = $(firstword $(filter %.z,$^))
 
-$(addprefix build/,$(ZEN_ACCEPTANCE_C)): build/zen-compiler
-$(addprefix build/relinked/,$(ZEN_ACCEPTANCE_C)): build/zen-relinked | build/relinked
+$(addprefix build/,$(ZEN_COMPILER_TEST_C)): build/zen-compiler
+$(addprefix build/relinked/,$(ZEN_COMPILER_TEST_C)): build/zen-relinked | build/relinked
 $(call zen_acceptance_paths,zen-import-call.c): acceptance_interfaces = build
 $(call zen_acceptance_paths,zen-imported-allocator.c): acceptance_interfaces = std
-$(call zen_acceptance_paths,$(ZEN_ACCEPTANCE_C)):
+$(call zen_acceptance_paths,$(ZEN_COMPILER_TEST_C)):
 	$(zen_acceptance_compiler) --emit=c $(zen_entry_source) $(if $(acceptance_interfaces),--interfaces $(acceptance_interfaces)) -o $@
 
 $(ZEN_COMPILER_INTERFACES)/mem.zh: std/mem.zh
@@ -221,6 +227,7 @@ check-host-writer: build/check-written-mask
 	    $(BOOTSTRAP_TESTS)/zen_guarded_byte_equals.z $(BOOTSTRAP_TESTS)/tag_flags_equivalent.z
 
 check-host-parse: build/check-host-parse
+	node $(BOOTSTRAP_TESTS)/check-cst-wire.js
 	./$< $(EXAMPLES)/zen_tag_flags.z
 
 check-package-link: build/zen
@@ -297,20 +304,21 @@ build/masks.zh build/spans.zh: build/zen
 	./build/zen --emit=zh $(zen_entry_source) -o $@
 
 C_GENERATED_OBJECTS = $(addprefix $(OBJ)/,count-file-byte.o scoped-borrow.o ir-to-c-u8-binary.o mem.o \
-                                        parse-file.o compile-u8-binary.o) $(ZEN_COMPILER_OBJECTS) $(ZEN_RELINK_OBJECTS)
+                                        parse-file.o compile-u8-binary.o zen-std-mem.o) \
+                      $(ZEN_COMPILER_OBJECTS) $(ZEN_RELINK_OBJECTS)
 C_CHECK_OBJECTS = $(addprefix $(OBJ)/,check-host-file.o check-host-parse.o emit-mask.o)
+C_OBJECTS = $(C_GENERATED_OBJECTS) $(C_CHECK_OBJECTS) $(OBJ)/parser.o $(OBJ)/zen-compiler-entry.o
 
-$(addprefix $(OBJ)/,count-file-byte.o scoped-borrow.o zen-compiler-emit_c.o ir-to-c-u8-binary.o parse-file.o): $(HOST)/zen_host_file.h
-$(OBJ)/compile-u8-binary.o $(OBJ)/parse-file.o $(OBJ)/zen-compiler-entry.o: $(HOST)/zen_host_parse.h
-$(OBJ)/mem.o: $(HOST)/zen_host_memory.h
-$(OBJ)/parser.o: src/parser.c src/tree_sitter/parser.h
-$(OBJ)/zen-compiler-entry.o: $(ZEN_COMPILER)/main.c $(ZEN_COMPILER)/main.hpp
+$(OBJ)/parser.o: src/parser.c
+$(OBJ)/zen-compiler-entry.o: $(ZEN_COMPILER)/main.c
 $(C_GENERATED_OBJECTS): $(OBJ)/%.o: build/%.c
 $(C_CHECK_OBJECTS): $(OBJ)/%.o: $(BOOTSTRAP_TESTS)/%.c
-$(C_GENERATED_OBJECTS) $(C_CHECK_OBJECTS) $(OBJ)/parser.o $(OBJ)/zen-compiler-entry.o: | $(OBJ)
-	$(C11) -I$(HOST) -c $(filter %.c,$^) -o $@
+$(C_OBJECTS): Makefile | $(OBJ)
+	$(C11) -I$(HOST) -MMD -MP -c $(firstword $(filter %.c,$^)) -o $@
 
 $(OBJ)/zen-host-parse.o: host_cflags = $(TREE_SITTER_CFLAGS)
 $(OBJ)/zen-host-parse.o: $(HOST)/tree_sitter_error.hpp
 $(addprefix $(OBJ)/zen-host-,file.o memory.o parse.o): $(OBJ)/zen-host-%.o: $(HOST)/zen_host_%.cpp $(HOST)/zen_host_%.h | $(OBJ)
 	$(CXX17) $(host_cflags) -c $< -o $@
+
+-include $(C_OBJECTS:.o=.d)

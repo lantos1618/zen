@@ -1,0 +1,111 @@
+write_slice: (fd: usize, source: Slice<u8>) bool
+ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+marked = (fd: usize, marker: Slice<u8>, value: usize) usize {
+    write_slice(fd, marker);
+    value
+}
+
+below = (fd: usize, marker: Slice<u8>, index: usize, limit: usize) bool {
+    write_slice(fd, marker);
+    index < limit
+}
+
+trace_nested_loops* = (fd: usize, outer_limit: usize, inner_limit: usize, stop_at: usize) usize {
+    outer :: usize = 0;
+    count :: usize = 0;
+    while(below(fd, "O", outer, outer_limit), {
+        inner :: usize = 0;
+        while(below(fd, "I", inner, inner_limit), {
+            write_slice(fd, "B");
+            count = count + 1;
+            (count == stop_at) ? count
+            inner = inner + 1;
+        });
+        write_slice(fd, "N");
+        outer = outer + 1;
+    });
+    marked(fd, "D", count)
+}
+
+trace_empty_loop* = (fd: usize) usize {
+    while(below(fd, "Q", 0, 0), {});
+    marked(fd, "D", 7)
+}
+
+Choice = | A: usize | B | C: usize | D | E
+
+choose = (fd: usize, tag: usize) Choice {
+    write_slice(fd, "V");
+    (tag == 0) ? Choice.A(4)
+    (tag == 1) ? Choice.B()
+    (tag == 2) ? Choice.C(8)
+    (tag == 3) ? Choice.D()
+    Choice.E()
+}
+
+trace_variant_match* = (fd: usize, tag: usize) usize {
+    choose(fd, tag) ?
+        | .C(payload) => marked(fd, "C", payload + 2)
+        | .A(_) => marked(fd, "A", 3)
+        | _ => marked(fd, "W", 99)
+}
+
+maybe_value = (fd: usize, present: bool) Res<usize> {
+    write_slice(fd, "P");
+    present ? Res.Some(23)
+    Res.None()
+}
+
+trace_optional_match* = (fd: usize, present: bool) usize {
+    selected = maybe_value(fd, present) ?
+        | .None => marked(fd, "N", 7)
+        | .Some(amount) => marked(fd, "S", amount + 1);
+    marked(fd, "D", selected)
+}
+
+trace_boolean_match* = (fd: usize, limit: usize) usize {
+    below(fd, "Q", 1, limit) ?
+        | false => marked(fd, "F", 7)
+        | true => marked(fd, "T", 8)
+}
+
+LoopDecision = { repeat: bool }
+LoopValue = { count: usize }
+LoopError = { code: usize, detail: usize }
+
+loop_decision = (fd: usize, index: usize, limit: usize, fail_at: usize) Res<LoopDecision, LoopError> {
+    write_slice(fd, "T");
+    (index == fail_at) ? Res.Err(LoopError(code: index + 10, detail: 1000))
+    Res.Ok(LoopDecision(repeat: index < limit))
+}
+
+run_fallible_loop = (fd: usize, limit: usize, fail_at: usize) Res<LoopValue, LoopError> {
+    index :: usize = 0;
+    while(loop_decision(fd, index, limit, fail_at).try().repeat, {
+        write_slice(fd, "B");
+        index = index + 1;
+    });
+    write_slice(fd, "D");
+    Res.Ok(LoopValue(count: index))
+}
+
+trace_fallible_loop* = (fd: usize, limit: usize, fail_at: usize) usize {
+    run_fallible_loop(fd, limit, fail_at) ?
+        | .Err(error) => report_loop_error(fd, error)
+        | .Ok(result) => marked(fd, "S", result.count)
+}
+
+report_loop_error = (fd: usize, error: LoopError) usize {
+    (error.detail != 1000) ? marked(fd, "X", 0)
+    marked(fd, "E", error.code)
+}
+
+
+OrderedPair = { first: usize, second: usize }
+
+trace_record_operands* = (fd: usize, enabled: bool) usize {
+    enabled && OrderedPair(second: marked(fd, "S", 2), first: marked(fd, "F", 1)).first == marked(fd, "R", 1) ?
+        marked(fd, "Y", 9)
+    marked(fd, "N", 0)
+}

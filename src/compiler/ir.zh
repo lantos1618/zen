@@ -1,23 +1,12 @@
 {TypeId} = primitives
-{Arguments, CheckedArgument, CheckedBody, CheckedCall, CheckedExpr, CheckedSelection, CheckedStaticBytes, CheckedStmt,
- CheckedTry, ExprId, ExpressionEvaluation, MemoryOp, StmtId} = checked_body
+{Arguments, CheckedArgument, CheckedBody, CheckedExpr,
+ CheckedReplace, CheckedTry, ExprId, ExpressionEvaluation, MemoryOp, CheckedSelection} = checked_body
 {CompileError} = diagnostic
-{FunctionId, SignatureTable} = signature_table
+{IrFlowId, IrFlowStep, IrMatchArm, VerifiedControl} = ir_control
+{CheckedSignature, FunctionId, SignatureTable} = signature_table
 {Vector} = storage
+{Index} = index
 {Span} = syntax
-
-IrCall* = { callee*: FunctionId, arguments*: Arguments }
-IrBinaryOp* = | LessThan | Add
-IrBinary* = { op*: IrBinaryOp, operands*: IrOperands }
-LinearValueNode* =
-    | Parameter: usize
-    | StaticBytes: CheckedStaticBytes
-    | Call: IrCall
-    | Integer: usize
-    | Alias: ExprId
-    | Binary: IrBinary
-LinearValue* = { type_id*: TypeId, node*: LinearValueNode }
-IrGuardReturn* = { condition*: ExprId, result*: ExprId }
 
 BranchWhen* = | True | False
 IrBranch* = { condition*: ExprId, right*: ExprId, when*: BranchWhen }
@@ -31,30 +20,37 @@ IrStep* =
     | EvaluateFirst: ExprId
     | Call: IrCallPlan
     | OrderedOperands: IrOperands
+    | ReadRecord: IrOperands
+    | BuildRecord: Arguments
+    | Replace: CheckedReplace
     | Branch: IrBranch
     | ReturnError: CheckedTry
     | Select: CheckedSelection
 
-IrRegion* = { step*: IrStep, temporary_type: TypeId }
+IrRegion* = { step*: IrStep, temporary_type*: TypeId }
 
 LoweredBody* = {
     source*: Slice<u8>,
     checked: CheckedBody,
+    control: VerifiedControl,
     regions: Vector<IrRegion>,
+    binding_uses: Index,
 }
 
-lower_body*: (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError>
-verify_function_call*: (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                        id: ExprId, expr: CheckedExpr, call: CheckedCall) Res<IrCallPlan, CompileError>
+lower_body*: (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>,
+              signature: CheckedSignature) Res<LoweredBody, CompileError>
 
 LoweredBody.impl({
     region*: (self: Ptr<LoweredBody>, value: ExprId) Res<IrRegion>
     call_plan*: (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan>
     call_operand*: (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrCallOperand
     expr*: (self: Ptr<LoweredBody>, value: ExprId) Res<CheckedExpr>
-    statement*: (self: Ptr<LoweredBody>, id: StmtId) Res<CheckedStmt>
+    type_of*: (self: Ptr<LoweredBody>, value: ExprId) TypeId
+    flow_step*: (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep
+    match_arm*: (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm
+    variant_tag*: (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize
     argument*: (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) CheckedArgument
-    first_statement*: (self: Ptr<LoweredBody>) StmtId
+    entry*: (self: Ptr<LoweredBody>) IrFlowId
     expression_count*: (self: Ptr<LoweredBody>) usize
     uses_parameter*: (self: Ptr<LoweredBody>, index: usize) bool
     uses_local_after*: (self: Ptr<LoweredBody>, name: Span, after: ExprId) bool

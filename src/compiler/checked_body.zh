@@ -5,19 +5,23 @@
 
 ExprId* = { index*: usize }
 StmtId* = { index*: usize }
+BindingKey* = { | missing: usize = 0 }
+parameter_key*: (index: usize) usize
+local_key*: (name: Span) usize
+binding_key*: (node: CheckedExprNode) usize
 
 Arguments* = { start*: usize, count*: usize }
 CheckedArgument* = { slot*: usize, value*: ExprId, binding*: Span }
 ExpressionEvaluation* = | Inline | Propagate
 evaluation_propagates*: (evaluation: ExpressionEvaluation) bool
-CheckedCall* = { callee*: FunctionId, arguments*: Arguments, evaluation*: ExpressionEvaluation }
+CheckedCall* = { callee*: FunctionId, arguments*: Arguments }
 MemoryOp* = | View | Copy | StoreByte
 CheckedMemoryCall* = { op*: MemoryOp, arguments*: Arguments }
 MemorySignature* = { arity*: usize, second_parameter*: TypeId, result_type*: TypeId }
 memory_signature*: (op: MemoryOp) MemorySignature
 memory_argument_type*: (slot: usize, second: TypeId) TypeId
 CheckedReplace* = { receiver*: ExprId, value*: ExprId }
-CheckedLocalRef* = { name*: Span, writable*: u8 }
+CheckedLocalRef* = { name*: Span, writable*: u8, initializer*: ExprId }
 CheckedShift* = { value*: ExprId, count*: usize }
 
 CheckedBinaryOp* =
@@ -32,23 +36,22 @@ CheckedBinaryOp* =
     | Remainder
     | Divide
 
-CheckedBinary* = { op*: CheckedBinaryOp, left*: ExprId, right*: ExprId, evaluation*: ExpressionEvaluation }
-CheckedLogical* = { left*: ExprId, right*: ExprId, evaluation*: ExpressionEvaluation }
-CheckedNot* = { operand*: ExprId, evaluation*: ExpressionEvaluation }
-CheckedField* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, slot*: usize, evaluation*: ExpressionEvaluation }
+CheckedBinary* = { op*: CheckedBinaryOp, left*: ExprId, right*: ExprId }
+CheckedLogical* = { left*: ExprId, right*: ExprId }
+CheckedField* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, slot*: usize }
 CheckedSliceIndex* = { slice*: ExprId, offset*: ExprId }
-CheckedVariant* = { tag*: usize, payload*: ExprId }
+TaggedFamily* = | Optional | Result | Variant
+CheckedTagged* = { family*: TaggedFamily, tag*: usize, payload*: ExprId }
 CheckedTry* = { operand*: ExprId, return_type*: TypeId }
-SelectionPayload* = { subject*: ExprId, name*: Span, type_id*: TypeId }
-SelectionTest* = | Boolean: ExprId | Present: SelectionPayload
-selection_subject*: (test: SelectionTest) ExprId
-CheckedSelection* = { test*: SelectionTest, when_true*: ExprId, when_false*: ExprId }
+PayloadBinding* = { name*: Span, type_id*: TypeId }
+CheckedTest* = { subject*: ExprId, binding*: PayloadBinding }
+CheckedSelection* = { test*: CheckedTest, when_true*: ExprId, when_false*: ExprId }
 CheckedStaticBytes* = { literal*: StringLiteral, file*: SourceFile }
 
 CheckedExprNode* =
     | Parameter: usize
     | Integer: usize
-    | Variant: CheckedVariant
+    | Tagged: CheckedTagged
     | StaticBytes: CheckedStaticBytes
     | Local: CheckedLocalRef
     | Call: CheckedCall
@@ -63,28 +66,23 @@ CheckedExprNode* =
     | SliceIndex: CheckedSliceIndex
     | RecordAt: CheckedSliceIndex
     | RecordBytes: ExprId
-    | Some: ExprId
-    | Ok: ExprId
-    | Err: ExprId
     | Try: CheckedTry
     | Select: CheckedSelection
-    | None
     | Unit
     | Borrow: ExprId
     | LogicalAnd: CheckedLogical
     | LogicalOr: CheckedLogical
-    | Not: CheckedNot
+    | Not: ExprId
 
-CheckedExpr* = { span*: Span, type_id*: TypeId, node*: CheckedExprNode }
+CheckedExpr* = { span*: Span, type_id*: TypeId, node*: CheckedExprNode, evaluation*: ExpressionEvaluation }
 propagates_error*: (expr: CheckedExpr) bool
 is_simple_expression*: (expr: CheckedExpr) bool
 
 CheckedAssignment* = { type_id*: TypeId, name*: Span, value*: ExprId, writable*: u8 }
-CheckedGuardReturn* = { condition*: ExprId, result*: ExprId, payload*: Span }
+CheckedGuardReturn* = { test*: CheckedTest, result*: ExprId }
 CheckedLoop* = { condition*: ExprId, first*: StmtId }
-CheckedResultArm* = { name*: Span, type_id*: TypeId, value*: ExprId }
-CheckedResultMatch* = { subject*: ExprId, ok*: CheckedResultArm, error*: CheckedResultArm }
-CheckedVariantMatch* = { subject*: ExprId, arms*: Arguments, case_count*: usize }
+CheckedMatch* = { subject*: ExprId, arms*: Arguments }
+ResultSlot* = { | ok: usize = 0 | error: usize = 1 | count: usize = 2 }
 
 CheckedStmtNode* =
     | Let: CheckedAssignment
@@ -93,8 +91,7 @@ CheckedStmtNode* =
     | Loop: CheckedLoop
     | Return: ExprId
     | Evaluate: ExprId
-    | ResultMatch: CheckedResultMatch
-    | VariantMatch: CheckedVariantMatch
+    | Match: CheckedMatch
 
 CheckedStmt* = { next*: StmtId, node*: CheckedStmtNode }
 CheckedBody* = {
@@ -110,13 +107,13 @@ make_checked_body*: (expressions: Vector<CheckedExpr>, arguments: Vector<Checked
 CheckedBody.impl({
     expression_count*: (self: Ptr<CheckedBody>) usize
     statement_count*: (self: Ptr<CheckedBody>) usize
-    argument_count*: (self: Ptr<CheckedBody>) usize
+    has_arguments*: (self: Ptr<CheckedBody>, range: Arguments) bool
     expr*: (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr>
+    type_of*: (self: Ptr<CheckedBody>, id: ExprId) TypeId
+    span_of*: (self: Ptr<CheckedBody>, id: ExprId) Span
     expression_at*: (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr
     statement*: (self: Ptr<CheckedBody>, id: StmtId) Res<CheckedStmt>
     first_statement*: (self: Ptr<CheckedBody>) StmtId
     release*: (self: CheckedBody) ()
-    uses_parameter*: (self: Ptr<CheckedBody>, index: usize) bool
-    uses_local_after*: (self: Ptr<CheckedBody>, name: Span, after: ExprId) bool
     argument*: (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) CheckedArgument
 })

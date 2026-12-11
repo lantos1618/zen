@@ -107,7 +107,6 @@ DiagnosticCode* =
     | UnsupportedOptionalMatchValue
     | InvalidStringEscape
     | UnsupportedMatchResult
-    | UnsupportedIrOutput
 
 DiagnosticSource* = | Input | Header | Interface
 CompileError* = { code*: DiagnosticCode, source*: DiagnosticSource, begin*: usize, end*: usize }

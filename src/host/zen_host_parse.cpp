@@ -105,7 +105,7 @@ struct CstSnapshot {
         auto* row = output + size;
         size += ZEN_CST_ROW_BYTES;
         row[0] = wire_tag(kinds, ts_node_type(node));
-        row[1] = field ? wire_tag(fields, field) : 0;
+        row[ZEN_CST_FIELD_OFFSET] = field ? wire_tag(fields, field) : 0;
         row[ZEN_CST_PARENT_OFFSET] = static_cast<uint8_t>(parent);
         row[ZEN_CST_PARENT_OFFSET + 1] = static_cast<uint8_t>(parent >> 8);
         write_offset(row + ZEN_CST_BEGIN_OFFSET, ts_node_start_byte(node));

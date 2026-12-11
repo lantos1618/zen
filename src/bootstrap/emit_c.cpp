@@ -139,30 +139,6 @@ std::string_view result_status(ResultCase tag) {
     return tag == ResultCase::Ok ? c_text::result_ok : c_text::result_err;
 }
 
-std::string_view c_operator(BinaryOp op) {
-    switch (op) {
-    case BinaryOp::And: return "&";
-    case BinaryOp::Or: return "|";
-    case BinaryOp::ShiftLeft: return "<<";
-    case BinaryOp::Equal: return "==";
-    case BinaryOp::NotEqual: return "!=";
-    case BinaryOp::LessThan: return "<";
-    case BinaryOp::Add: return "+";
-    case BinaryOp::Subtract: return "-";
-    case BinaryOp::Multiply: return "*";
-    case BinaryOp::Divide: return "/";
-    case BinaryOp::Remainder: return "%";
-    }
-    fail_internal(InternalErrorCode::UnknownBinaryOperation);
-}
-
-std::string_view overflow_builtin(BinaryOp op) {
-    if (op == BinaryOp::Add) return "__builtin_add_overflow";
-    if (op == BinaryOp::Subtract) return "__builtin_sub_overflow";
-    if (op == BinaryOp::Multiply) return "__builtin_mul_overflow";
-    fail_internal(InternalErrorCode::UnknownBinaryOperation);
-}
-
 }  // namespace
 
 CEmitter::CEmitter(const IrModule& module) : specialization_prefix_(c_text::specialization_prefix) {
@@ -388,7 +364,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
     const auto checked = [&](BinaryOp op, const IrModule::Value& left, const IrModule::Value& right) {
         declare();
         out << c_text::statement_end;
-        IrWriter::write_indent(out, indent) << c_text::if_prefix << overflow_builtin(op) << '(';
+        IrWriter::write_indent(out, indent) << c_text::if_prefix << binary_primitive(op).overflow_builtin << '(';
         body.write_value(out, left) << writer_text::list_separator;
         body.write_value(out, right) << writer_text::list_separator << '&';
         body.write_use(out, instruction.dest) << ')' << c_text::condition_end << c_text::abort_statement;
@@ -421,7 +397,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
                         ? ScalarType::U32 : ScalarType::U64;
                     out << '(' << scalar_primitive(carrier).c_type << ')';
                 }
-                body.write_value(out, op.left) << ' ' << c_operator(op.op) << ' ';
+                body.write_value(out, op.left) << ' ' << binary_primitive(op.op).symbol << ' ';
                 body.write_value(out, op.right);
             });
             return true;
@@ -597,19 +573,11 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
             body.write_value(out, read.index) << " * ";
             write_item(out << c_text::sizeof_prefix) << writer_text::list_separator;
             write_item(out << c_text::sizeof_prefix) << ')' << c_text::statement_end;
-            const auto contains_variant = [&](const auto& self, const ValueType& type) -> bool {
-                if (std::holds_alternative<VariantType>(type)) return true;
-                const auto* record = std::get_if<RecordType>(&type);
-                if (!record) return false;
-                const auto& fields = module.records_[record->index].fields;
-                return std::any_of(fields.begin(), fields.end(),
-                    [&](const RecordField& field) { return self(self, field.type); });
-            };
             const auto check_tags = [&](const auto& self, const ValueType& type, const std::string& item,
                                         std::size_t depth) -> void {
                 if (const auto* record = std::get_if<RecordType>(&type)) {
                     for (const auto& field : module.records_[record->index].fields) {
-                        if (contains_variant(contains_variant, field.type)) {
+                        if (needs_tag_validation(module.records_, field.type)) {
                             self(self, field.type, item + '.' + std::string(c_text::record_field_prefix) + field.name, depth);
                         }
                     }
@@ -621,7 +589,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
                     << cases.size() << c_text::condition_end << c_text::abort_statement;
                 for (std::size_t i = 0; i < cases.size(); ++i) {
                     const auto& payload = cases[i].payload;
-                    if (!payload || !contains_variant(contains_variant, *payload)) continue;
+                    if (!payload || !needs_tag_validation(module.records_, *payload)) continue;
                     const auto slot = item + '.' + std::string(c_text::payload_member) + '.' +
                         std::string(c_text::case_member_prefix) + std::to_string(i);
                     IrWriter::write_indent(out, depth) << c_text::if_prefix << tag << " == " << i << c_text::then_open;
@@ -630,7 +598,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
                 }
             };
             const auto type = optional ? optional_payload_type(std::get<OptionalType>(instruction.type)) : instruction.type;
-            if (contains_variant(contains_variant, type)) {
+            if (needs_tag_validation(module.records_, type)) {
                 std::ostringstream item;
                 IrWriter::write_register(item, instruction.dest.id);
                 if (optional) item << '.' << c_text::payload_member;
@@ -758,17 +726,10 @@ void CEmitter::write_loop(FunctionOutput& body, const IrModule& module, const Ir
 
 void CEmitter::write_call(FunctionOutput& body, const IrModule& module, const IrModule::Call& call) const {
     auto& out = body.text;
-    const auto* imported = std::visit(Overloaded{
-        [&](FunctionId id) -> const NativeFunction* {
-            write_function_symbol(out, module, id);
-            return nullptr;
-        },
-        [&](NativeFunctionId id) {
-            const auto& native = module.natives_.at(id.index);
-            out << native.symbol;
-            return &native;
-        },
-    }, call.callee);
+    const auto* native = std::get_if<NativeFunctionId>(&call.callee);
+    const auto* imported = native ? &module.natives_.at(native->index) : nullptr;
+    if (imported) out << imported->symbol;
+    else write_function_symbol(out, module, std::get<FunctionId>(call.callee));
     out << '(';
     writer_text::write_comma_list(out, call.arguments.size(), [&](std::size_t i) {
         std::visit(Overloaded{

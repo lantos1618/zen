@@ -11,6 +11,7 @@ inline constexpr std::string_view c_symbol_prefix = "zen_";
 
 enum class ScalarType { Bool, U8, U16, U32, U64, USize, I8, I16, I32, I64, ISize, F32, F64, Count };
 enum class ScalarKind { Boolean, Unsigned, Signed, Float };
+enum class BinaryOp { And, Or, ShiftLeft, Equal, NotEqual, LessThan, Add, Subtract, Multiply, Divide, Remainder, Count };
 enum class Builtin { SliceType, VecType, WidenU16, BorrowSlice, SliceLen, ResType, ResSome,
                      ResNone, MutSliceType, WidenUSize, OwnedPtrType, MutPtrType, PtrType,
                      BorrowHeapSlice, StoreByte, CopyBytes, ResOk, ResErr, ReplaceRecord,
@@ -24,6 +25,24 @@ struct ScalarPrimitive {
     std::string_view c_type;
     ScalarKind kind;
 };
+
+struct BinaryPrimitive {
+    BinaryOp op;
+    std::string_view symbol;
+    std::string_view ir;
+    std::string_view ir_signed = {};
+    std::string_view ir_float = {};
+    std::string_view overflow_builtin = {};
+};
+
+[[nodiscard]] const BinaryPrimitive& binary_primitive(BinaryOp op);
+[[nodiscard]] std::optional<BinaryOp> find_binary_op(std::string_view symbol);
+[[nodiscard]] std::string_view binary_ir_opcode(BinaryOp op, ScalarType type);
+
+constexpr bool is_equality(BinaryOp op) { return op == BinaryOp::Equal || op == BinaryOp::NotEqual; }
+constexpr bool is_division(BinaryOp op) { return op == BinaryOp::Divide || op == BinaryOp::Remainder; }
+inline bool is_overflow_checked(BinaryOp op) { return !binary_primitive(op).overflow_builtin.empty(); }
+inline bool accepts_float(BinaryOp op) { return !binary_primitive(op).ir_float.empty(); }
 
 [[nodiscard]] const ScalarPrimitive& scalar_primitive(ScalarType type);
 [[nodiscard]] std::optional<ScalarType> find_scalar(std::string_view name);

@@ -26,4 +26,4 @@ has_declaration*: (source: Slice<u8>, cst: Slice<u8>, name_source: Slice<u8>, na
 check_module_header*: (sources: ModuleSources) Res<CompileError>
 method_receiver_matches*: (table: Ptr<SignatureBuilder>, parameters: Parameters, owner: TypeId) bool
 catalog_record_type*: (storage: Ptr<SignatureBuilder>, sources: ModuleSources, name: Span) TypeId
-collect_methods*: (storage: SignatureBuilder, sources: ModuleSources, first: usize) Res<SignatureBuilder, CompileError>
+collect_methods*: (storage: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError>

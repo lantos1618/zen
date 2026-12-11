@@ -1,9 +1,9 @@
-{NestedTypeApplication, RecordDeclarationAst, RecordFieldAst, RecordFieldReader, read_record_declaration} = ast
-{NamedTypeApplication, TypeApplication, TypeSpelling, TypeSyntax, read_named_type_application, read_type_at} = type_syntax
+{RecordDeclarationAst, RecordFieldAst, RecordFieldReader, read_record_declaration} = ast
+{NamedTypeApplication, TypeApplication, TypeSpelling, TypeSyntax, builtin_application_type, single_named_argument, read_named_type_application, read_type_at} = type_syntax
 {TypeCode, read_scalar_type, no_type} = primitives
 {DiagnosticCode, error_at, header_error_at} = diagnostic
 {SpecializationParameter, read_specialization_parameter, read_specialization_parameters} = generics
-{check_trait_members, find_aggregate} = impls
+{ImplSource, check_trait_members, find_aggregate} = impls
 {catalog_module_of, catalog_record_selected, catalog_type_visible,
  is_record_node, is_trait_node, next_top_level, record_member_name} = imports
 {build_record_layouts} = record_layouts
@@ -110,9 +110,8 @@ collect_record_instances = (storage: SignatureBuilder, imported: Ptr<RecordUnit>
     cst = caller.file().cst;
     row = next_type_reference(cst, first, interface_record_origin(caller.origin));
     (row == cst.len() || !(cst.span_at(row).begin < end)) ? Res.Ok(storage)
-    collect_type_reference(storage, imported, caller, row) ?
-        | .Ok(table) => collect_record_instances(table, imported, caller, row + CstLayout.row_width, end)
-        | .Err(error) => Res.Err(error)
+    table = collect_type_reference(storage, imported, caller, row).try();
+    collect_record_instances(table, imported, caller, row + CstLayout.row_width, end)
 }
 
 collect_type_reference = (storage: SignatureBuilder, imported: Ptr<RecordUnit>, caller: Ptr<RecordUnit>,
@@ -238,36 +237,39 @@ check_catalog_bound = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNode
                        declared: CstNodeId) Res<CompileError> {
     !interface_record_origin(argument.origin) ? check_local_bound(unit, tree, first, argument, declared)
     interface = unit.sources.interface;
-    file = unit.file();
-    cst = file.cst;
-    owner = catalog_module_of(cst, argument.name);
-    row ::= next_top_level(cst, owner);
-    while(row < cst.len() && !cst.is_kind(row, CstKind.interface_boundary), {
-        name = cst.span_at(cst.child(row, CstField.target));
-        implemented = cst.span_at(cst.child(row, CstField.trait));
-        cst.is_kind(row, CstKind.impl) && same_name(file.text, argument.name, name) &&
-            selected_trait(unit, tree, first, implemented, declared) ?
-            check_trait_members(interface, interface, row, declared.offset, false)
-        row = next_top_level(cst, row);
-    });
-    Res.Some(error_at(DiagnosticCode.UnsatisfiedTraitBound(), argument.name))
+    start = next_top_level(interface.cst, catalog_module_of(interface.cst, argument.name));
+    scan_bound_impls(unit, tree, first, argument, declared, interface, start, false)
 }
 
 check_local_bound = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, argument: CheckedSignature,
                      declared: CstNodeId) Res<CompileError> {
     header = unit.sources.header;
-    cst = header.cst;
+    scan_bound_impls(unit, tree, first, argument, declared, header, header.cst.child(0, CstField.any), true)
+}
+
+scan_bound_impls = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, argument: CheckedSignature,
+                    declared: CstNodeId, source: Ptr<ImplSource>, start: usize, local: bool) Res<CompileError> {
+    cst = source.cst;
     spelling = declaration_spelling(unit.sources, argument);
-    row ::= cst.child(0, CstField.any);
-    while(row < cst.len(), {
+    row ::= start;
+    while(row < cst.len() && !cst.is_kind(row, CstKind.interface_boundary), {
         name = cst.span_at(cst.child(row, CstField.target));
         trait = cst.span_at(cst.child(row, CstField.trait));
-        cst.is_kind(row, CstKind.impl) && same_name_in(header.text, name, spelling, argument.name) &&
-            selected_local_trait(unit, tree, first, trait, declared) ?
-            check_trait_members(header, unit.sources.interface, row, declared.offset, true)
+        cst.is_kind(row, CstKind.impl) && same_name_in(source.text, name, spelling, argument.name) &&
+            matches_bound_trait(unit, tree, first, trait, declared, local) ?
+            check_trait_members(source, unit.sources.interface, row, declared.offset, local)
         row = next_top_level(cst, row);
     });
-    Res.Some(declaration_error(argument.origin, DiagnosticCode.UnsatisfiedTraitBound(), argument.name))
+    local ? Res.Some(declaration_error(argument.origin, DiagnosticCode.UnsatisfiedTraitBound(), argument.name))
+    Res.Some(error_at(DiagnosticCode.UnsatisfiedTraitBound(), argument.name))
+}
+
+matches_bound_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, name: Span,
+                       declared: CstNodeId, local: bool) bool {
+    local ? selected_local_trait(unit, tree, first, name, declared)
+    find_type_declaration(unit, tree, unit.file().text, name, first, TypeDeclarationLookup.ImportedTrait()) ?
+        .Some(candidate) => candidate.offset == declared.offset
+    false
 }
 
 selected_local_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, name: Span,
@@ -276,12 +278,6 @@ selected_local_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNod
     (find_aggregate(header, name) != header.cst.len()) ? false
     find_type_declaration(unit, tree, header.text, name, first, TypeDeclarationLookup.SelectedTrait()) ?
         .Some(candidate) => candidate.offset == declared.offset
-    false
-}
-
-selected_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, name: Span, declared: CstNodeId) bool {
-    find_type_declaration(unit, tree, unit.file().text, name, first, TypeDeclarationLookup.ImportedTrait()) ? .Some(candidate) =>
-        candidate.offset == declared.offset
     false
 }
 
@@ -327,9 +323,8 @@ collect_catalog_application = (storage: SignatureBuilder, unit: Ptr<RecordUnit>,
                               parameter: Span, argument_type: TypeId) Res<SignatureBuilder, CompileError> {
     (argument_type.index != 0 && same_name(unit.file().text, application.argument, parameter)) ?
         append_catalog_dependency(storage, unit, application.name, argument_type)
-    append_catalog_dependency(storage, unit, application.argument, no_type()) ?
-        | .Ok(updated) => append_resolved_catalog_application(updated, unit, application)
-        | .Err(error) => Res.Err(error)
+    updated = append_catalog_dependency(storage, unit, application.argument, no_type()).try();
+    append_resolved_catalog_application(updated, unit, application)
 }
 
 append_resolved_catalog_application = (storage: SignatureBuilder, unit: Ptr<RecordUnit>,
@@ -350,8 +345,16 @@ collect_catalog_member_types = (storage: SignatureBuilder, unit: Ptr<RecordUnit>
 collect_catalog_member_type = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, scope: FieldTypeScope,
                                field: RecordFieldAst) Res<SignatureBuilder, CompileError> {
     field.annotation ?
-        | .Applied(application) => collect_catalog_application(storage, unit, application, scope.parameter, scope.argument_type)
+        | .Applied(application) => collect_applied_field(storage, unit, scope, application, field.type_span)
         | _ => append_catalog_dependency(storage, unit, field.type_span, no_type())
+}
+
+collect_applied_field = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, scope: FieldTypeScope,
+                         application: TypeApplication, span: Span) Res<SignatureBuilder, CompileError> {
+    tree = cst_view(unit.file().cst);
+    single_named_argument(tree, application) ? .Some(named) =>
+        collect_catalog_application(storage, unit, named, scope.parameter, scope.argument_type)
+    append_catalog_dependency(storage, unit, span, no_type())
 }
 
 collect_catalog_record_types = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, index: usize) Res<SignatureBuilder, CompileError> {
@@ -379,9 +382,8 @@ collect_catalog_signature_types = (storage: SignatureBuilder, unit: Ptr<RecordUn
     cst = unit.file().cst;
     (row == cst.len() || cst.is_kind(row, CstKind.interface_boundary)) ? Res.Ok(storage)
     next = next_top_level(cst, row);
-    collect_catalog_declaration_types(storage, unit, row) ?
-        | .Ok(updated) => collect_catalog_signature_types(updated, unit, next)
-        | .Err(error) => Res.Err(error)
+    updated = collect_catalog_declaration_types(storage, unit, row).try();
+    collect_catalog_signature_types(updated, unit, next)
 }
 
 collect_catalog_declaration_types = (storage: SignatureBuilder, unit: Ptr<RecordUnit>,
@@ -472,7 +474,7 @@ resolve_plain_field = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, sc
 resolve_variant_field = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, field: RecordFieldAst) Res<CheckedRecordField, CompileError> {
     field.annotation ?
         | .Absent => variant_field(field, no_type())
-        | .Named => resolve_variant_payload(storage, unit, field)
+        | .Named(_) => resolve_variant_payload(storage, unit, field)
         | _ => invalid_variant_payload(unit, field)
 }
 
@@ -515,24 +517,24 @@ uses_field_template = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, sc
 resolve_field_type = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, scope: FieldTypeScope,
                       field: RecordFieldAst) TypeId {
     field.annotation ?
-        | .Named => resolve_named_field_type(storage, unit, scope, field.type_span)
-        | .Applied(application) => applied_field_type(storage, unit, scope, application)
-        | .Nested(application) => nested_field_type(unit.file().text, application)
+        | .Named(name) => resolve_named_field_type(storage, unit, scope, name)
+        | .Applied(application) => resolve_applied_field(storage, unit, scope, application)
         | _ => no_type()
 }
 
-nested_field_type = (source: Slice<u8>, application: NestedTypeApplication) TypeId {
-    source.type_name_is(application.name, TypeSpelling.result) &&
-        source.type_name_is(application.argument.name, TypeSpelling.owned) &&
-        source.type_name_is(application.argument.argument, TypeSpelling.byte) ? TypeId(index: TypeCode.optional_address)
+resolve_applied_field = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, scope: FieldTypeScope,
+                         application: TypeApplication) TypeId {
+    file = unit.file();
+    tree = cst_view(file.cst);
+    builtin = builtin_application_type(file.text, tree, application);
+    (builtin.index == TypeCode.slice || builtin.index == TypeCode.optional_address) ? builtin
+    single_named_argument(tree, application) ? .Some(named) => applied_field_type(storage, unit, scope, named)
     no_type()
 }
 
 applied_field_type = (storage: Ptr<SignatureBuilder>, unit: Ptr<RecordUnit>, scope: FieldTypeScope,
                       application: NamedTypeApplication) TypeId {
     file = unit.file();
-    file.text.type_name_is(application.name, TypeSpelling.slice) &&
-        file.text.type_name_is(application.argument, TypeSpelling.byte) ? TypeId(index: TypeCode.slice)
     uses_field_template(storage, unit, scope) ?
         specialized_record_type(storage, file.text, unit.sources, application, ParameterMode.Template())
     mode = field_parameter_mode(unit.origin);
@@ -633,7 +635,7 @@ valid_trait_syntax = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, so
         | .Self => true
         | .Named(name) => valid_trait_value(storage, sources, source, name)
         | .Applied(application) => valid_trait_application(storage, sources, source, tree, application, receiver)
-        | .Unsupported => false
+        | _ => false
 }
 
 valid_trait_value = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, name: Span) bool {
@@ -674,7 +676,7 @@ check_trait_parameter_types = (storage: Ptr<SignatureBuilder>, sources: ModuleSo
             Res.Some(header_error_at(DiagnosticCode.UnsupportedTraitType(), cst.span_at(annotation)))
         next = cst.next_child(list, parameter + CstLayout.row_width, CstField.any);
         name = cst.span_at(cst.child(parameter, CstField.name));
-        duplicate_trait_parameter(source, cst, list, next, name) ? .Some(duplicate) =>
+        duplicate_trait_name(source, cst, list, next, name, false) ? .Some(duplicate) =>
             Res.Some(header_error_at(DiagnosticCode.DuplicateLocal(), duplicate))
         first = false;
         parameter = next;
@@ -682,12 +684,14 @@ check_trait_parameter_types = (storage: Ptr<SignatureBuilder>, sources: ModuleSo
     Res.None()
 }
 
-duplicate_trait_parameter = (source: Slice<u8>, cst: Slice<u8>, list: usize, first: usize, name: Span) Res<Span> {
-    parameter ::= first;
-    while(parameter < cst.len(), {
-        candidate = cst.span_at(cst.child(parameter, CstField.name));
+duplicate_trait_name = (source: Slice<u8>, cst: Slice<u8>, parent: usize, first: usize,
+                        name: Span, method: bool) Res<Span> {
+    row ::= first;
+    while(row < cst.len(), {
+        name_row = method ? | true => record_member_name(cst, row) | false => cst.child(row, CstField.name);
+        candidate = cst.span_at(name_row);
         same_name(source, name, candidate) ? Res.Some(candidate)
-        parameter = cst.next_child(list, parameter + CstLayout.row_width, CstField.any);
+        row = cst.next_child(parent, row + CstLayout.row_width, CstField.any);
     });
     Res.None()
 }
@@ -715,20 +719,9 @@ check_trait_methods = (storage: Ptr<SignatureBuilder>, sources: ModuleSources, s
     while(member < cst.len(), {
         check_trait_method(storage, sources, source, cst, member) ? .Some(error) => Res.Some(error)
         next = cst.next_child(body, member + CstLayout.row_width, CstField.any);
-        duplicate_trait_method(source, cst, body, next, cst.span_at(record_member_name(cst, member))) ? .Some(name) =>
+        duplicate_trait_name(source, cst, body, next, cst.span_at(record_member_name(cst, member)), true) ? .Some(name) =>
             Res.Some(header_error_at(DiagnosticCode.DuplicateTraitMethod(), name))
         member = next;
-    });
-    Res.None()
-}
-
-duplicate_trait_method = (source: Slice<u8>, cst: Slice<u8>, body: usize, first: usize,
-                          name: Span) Res<Span> {
-    member ::= first;
-    while(member < cst.len(), {
-        candidate = cst.span_at(record_member_name(cst, member));
-        same_name(source, name, candidate) ? Res.Some(candidate)
-        member = cst.next_child(body, member + CstLayout.row_width, CstField.any);
     });
     Res.None()
 }

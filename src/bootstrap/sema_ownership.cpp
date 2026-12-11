@@ -9,20 +9,7 @@ namespace zen::sema_detail {
 namespace {
 
 std::size_t owner_parts(const ValueType& type, const CheckedModule& module) {
-    if (std::holds_alternative<OwnedBytePtr>(type)) return 1;
-    if (const auto* record = std::get_if<RecordType>(&type)) {
-        const auto& definition = module.records.at(record->index);
-        if (!definition.owns_storage) return 0;
-        std::size_t count = 0;
-        for (const auto& field : definition.fields) count += owner_parts(field.type, module);
-        return count;
-    }
-    if (const auto* variant = std::get_if<VariantType>(&type)) return module.variants[variant->index].owns_storage;
-    for (std::uint32_t index = 0; index < tagged_case_count(type, module.variants); ++index) {
-        if (const auto payload = tagged_payload(type, module.variants, index);
-            payload && owner_parts(*payload, module)) return 1;
-    }
-    return 0;
+    return storage_shape(type, module).owners;
 }
 
 bool owns_storage(const ValueType& type, const CheckedModule& module) {
@@ -117,13 +104,10 @@ private:
                 return false;
             }
             const auto& fields = module_.records.at(projection->record.index).fields;
-            for (std::size_t i = 0; i < projection->index; ++i) offset += owner_parts(fields[i].type, module_);
+            offset += fields[projection->index].owner_offset;
         }
 
-        std::optional<std::size_t> slot;
-        if (const auto* param = std::get_if<ParameterRef>(&root->node)) slot = param->index;
-        if (const auto* binding = std::get_if<LocalRef>(&root->node)) slot = local(binding->definition);
-        if (const auto* binding = std::get_if<MutableLocalRef>(&root->node)) slot = local(binding->initializer);
+        const auto slot = binding_slot(root->node);
         if (!slot) {
             if (move && count != owner_parts(root->type, module_)) {
                 throw Diagnostic{DiagnosticCode::UnreleasedOwner, field.span};
@@ -132,6 +116,13 @@ private:
         }
         use_owner(*slot, field.span, live, move, offset, count);
         return true;
+    }
+
+    std::optional<std::size_t> binding_slot(const CheckedNode& node) const {
+        if (const auto* ref = std::get_if<ParameterRef>(&node)) return ref->index;
+        if (const auto* ref = std::get_if<LocalRef>(&node)) return local(ref->definition);
+        if (const auto* ref = std::get_if<MutableLocalRef>(&node)) return local(ref->initializer);
+        return std::nullopt;
     }
 
     std::optional<std::size_t> record_root(ExprId id) const {
@@ -144,13 +135,11 @@ private:
             }, borrow->source);
         }
         if (const auto* field = std::get_if<ReadField>(&expr.node)) return record_root(field->receiver);
-        if (const auto* param = std::get_if<ParameterRef>(&expr.node)) return param->index;
-        if (const auto* binding = std::get_if<MutableLocalRef>(&expr.node)) return local(binding->initializer);
-        if (const auto* binding = std::get_if<LocalRef>(&expr.node)) {
-            if (std::holds_alternative<RecordPtr>(expr.type)) return record_root(binding->definition);
-            return local(binding->definition);
+        if (const auto* binding = std::get_if<LocalRef>(&expr.node);
+            binding && std::holds_alternative<RecordPtr>(expr.type)) {
+            return record_root(binding->definition);
         }
-        return std::nullopt;
+        return binding_slot(expr.node);
     }
 
     std::optional<RecordLoan> record_loan(ExprId id) const {
@@ -192,7 +181,7 @@ private:
         const auto* pointer = std::get_if<RecordPtr>(&receiver.type);
         if (!pointer || !pointer->writable || !std::holds_alternative<ParameterRef>(receiver.node)) return false;
         return std::none_of(first + 1, first + arguments.count, [&](ExprId id) {
-            return contains_slice(fn_.expressions.at(id).type, module_);
+            return storage_shape(fn_.expressions.at(id).type, module_).borrows_bytes;
         });
     }
 
@@ -240,14 +229,10 @@ private:
                     expression(binding.value, live);
                     add_owner(local(binding.value), fn_.expressions.at(binding.value).type, live);
                 },
-                [&](const CheckedLocalDecl& binding) {
-                    expression(binding.value, live);
-                    add_owner(local(binding.value), binding.type, live);
-                },
                 [&](const CheckedAssignment& assignment) {
                     expression(assignment.value, live);
-                    if (!owns_storage(assignment.type, module_)) return;
-                    if (!add_owner(local(assignment.local.initializer), assignment.type, live)) {
+                    const bool added = add_owner(local(assignment.local.initializer), assignment.type, live);
+                    if (!added && !assignment.initializes) {
                         throw Diagnostic{DiagnosticCode::OverwriteLiveOwner, fn_.expressions.at(assignment.value).span};
                     }
                 },
@@ -301,22 +286,14 @@ private:
             [&](Widen widen) { expression(widen.value, live); },
             [&](const CheckedCall& call) { check_call(call, live); },
             [&](const TaggedValue& value) { if (value.payload) expression(*value.payload, live); },
-            [&](ResultValue value) { expression(value.value, live); },
             [&](TryResult attempt) {
                 expression(attempt.operand, live);
                 require_no_live_owners(live);
             },
             [&](const MatchExpr& match) {
                 expression(match.subject, live);
-                auto yes = live;
-                expression(match.when_true, yes);
-                expression(match.when_false, live);
-                if (yes != live) throw Diagnostic{DiagnosticCode::InconsistentOwnership, expr.span};
-            },
-            [&](const TaggedMatch& match) {
-                expression(match.subject, live);
                 const auto& type = fn_.expressions.at(match.subject).type;
-                std::vector<bool> handled(match.fallback ? tagged_case_count(type, module_.variants) : 0);
+                std::vector<bool> handled(match.has_fallback() ? tagged_case_count(type, module_.variants) : 0);
                 const auto require_discardable = [&](std::uint32_t index, Span pattern) {
                     const auto payload = tagged_payload(type, module_.variants, index);
                     if (payload && owns_storage(*payload, module_)) {
@@ -332,17 +309,18 @@ private:
                     after = std::move(branch);
                 };
                 for (const auto& arm : match.arms) {
-                    if (match.fallback) handled.at(arm.pattern.case_index) = true;
-                    if (arm.pattern.ignores_payload) require_discardable(arm.pattern.case_index, arm.pattern.tag);
                     auto branch = live;
-                    bind_owner(arm.pattern, branch);
-                    check_arm(arm.value, std::move(branch));
-                }
-                if (match.fallback) {
-                    for (std::uint32_t index = 0; index < handled.size(); ++index) {
-                        if (!handled[index]) require_discardable(index, match.fallback->pattern);
+                    if (arm.pattern) {
+                        const auto& pattern = *arm.pattern;
+                        if (!handled.empty()) handled.at(pattern.case_index) = true;
+                        if (pattern.ignores_payload) require_discardable(pattern.case_index, pattern.tag);
+                        bind_owner(pattern, branch);
+                    } else {
+                        for (std::uint32_t index = 0; index < handled.size(); ++index) {
+                            if (!handled[index]) require_discardable(index, arm.span);
+                        }
                     }
-                    check_arm(match.fallback->value, live);
+                    check_arm(arm.value, std::move(branch));
                 }
                 live = std::move(*after);
             },
@@ -395,12 +373,6 @@ private:
 }  // namespace
 
 void check_ownership(const Function& ast, const CheckedFunction& function, const CheckedModule& module) {
-    const auto tracked = [&](const ValueType& type) {
-        return owns_storage(type, module) || std::holds_alternative<RecordPtr>(type);
-    };
-    if (!std::any_of(function.parameters.begin(), function.parameters.end(), tracked) &&
-        !std::any_of(function.expressions.begin(), function.expressions.end(),
-                     [&](const CheckedExpr& expr) { return tracked(expr.type); })) return;
     OwnershipChecker(ast, function, module).check();
 }
 

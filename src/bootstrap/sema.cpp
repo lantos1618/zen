@@ -4,24 +4,24 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 namespace zen {
 namespace {
 
-using sema_detail::applied_vec_type;
 using sema_detail::bind_type_parameters;
 using sema_detail::check_signature;
 using sema_detail::find_visible_record;
-using sema_detail::is_owned_pointer;
 using sema_detail::named_record;
 using sema_detail::named_scalar;
 using sema_detail::native_parameter;
 using sema_detail::native_result;
 using sema_detail::pointer_syntax;
+using sema_detail::resolve_record_field_type;
 using sema_detail::resolve_trait_type;
-using sema_detail::type_argument;
+using sema_detail::storage_shape;
 using sema_detail::GenericFunctions;
 using sema_detail::record_application;
 using sema_detail::RecordNames;
@@ -135,7 +135,7 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
             throw Diagnostic{DiagnosticCode::DuplicateImportedName, record.name};
         }
         visible_records.named.emplace(name, RecordType{static_cast<std::uint32_t>(module.records.size())});
-        module.records.push_back({std::string(name), record.exported, {}, {}, false, {}});
+        module.records.push_back({std::string(name), record.exported, {}, {}, {}, {}});
         sources.push_back({ast, &record, nullptr, {}, record.name});
     }
 
@@ -195,7 +195,7 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
         }
         if (in_scope) visible_records.instances.emplace(std::move(key), id);
         auto bindings = bind_type_parameters(*generic.source, declaration.type_parameters, arguments);
-        module.records.push_back({std::move(symbol), declaration.exported, {}, {}, false,
+        module.records.push_back({std::move(symbol), declaration.exported, {}, {}, {},
                                   GenericRecordInstance{template_index, std::move(arguments), application}});
         sources.push_back({*generic.source, &declaration, generic.scope.get(), std::move(bindings), application});
         return id;
@@ -302,11 +302,12 @@ void check_aggregate_layouts(const std::shared_ptr<const Ast>& ast, CheckedModul
     variants.resize(module.variants.size(), State::Unseen);
     module.layout_order.reserve(module.records.size() + module.variants.size());
     const auto visit = [&](const auto& self, AggregateType aggregate, Span dependency) -> void {
-        if (const auto* variant = std::get_if<VariantType>(&aggregate)) {
-            auto& state = variants[variant->index];
-            if (state == State::Done) return;
-            if (state == State::Visiting) throw Diagnostic{DiagnosticCode::RecursiveRecordField, dependency};
-            state = State::Visiting;
+        const auto* variant = std::get_if<VariantType>(&aggregate);
+        auto& state = variant ? variants[variant->index] : records[std::get<RecordType>(aggregate).index];
+        if (state == State::Done) return;
+        if (state == State::Visiting) throw Diagnostic{DiagnosticCode::RecursiveRecordField, dependency};
+        state = State::Visiting;
+        if (variant) {
             auto& definition = module.variants[variant->index];
             const auto& source = ast->variants[variant->index - module.first_local_variant];
             for (std::size_t i = 0; i < definition.cases.size(); ++i) {
@@ -314,86 +315,42 @@ void check_aggregate_layouts(const std::shared_ptr<const Ast>& ast, CheckedModul
                 if (!payload) continue;
                 if (const auto* record = std::get_if<RecordType>(&*payload)) {
                     self(self, *record, source.cases[i].name);
-                    definition.owns_storage |= module.records[record->index].owns_storage;
                 }
+                const auto storage = storage_shape(*payload, module);
+                definition.storage.owners |= storage.owners != 0;
+                definition.storage.borrows_bytes |= storage.borrows_bytes;
             }
-            state = State::Done;
-            module.layout_order.push_back(*variant);
-            return;
-        }
-
-        const auto type = std::get<RecordType>(aggregate);
-        auto& state = records[type.index];
-        if (state == State::Done) return;
-        if (state == State::Visiting) throw Diagnostic{DiagnosticCode::RecursiveRecordField, dependency};
-        state = State::Visiting;
-        auto& definition = module.records[type.index];
-        const auto& source = sources[type.index - first_local];
-        const auto& record_ast = source.ast;
-        const auto& scope = source.scope ? foreign_scopes.at(source.scope) : visible_records;
-        const auto& fields = source.declaration->fields;
-        const auto* bindings = &source.types;
-        definition.fields.reserve(fields.size());
-        const auto add_field = [&](const RecordFieldDecl& field, std::string_view name,
-                                   const ValueType& type, bool owns) {
-            if (owns && field.exported) {
-                throw Diagnostic{DiagnosticCode::InvalidOwnedField, field.name};
-            }
-            definition.owns_storage |= owns;
-            definition.fields.push_back({std::string(name), type, field.exported, field.writable});
-        };
-        const auto layout_field = [&](const RecordFieldDecl& field) {
-            const auto name = source_text(record_ast.source, field.name);
-            if (definition.find_field(name)) {
-                throw Diagnostic{DiagnosticCode::DuplicateRecordField, field.name};
-            }
-            if (const auto scalar = named_scalar(record_ast, field.annotation, bindings)) {
-                add_field(field, name, *scalar, false);
-                return;
-            }
-            if (const auto vec = applied_vec_type(record_ast, field.annotation, bindings)) {
-                add_field(field, name, *vec, false);
-                return;
-            }
-            const auto slice_element = type_argument(record_ast, field.annotation, Builtin::SliceType);
-            if (slice_element && named_scalar(record_ast, *slice_element, bindings) == ScalarType::U8) {
-                add_field(field, name, ByteSliceType{}, false);
-                return;
-            }
-            const auto optional = type_argument(record_ast, field.annotation, Builtin::ResType);
-            const bool optional_owner = optional && is_owned_pointer(record_ast, *optional, bindings);
-            if (optional_owner || is_owned_pointer(record_ast, field.annotation, bindings)) {
-                const auto type = optional_owner ? ValueType{OptionalType{OwnedBytePtr{}}} : ValueType{OwnedBytePtr{}};
-                add_field(field, name, type, true);
-                return;
-            }
-            const auto& annotation = record_ast.type_syntax.at(field.annotation.index);
-            if (const auto nested = named_record(record_ast, field.annotation, scope, bindings)) {
-                self(self, *nested, annotation.span);
-                add_field(field, name, *nested, module.records[nested->index].owns_storage);
-                return;
-            }
-            if (std::holds_alternative<NamedType>(annotation.node)) {
-                const auto variant = scope.variants.find(source_text(record_ast.source, annotation.span));
-                if (variant != scope.variants.end()) {
-                    const auto nested = variant->second;
-                    self(self, nested, annotation.span);
-                    add_field(field, name, nested, module.variants[nested.index].owns_storage);
-                    return;
+        } else {
+            const auto type = std::get<RecordType>(aggregate);
+            auto& definition = module.records[type.index];
+            const auto& source = sources[type.index - first_local];
+            const auto& record_ast = source.ast;
+            const auto& scope = source.scope ? foreign_scopes.at(source.scope) : visible_records;
+            const auto& fields = source.declaration->fields;
+            definition.fields.reserve(fields.size());
+            for (const auto& field : fields) {
+                try {
+                    const auto name = source_text(record_ast.source, field.name);
+                    if (definition.find_field(name)) throw Diagnostic{DiagnosticCode::DuplicateRecordField, field.name};
+                    const auto field_type = resolve_record_field_type(record_ast, field.annotation, scope, source.types);
+                    const auto span = record_ast.type_syntax.at(field.annotation.index).span;
+                    if (const auto* record = std::get_if<RecordType>(&field_type)) self(self, *record, span);
+                    if (const auto* variant = std::get_if<VariantType>(&field_type)) self(self, *variant, span);
+                    const auto storage = storage_shape(field_type, module);
+                    if (storage.owners && field.exported) throw Diagnostic{DiagnosticCode::InvalidOwnedField, field.name};
+                    definition.checks_variant_tags |= needs_tag_validation(module.records, field_type);
+                    definition.fields.push_back({std::string(name), field_type, field.exported, field.writable,
+                                                 definition.storage.owners});
+                    definition.storage.owners += storage.owners;
+                    definition.storage.borrows_bytes |= storage.borrows_bytes;
+                } catch (Diagnostic& error) {
+                    if (&record_ast != ast.get()) error.span = source.application;
+                    throw;
                 }
-            }
-            throw Diagnostic{DiagnosticCode::UnsupportedRecordFieldType, annotation.span};
-        };
-        for (const auto& field : fields) {
-            try {
-                layout_field(field);
-            } catch (Diagnostic& error) {
-                if (&record_ast != ast.get()) error.span = source.application;
-                throw;
             }
         }
         state = State::Done;
-        module.layout_order.push_back(type);
+        module.layout_order.push_back(aggregate);
     };
     for (std::uint32_t i = first_local; i < module.records.size(); ++i) {
         visit(visit, RecordType{i}, sources[i - first_local].application);
@@ -555,6 +512,20 @@ void check_record_bounds(const Ast& ast, const CheckedModule& module, const Trai
     }
 }
 
+template <typename Declaration>
+std::optional<std::size_t> find_exported(const std::vector<Declaration>& declarations,
+                                         std::size_t begin, std::size_t end, std::string_view name) {
+    for (auto index = begin; index < end; ++index) {
+        const auto& entry = declarations[index];
+        if constexpr (std::is_same_v<Declaration, CheckedConstantGroup>) {
+            if (entry.exported && entry.name == name) return index;
+        } else if (entry.declaration->exported && source_text(entry.source->source, entry.declaration->name) == name) {
+            return index;
+        }
+    }
+    return std::nullopt;
+}
+
 ModuleNames collect_imports(const Ast& ast, const CheckedModule& module, const std::vector<ModuleRange>& imports) {
     ModuleNames names;
     for (std::uint32_t i = 0; i < module.first_local_function; ++i) {
@@ -567,15 +538,9 @@ ModuleNames collect_imports(const Ast& ast, const CheckedModule& module, const s
         const auto& [begin, end] = imports.at(i);
         for (const auto selection : ast.imports[i].names) {
             const auto name = source_text(ast.source, selection);
-            auto template_index = begin.templates;
-            for (; template_index < end.templates; ++template_index) {
-                const auto& generic = module.templates[template_index];
-                if (generic.declaration->exported &&
-                    source_text(generic.source->source, generic.declaration->name) == name) break;
-            }
-            if (template_index < end.templates) {
+            if (const auto index = find_exported(module.templates, begin.templates, end.templates, name)) {
                 if (names.records.constant_groups.count(name) ||
-                    !names.records.templates.emplace(name, template_index).second) {
+                    !names.records.templates.emplace(name, *index).second) {
                     throw Diagnostic{DiagnosticCode::DuplicateImportedName, selection};
                 }
                 continue;
@@ -583,26 +548,15 @@ ModuleNames collect_imports(const Ast& ast, const CheckedModule& module, const s
             if (!selected_names.insert(name).second) {
                 throw Diagnostic{DiagnosticCode::DuplicateImportedName, selection};
             }
-            auto group_index = begin.constant_groups;
-            for (; group_index < end.constant_groups; ++group_index) {
-                const auto& group = module.constant_groups[group_index];
-                if (group.exported && group.name == name) break;
-            }
-            if (group_index < end.constant_groups) {
+            if (const auto index = find_exported(module.constant_groups, begin.constant_groups, end.constant_groups, name)) {
                 if (names.records.templates.count(name)) {
                     throw Diagnostic{DiagnosticCode::DuplicateImportedName, selection};
                 }
-                names.records.constant_groups.emplace(name, group_index);
+                names.records.constant_groups.emplace(name, *index);
                 continue;
             }
-            auto generic_index = begin.generic_functions;
-            for (; generic_index < end.generic_functions; ++generic_index) {
-                const auto& generic = module.generic_functions[generic_index];
-                if (generic.declaration->exported &&
-                    source_text(generic.source->source, generic.declaration->name) == name) break;
-            }
-            if (generic_index < end.generic_functions) {
-                names.generics.emplace(name, generic_index);
+            if (const auto index = find_exported(module.generic_functions, begin.generic_functions, end.generic_functions, name)) {
+                names.generics.emplace(name, *index);
                 continue;
             }
             if (const auto record = module.find_record(name); record &&
@@ -732,17 +686,9 @@ std::vector<const Function*> collect_function_signatures(const Ast& ast, Checked
 }
 
 std::uint32_t check_native_bindings(const Ast& ast, CheckedModule& module, HostTarget host,
-                                     const ModuleNames& names, const GenericFunctions& generics,
-                                     const std::vector<const Function*>& concrete_functions) {
+                                     const ModuleNames& names, const GenericFunctions& generics) {
     // Keep sibling NativeFunctionIds stable while resolving only this file's binding names.
     const auto first_native = static_cast<std::uint32_t>(module.natives.size());
-    for (const auto& native : module.natives) {
-        const auto function = names.functions.find(zen_name_from_c_symbol(native.symbol));
-        if (function != names.functions.end() && function->second.index >= module.first_local_function) {
-            throw Diagnostic{DiagnosticCode::ConflictingNativeSymbol,
-                              concrete_functions[function->second.index - module.first_local_function]->name};
-        }
-    }
     module.natives.reserve(first_native + ast.natives.size());
     const auto bindings = collect_ffi_bindings(ast);
     const auto host_index = static_cast<std::size_t>(host);
@@ -794,39 +740,36 @@ void check_function_bodies(const Ast& ast, CheckedModule& module, const ModuleNa
         const FunctionId id{module.first_local_function + i};
         sema_detail::BodyChecker body(ast, fn, names.functions, names.records, module, methods, first_native, generics);
         body.check(id);
-        sema_detail::check_ownership(fn, module.functions[id.index], module);
     }
     generics.check_instances(names.functions, methods, first_native);
+}
+
+template<class Item, class Index = std::uint32_t>
+std::optional<Index> named_index(const std::vector<Item>& entries, std::string_view name, Index first = 0) {
+    for (auto i = first; i < entries.size(); ++i) {
+        if (entries[i].name == name) return i;
+    }
+    return std::nullopt;
 }
 
 }  // namespace
 
 std::optional<std::uint32_t> RecordDefinition::find_field(std::string_view name) const {
-    for (std::uint32_t i = 0; i < fields.size(); ++i) {
-        if (fields[i].name == name) return i;
-    }
-    return std::nullopt;
+    return named_index(fields, name);
 }
 
 std::optional<RecordType> CheckedModule::find_record(std::string_view name) const {
-    for (std::uint32_t i = 0; i < records.size(); ++i) {
-        if (records[i].name == name) return RecordType{i};
-    }
+    if (auto index = named_index(records, name)) return RecordType{*index};
     return std::nullopt;
 }
 
 std::optional<VariantType> CheckedModule::find_variant(std::string_view name) const {
-    for (std::uint32_t i = 0; i < variants.size(); ++i) {
-        if (variants[i].name == name) return VariantType{i};
-    }
+    if (auto index = named_index(variants, name)) return VariantType{*index};
     return std::nullopt;
 }
 
 std::optional<std::size_t> CheckedModule::find_trait(std::string_view name) const {
-    for (std::size_t i = 0; i < traits.size(); ++i) {
-        if (traits[i].name == name) return i;
-    }
-    return std::nullopt;
+    return named_index(traits, name, std::size_t{0});
 }
 
 bool CheckedModule::implements_trait(RecordType record, std::size_t trait) const {
@@ -836,10 +779,13 @@ bool CheckedModule::implements_trait(RecordType record, std::size_t trait) const
 
 std::optional<NativeFunctionId> CheckedModule::find_native(std::string_view name,
                                                             std::uint32_t first_native) const {
-    for (std::uint32_t i = first_native; i < natives.size(); ++i) {
-        if (natives[i].name == name) return NativeFunctionId{i};
-    }
+    if (auto index = named_index(natives, name, first_native)) return NativeFunctionId{*index};
     return std::nullopt;
+}
+
+bool needs_tag_validation(const std::vector<RecordDefinition>& records, const ValueType& type) {
+    if (const auto* record = std::get_if<RecordType>(&type)) return records.at(record->index).checks_variant_tags;
+    return std::holds_alternative<VariantType>(type);
 }
 
 std::size_t tagged_case_count(const ValueType& type, const std::vector<VariantDefinition>& variants) {
@@ -886,7 +832,7 @@ std::variant<CheckedModule, Diagnostic> check(const std::shared_ptr<const Ast>& 
     check_traits(ast, module, names.records, names.functions, generics, names.traits);
     const auto methods = check_implementations(ast, module, names.records, names.traits, names.functions);
     check_record_bounds(ast, module, names.traits);
-    const auto first_native = check_native_bindings(ast, module, host, names, generics, functions);
+    const auto first_native = check_native_bindings(ast, module, host, names, generics);
     generics.capture_scope(names.functions, methods, names.traits);
 
     check_function_bodies(ast, module, names, methods, first_native, generics, functions);

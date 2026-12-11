@@ -1,0 +1,42 @@
+{Arguments, CheckedAssignment, CheckedBody, CheckedGuardReturn, CheckedTest, PayloadBinding, ExprId} = checked_body
+{CompileError} = diagnostic
+{TypeId} = primitives
+{SignatureTable} = signature_table
+{Vector} = storage
+
+IrFlowId* = { index*: usize }
+IrLoop* = { condition*: ExprId, body*: IrFlowId }
+IrArm* = { result*: ExprId, binding*: PayloadBinding }
+IrCaseTag* = { number*: usize }
+IrMatchArm* = { tags*: Arguments, exit*: IrArm }
+IrMatch* = { subject*: ExprId, arms*: Arguments, is_result*: usize }
+
+IrFlowNode* =
+    | Let: CheckedAssignment
+    | Set: CheckedAssignment
+    | Evaluate: ExprId
+    | Return: ExprId
+    | Guard: CheckedGuardReturn
+    | Loop: IrLoop
+    | Match: IrMatch
+
+IrFlowStep* = { next*: IrFlowId, node*: IrFlowNode }
+
+VerifiedControl* = {
+    entry: IrFlowId,
+    steps:: Vector<IrFlowStep>,
+    arms:: Vector<IrMatchArm>,
+    tags:: Vector<IrCaseTag>,
+}
+
+valid_test*: (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, test: CheckedTest) bool
+
+lower_control*: (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, result_type: TypeId) Res<VerifiedControl, CompileError>
+
+VerifiedControl.impl({
+    first*: (self: Ptr<VerifiedControl>) IrFlowId
+    step*: (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep
+    arm*: (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm
+    tag*: (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize
+    release*: (self: VerifiedControl) ()
+})

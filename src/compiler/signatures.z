@@ -1,6 +1,6 @@
 {DiagnosticCode, error_at} = diagnostic
 {Specialization, select_specialization} = generics
-{ImplSource, check_header_methods} = impls
+{ImplSource} = impls
 {is_record_node, next_top_level} = imports
 {RecordUnit, append_constant_group, collect_header_constants,
  discard_signatures, is_constant_group, is_variant_declaration} = signature_entries
@@ -40,7 +40,7 @@ collect_signatures = (storage: SignatureBuilder, sources: ModuleSources, row: us
 
 check_header_row = (sources: ModuleSources, row: usize) Res<CompileError> {
     !sources.header.cst.is_kind(row, CstKind.impl) ? check_header_declaration(sources, row)
-    check_header_methods(sources.header, sources.local, row) ? .Some(error) => Res.Some(error)
+    sources.header.check_header_methods(sources.local, row) ? .Some(error) => Res.Some(error)
     check_module_trait(sources, row)
 }
 
@@ -127,4 +127,3 @@ load_signatures = (sources: ModuleSources, first: usize) Res<SignatureTable, Com
     imports = collect_catalog_imports(storage, sources, ImportPass.Constants()).try();
     load_declarations(imports, sources, first)
 }
-

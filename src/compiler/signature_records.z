@@ -3,7 +3,7 @@
 {TypeCode, read_scalar_type, no_type} = primitives
 {DiagnosticCode, error_at, header_error_at} = diagnostic
 {SpecializationParameter, read_specialization_parameter, read_specialization_parameters} = generics
-{ImplSource, check_trait_members, find_aggregate} = impls
+{ImplSource} = impls
 {catalog_module_of, catalog_record_selected, catalog_type_visible,
  is_record_node, is_trait_node, next_top_level, record_member_name} = imports
 {build_record_layouts} = record_layouts
@@ -202,13 +202,13 @@ check_module_trait = (sources: ModuleSources, impl: usize) Res<CompileError> {
     trait = cst.child(impl, CstField.trait);
     (trait == cst.len()) ? Res.None()
     name = cst.span_at(trait);
-    declared = find_aggregate(header, name);
-    (declared != cst.len()) ? check_trait_members(header, header, impl, declared, false)
+    declared = header.find_aggregate(name);
+    (declared != cst.len()) ? header.check_trait_members(header, impl, declared, false)
     unit = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceRecord());
     tree = cst_view(sources.interface.cst);
     find_type_declaration(unit, tree, header.text, name, tree.child(tree.root(), CstField.any),
         TypeDeclarationLookup.SelectedTrait()) ? .Some(candidate) =>
-        check_trait_members(header, sources.interface, impl, candidate.offset, true)
+        header.check_trait_members(sources.interface, impl, candidate.offset, true)
     Res.Some(header_error_at(DiagnosticCode.UnknownImplTrait(), name))
 }
 
@@ -246,7 +246,7 @@ scan_bound_impls = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>
         trait = cst.span_at(cst.child(row, CstField.trait));
         cst.is_kind(row, CstKind.impl) && same_name_in(source.text, name, spelling, argument.name) &&
             matches_bound_trait(unit, tree, first, trait, declared, local) ?
-            check_trait_members(source, unit.sources.interface, row, declared.offset, local)
+            source.check_trait_members(unit.sources.interface, row, declared.offset, local)
         row = next_top_level(cst, row);
     });
     local ? Res.Some(declaration_error(argument.origin, DiagnosticCode.UnsatisfiedTraitBound(), argument.name))
@@ -264,7 +264,7 @@ matches_bound_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNode
 selected_local_trait = (unit: Ptr<RecordUnit>, tree: Ptr<Cst>, first: Res<CstNodeId>, name: Span,
                         declared: CstNodeId) bool {
     header = unit.sources.header;
-    (find_aggregate(header, name) != header.cst.len()) ? false
+    (header.find_aggregate(name) != header.cst.len()) ? false
     find_type_declaration(unit, tree, header.text, name, first, TypeDeclarationLookup.SelectedTrait()) ?
         .Some(candidate) => candidate.offset == declared.offset
     false

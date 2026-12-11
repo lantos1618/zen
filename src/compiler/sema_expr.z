@@ -6,13 +6,10 @@
  memory_argument_type, memory_signature, make_checked_body} = checked_body
 {CompileError, DiagnosticCode, error_at} = diagnostic
 {ImplSource} = impls
-{Parameters, CheckedSignature, SignatureTable, CheckedConstant, FunctionId, SourceFile,
- declaration_file, declaration_source, find_signature, find_method, record_by_type,
- is_record_signature, is_optional_record, optional_payload_type, is_record_borrow,
- is_header_generic, is_header_template, is_interface_template, interface_record_origin,
- ResultCases, result_cases, result_error_matches, is_mutable_record, record_value_type,
- find_constant, is_variant_signature, variant_payload_type, type_borrows_bytes, type_owns_storage,
- can_copy_record_bytes} = signature_table
+{Parameters, CheckedSignature, SignatureTable, CheckedConstant, FunctionId, SourceFile, declaration_file,
+ declaration_source, find_signature, find_method, is_record_signature, is_header_generic, is_header_template,
+ is_interface_template, interface_record_origin, ResultCases, find_constant, is_variant_signature,
+ variant_payload_type} = signature_table
 {Vector, new_dyn_vec, push_mut, extend, truncate_mut} = storage
 {Span, CstList, CstNodeId, CstField, CstKind, span_at, is_kind, child, child_list, empty_span,
  unparen, same_name_in, read_string_literal, same_name, type_name_is} = syntax
@@ -83,7 +80,7 @@ ExpressionChecker* = {
 
     check_expression* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
                         hint: TypeId) Res<CheckedExpression, CompileError> {
-        check_expression_in_statement(self, signatures, expression, hint, no_type())
+        self.check_expression_in_statement(signatures, expression, hint, no_type())
     },
 
     check_typed_expression* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
@@ -93,24 +90,24 @@ ExpressionChecker* = {
 
     check_statement_expression* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
                                   expected: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-        checked = check_expression_in_statement(self, signatures, row, expected, try_return);
-        require_expression_type(self, signatures, checked, expected)
+        checked = self.check_expression_in_statement(signatures, row, expected, try_return);
+        self.require_expression_type(signatures, checked, expected)
     },
 
     check_usize_assignment* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
                               row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-        expression = check_expression_in_statement(self, signatures, row, TypeId(index: TypeCode.usize), try_return).try();
-        widen_usize_value(self, signatures, expression)
+        expression = self.check_expression_in_statement(signatures, row, TypeId(index: TypeCode.usize), try_return).try();
+        self.widen_usize_value(signatures, expression)
     },
 
     check_try* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId,
                  return_type: TypeId) Res<CheckedExpression, CompileError> {
         cst = self.input.cst;
         (cst.child(row, CstField.error) != cst.len()) ? Res.Err(error_at(DiagnosticCode.TryErrorArgument(), cst.span_at(row)))
-        operand = check_expression_in_statement(self, signatures, cst.child(row, CstField.operand), no_type(), return_type).try();
-        result_cases(signatures, operand.result_type) ? .Some(input) =>
-            check_try_result(self, signatures, row, expected, return_type, operand.id, input)
-        Res.Err(error_at(DiagnosticCode.TryRequiresResult(), self.input.cst.span_at(row)))
+        operand = self.check_expression_in_statement(signatures, cst.child(row, CstField.operand), no_type(), return_type).try();
+        signatures.result_cases(operand.result_type) ? .Some(input) =>
+            self.check_try_result(signatures, row, expected, return_type, operand.id, input)
+        Res.Err(error_at(DiagnosticCode.TryRequiresResult(), self.span_at(row)))
     },
 
     check_bound_expression* = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
@@ -127,11 +124,742 @@ ExpressionChecker* = {
 
     store_expression* = (self: MutPtr<ExpressionChecker>, row: usize, result_type: TypeId,
                         node: CheckedExprNode) Res<CheckedExpression, CompileError> {
-        store_expression_at(self, row, self.input.cst.span_at(row), result_type, node)
+        span = self.span_at(row);
+        self.store_expression_at(row, span, result_type, node)
     },
 
     append_checked_arguments* = (self: MutPtr<ExpressionChecker>, values: Vector<CheckedArgument>, span: Span) Res<Arguments, CompileError> {
         store_arguments(self.arguments, values, span)
+    },
+
+    span_at = (self: MutPtr<ExpressionChecker>, row: usize) Span { self.input.cst.span_at(row) },
+
+    check_name = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize) Res<CheckedExpression, CompileError> {
+        name = self.span_at(row);
+        resolved = self.lookup_binding(signatures, name);
+        self.read_bound_name(signatures, row, name, resolved)
+    },
+
+    read_bound_name = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                       name: Span, resolved: Binding) Res<CheckedExpression, CompileError> {
+        resolved ?
+            | .Parameter(index) => self.store_expression_at(row, name, signatures.parameter(self.parameters, index).type_id,
+                CheckedExprNode.Parameter(index))
+            | .Local(binding) => self.check_local_reference(row, name, binding)
+            | .Missing => Res.Err(error_at(DiagnosticCode.UnknownName(), name))
+    },
+
+    check_local_reference = (self: MutPtr<ExpressionChecker>, row: usize, name: Span, binding: LocalBinding) Res<CheckedExpression, CompileError> {
+        local = CheckedLocalRef(name: binding.name, writable: local_writability(binding.mode), initializer: binding.initializer);
+        self.store_expression_at(row, name, binding.result_type, CheckedExprNode.Local(local))
+    },
+
+    store_expression_at = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId,
+                           node: CheckedExprNode) Res<CheckedExpression, CompileError> {
+        self.store_evaluated(row, span, result_type, node, ExpressionEvaluation.Inline())
+    },
+
+    store_evaluated = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId,
+                       node: CheckedExprNode, evaluation: ExpressionEvaluation) Res<CheckedExpression, CompileError> {
+        expression = CheckedExpr(span: span, type_id: result_type, node: node, evaluation: evaluation);
+        self.expressions.push_mut(expression) ? .Some(_) => Res.Err(error_at(DiagnosticCode.AllocationFailed(), span))
+        id = ExprId(index: self.expressions.len());
+        Res.Ok(CheckedExpression(row: row, id: id, result_type: result_type))
+    },
+
+    check_integer_literal = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId, limit: usize,
+                             error: DiagnosticCode) Res<CheckedExpression, CompileError> {
+        parse_literal(self.input.text, span, limit) ? .Some(value) =>
+            self.store_expression_at(row, span, result_type, CheckedExprNode.Integer(value))
+        Res.Err(error_at(error, span))
+    },
+
+    check_literal = (self: MutPtr<ExpressionChecker>, row: usize, hint: TypeId) Res<CheckedExpression, CompileError> {
+        span = self.span_at(row);
+        (hint.index == TypeCode.usize) ?
+            self.check_integer_literal(row, span, hint, 0xffffffffffffffff, DiagnosticCode.InvalidUsizeLiteral())
+        (hint.index == TypeCode.word) ? self.check_integer_literal(row, span, hint, 65535, DiagnosticCode.InvalidU16Literal())
+        self.check_integer_literal(row, span, TypeId(index: TypeCode.byte), 255, DiagnosticCode.InvalidByteLiteral())
+    },
+
+    operand_propagates = (self: MutPtr<ExpressionChecker>, operand: ExprId) bool {
+        self.expressions.at(operand.index - 1).propagates_error()
+    },
+
+    check_call_arguments = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, list: Ptr<CstList>,
+                            parameters: CallParameters, receiver: Res<CheckedExpression>, span: Span, try_return: TypeId) Res<ApplicationArguments, CompileError> {
+        values ::= new_dyn_vec<CheckedArgument>();
+        staged = receiver ?
+            | .Some(value) => stage_receiver(values, value, self.span_at(value.row))
+            | .None => Res.None();
+        staged ? .Some(error) => discard_arguments(values, error)
+        first = values.len();
+        propagates ::= first != 0 && self.operand_propagates(values.at(0).value);
+        cursor ::= list.first;
+        index :: usize = 0;
+        while(index < list.count, {
+            row = cursor.offset;
+            input = self.check_call_input(signatures, parameters, first + index, row, values, try_return);
+            append_checked_argument(values, input) ? .Some(error) => discard_arguments(values, error)
+            propagates = propagates || self.operand_propagates(values.at(first + index).value);
+            cursor.advance_sibling(list.tree);
+            index = index + 1;
+        });
+        arguments = store_arguments(self.arguments, values, span).try();
+        Res.Ok(ApplicationArguments(values: arguments, evaluation: expression_evaluation(try_return.index != 0 && propagates)))
+    },
+
+    check_call_input = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, parameters: CallParameters,
+                        index: usize, row: usize, prior: Ptr<Vector<CheckedArgument>>, try_return: TypeId) Res<CheckedCallInput, CompileError> {
+        parameters ?
+            | .Signature(signature) => self.check_signature_input(signatures, signature, index, row, prior, try_return)
+            | .Memory(second) => self.check_input_value(signatures, row, index, memory_argument_type(index, second), no_type())
+    },
+
+    check_signature_input = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
+                             index: usize, row: usize, prior: Ptr<Vector<CheckedArgument>>, try_return: TypeId) Res<CheckedCallInput, CompileError> {
+        is_record_signature(signature) ? self.check_field_argument(signatures, row, signature, prior)
+        self.check_input_value(signatures, row, index, signatures.parameter(signature.parameters, index).type_id, try_return)
+    },
+
+    check_input_value = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, index: usize,
+                         expected: TypeId, try_return: TypeId) Res<CheckedCallInput, CompileError> {
+        value = self.check_typed_operand(signatures, row, expected, try_return).try();
+        Res.Ok(CheckedCallInput(argument: CheckedArgument(slot: index, value: value.id, binding: empty_span()),
+            span: self.span_at(row)))
+    },
+
+    check_named_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, call: usize,
+                        callee: FunctionId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        signature = signatures.at(callee.index);
+        span = cst.span_at(call);
+        callable_error(signature, span) ?
+            .Some(error) => Res.Err(error)
+        signature.argument_type.index == 0 && !matches_call_type_arguments(self.input.text, cst, signatures, call, signature, self.in_template) ?
+            Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(call)))
+        arguments = cst.child_list(call, CstField.arguments);
+        constructs_record = is_record_signature(signature);
+        expected = constructs_record ?
+            | true => signature.record.count
+            | false => signature.parameters.count;
+        (arguments.count != expected) ? Res.Err(error_at(argument_count_error(constructs_record), arguments.span))
+        self.check_application(signatures, call, callee, signature, arguments, Res.None(), try_return)
+    },
+
+    check_application = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         callee: FunctionId, signature: CheckedSignature, list: Ptr<CstList>,
+                         receiver: Res<CheckedExpression>, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        span = self.span_at(row);
+        arguments = self.check_call_arguments(signatures, list, CallParameters.Signature(signature), receiver, span, try_return).try();
+        is_record_signature(signature) ?
+            self.store_expression_at(row, span, signature.result_type, CheckedExprNode.Record(arguments.values))
+        node = CheckedExprNode.Call(CheckedCall(callee: callee, arguments: arguments.values));
+        self.store_evaluated(row, span, signature.result_type, node, arguments.evaluation)
+    },
+
+    checked_widen = (self: MutPtr<ExpressionChecker>, receiver: CheckedExpression, row: usize, span: Span,
+                     result_type: TypeId) Res<CheckedExpression, CompileError> {
+        from = receiver.result_type;
+        boolean_to_usize = from.index == TypeCode.bool && result_type.index == TypeCode.usize;
+        !(boolean_to_usize || from.index == TypeCode.byte || from.index == TypeCode.word || from.index == result_type.index) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedU8(), span))
+        self.store_expression(row, result_type, CheckedExprNode.Widen(receiver.id))
+    },
+
+    check_res_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                             hint: TypeId, name: Span) Res<CheckedExpression, CompileError> {
+        source = self.input.text;
+        ok = source.type_name_is(name, ResCase.ok);
+        (ok || source.type_name_is(name, ResCase.error)) ? self.check_result_constructor(signatures, row, hint, ok)
+        some = source.type_name_is(name, ResCase.some);
+        !(some || source.type_name_is(name, ResCase.none)) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
+        payload = signatures.optional_payload_type(hint);
+        (payload.index == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedOptionalWord(), self.span_at(row)))
+        expected = some ? | true => payload | false => no_type();
+        self.check_constructor(signatures, row, Constructor(family: TaggedFamily.Optional(), type_id: hint, payload_type: expected, tag: 0))
+    },
+
+    check_result_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                                hint: TypeId, ok: bool) Res<CheckedExpression, CompileError> {
+        signatures.result_cases(hint) ? .Some(cases) =>
+            self.check_result_constructor_payload(signatures, row, hint, ok, cases)
+        Res.Err(error_at(DiagnosticCode.ExpectedResult(), self.span_at(row)))
+    },
+
+    check_result_constructor_payload = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                                        hint: TypeId, ok: bool, cases: ResultCases) Res<CheckedExpression, CompileError> {
+        payload = ok ? | true => cases.ok | false => cases.error;
+        slot = ok ? | true => ResultSlot.ok | false => ResultSlot.error;
+        self.check_constructor(signatures, row,
+            Constructor(family: TaggedFamily.Result(), type_id: hint, payload_type: payload, tag: slot))
+    },
+
+    check_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         constructor: Constructor) Res<CheckedExpression, CompileError> {
+        list = self.input.cst.child_list(row, CstField.arguments);
+        empty = constructor.payload_type.index == 0;
+        expected :: usize = empty ? | true => 0 | false => 1;
+        (list.count != expected) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), list.span))
+        empty ? self.store_constructor(row, constructor, ExprId(index: 0))
+        value = self.check_typed_expression(signatures, list.first.offset, constructor.payload_type).try();
+        self.store_constructor(row, constructor, value.id)
+    },
+
+    store_constructor = (self: MutPtr<ExpressionChecker>, row: usize, constructor: Constructor,
+                         payload: ExprId) Res<CheckedExpression, CompileError> {
+        value = CheckedTagged(family: constructor.family, tag: constructor.tag, payload: payload);
+        self.store_expression(row, constructor.type_id, CheckedExprNode.Tagged(value))
+    },
+
+    check_member_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, hint: TypeId,
+                         member: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        receiver = cst.child(member, CstField.object);
+        qualifier = cst.span_at(receiver);
+        name = cst.span_at(cst.child(member, CstField.property));
+        !cst.is_kind(receiver, CstKind.identifier) ? self.check_receiver_call(signatures, row, receiver, name, try_return)
+        self.input.text.type_name_is(qualifier, "Res") ?
+            self.check_res_constructor(signatures, row, hint, name)
+        binding = self.lookup_binding(signatures, qualifier);
+        !binding_exists(binding) ? self.check_qualified_call(signatures, row, qualifier, name)
+        value = self.read_bound_name(signatures, receiver, qualifier, binding).try();
+        self.check_member_receiver(signatures, row, name, value, try_return)
+    },
+
+    check_qualified_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                            qualifier: Span, name: Span) Res<CheckedExpression, CompileError> {
+        self.find_group(signatures, qualifier, true) ? .Some(group) =>
+            self.check_variant_constructor(signatures, row, group, name)
+        Res.Err(error_at(DiagnosticCode.UnknownName(), qualifier))
+    },
+
+    check_receiver_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                           receiver: usize, name: Span, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        hint = widening_type(self.input.text, name);
+        value = self.check_call_operand(signatures, receiver, hint, try_return).try();
+        self.check_member_receiver(signatures, row, name, value, try_return)
+    },
+
+    find_group = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span,
+                  variant: bool) Res<CheckedSignature> {
+        find_signature(self.input.text, signatures, name) ? .Some(id) =>
+            visible_group(signatures.at(id.index), variant)
+        Res.None()
+    },
+
+    check_variant_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                                 group: CheckedSignature, name: Span) Res<CheckedExpression, CompileError> {
+        find_constant(self.input.text, signatures, group, name) ? .Some(value) =>
+            self.check_variant_case(signatures, row, group, value)
+        Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), name))
+    },
+
+    check_variant_case = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                          group: CheckedSignature, member: CheckedConstant) Res<CheckedExpression, CompileError> {
+        member.value ?
+            | .Integer(tag) => self.check_constructor(signatures, row, Constructor(family: TaggedFamily.Variant(),
+                type_id: member.type_id, payload_type: variant_payload_type(signatures, group, tag), tag: tag))
+            | .Bytes(_) => Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), self.span_at(row)))
+    },
+
+    check_member_receiver = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                             name: Span, value: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        source = self.input.text;
+        cst = self.input.cst;
+        owner = receiver_record_type(signatures, value.result_type);
+        find_method(source, signatures, owner, name) ? .Some(callee) =>
+            self.check_method_call(signatures, row, callee, value, try_return)
+        self.operand_propagates(value.id) ?
+            self.check_receiver_function(signatures, row, name, value, try_return)
+        source.type_name_is(name, "slice_unchecked") ?
+            self.check_memory_call(signatures, row, value, MemoryOp.View())
+        source.type_name_is(name, "copy_from_unchecked") ?
+            self.check_memory_call(signatures, row, value, MemoryOp.Copy())
+        source.type_name_is(name, "store_byte_unchecked") ?
+            self.check_memory_call(signatures, row, value, MemoryOp.StoreByte())
+        source.type_name_is(name, "replace") ?
+            self.check_replace(signatures, row, value)
+        length = source.type_name_is(name, "len");
+        widen_to = widening_type(source, name);
+        !(length || widen_to.index != 0) ?
+            self.check_receiver_function(signatures, row, name, value, try_return)
+        arguments = cst.child_list(row, CstField.arguments);
+        (arguments.count != 0) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
+        length && value.result_type.index != TypeCode.slice ? Res.Err(error_at(DiagnosticCode.ExpectedSlice(), cst.span_at(value.row)))
+        length ? self.store_expression(row, TypeId(index: TypeCode.usize), CheckedExprNode.SliceLength(value.id))
+        self.checked_widen(value, row, cst.span_at(value.row), widen_to)
+    },
+
+    check_receiver_function = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                               name: Span, receiver: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        find_signature(self.input.text, signatures, name) ? .Some(callee) =>
+            self.check_function_receiver(signatures, row, name, receiver, callee, try_return)
+        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
+    },
+
+    check_function_receiver = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                               name: Span, receiver: CheckedExpression, callee: FunctionId,
+                               try_return: TypeId) Res<CheckedExpression, CompileError> {
+        signature = signatures.at(callee.index);
+        (signature.parameters.count == 0) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
+        expected = signatures.parameter(signature.parameters, 0).type_id;
+        actual = receiver.result_type;
+        slice_receiver = expected.index == TypeCode.slice && actual.index == expected.index;
+        record_receiver = signatures.is_record_borrow(expected) && signature.result_type.index != TypeCode.slice &&
+            (actual.index == expected.index || actual.index == signatures.record_value_type(expected).index);
+        !(slice_receiver || record_receiver) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
+        self.check_method_call(signatures, row, callee, receiver, try_return)
+    },
+
+    check_replace = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                     receiver: CheckedExpression) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        pointer = signatures.is_mutable_record(receiver.result_type) && cst.is_kind(receiver.row, CstKind.identifier);
+        !(pointer || self.writable_record_place(signatures, receiver)) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedMutableReceiver(), cst.span_at(receiver.row)))
+        type_id = receiver_record_type(signatures, receiver.result_type);
+        signatures.borrows_bytes(type_id) ?
+            Res.Err(error_at(DiagnosticCode.BorrowedRecordReplacement(), cst.span_at(receiver.row)))
+        arguments = cst.child_list(row, CstField.arguments);
+        (arguments.count != 1) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
+        replacement = arguments.first.offset;
+        value = self.check_typed_expression(signatures, replacement, type_id).try();
+        self.store_expression(row, type_id,
+            CheckedExprNode.Replace(CheckedReplace(receiver: receiver.id, value: value.id)))
+    },
+
+    writable_record_place = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                             expression: CheckedExpression) bool {
+        !(self.writable_place(signatures, expression.id) && is_borrowable_place(self.input.cst, expression.row)) ? false
+        signatures.record_for(expression.result_type) ? .Some(record) => is_record_signature(record)
+        false
+    },
+
+    check_memory_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         address: CheckedExpression, op: MemoryOp) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        (address.result_type.index != TypeCode.optional_address) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedOptionalAddress(), cst.span_at(address.row)))
+        args = cst.child_list(row, CstField.arguments);
+        memory = memory_signature(op);
+        (args.count != memory.arity) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), args.span))
+        arguments = self.check_call_arguments(signatures, args, CallParameters.Memory(memory.second_parameter), Res.Some(address), cst.span_at(row), no_type()).try();
+        self.store_expression(row, memory.result_type,
+            CheckedExprNode.Memory(CheckedMemoryCall(op: op, arguments: arguments.values)))
+    },
+
+    check_method_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         callee: FunctionId, receiver: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        signature = signatures.at(callee.index);
+        method = cst.span_at(cst.child(row, CstField.callee));
+        !catalog_method_visible(signatures, signature, method, self.template_argument.index != 0) ?
+            Res.Err(error_at(DiagnosticCode.UnknownFunction(), method))
+        arguments = cst.child_list(row, CstField.arguments);
+        (arguments.count + 1 != signature.parameters.count) ?
+            Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
+        expected = signatures.parameter(signature.parameters, 0).type_id;
+        value = self.check_value_type(signatures, receiver, expected).try();
+        self.check_application(signatures, row, callee, signature, arguments, Res.Some(value), try_return)
+    },
+
+    check_slice_index = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                         row: usize) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        receiver = cst.child(row, CstField.array);
+        slice = self.check_typed_expression(signatures, receiver, TypeId(index: TypeCode.slice)).try();
+        offset = self.check_expression(signatures, cst.child(row, CstField.index), TypeId(index: TypeCode.usize)).try();
+        type_id = offset.result_type.index;
+        !(type_id == TypeCode.byte || type_id == TypeCode.word || type_id == TypeCode.usize) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedUnsignedIndex(), cst.span_at(offset.row)))
+        index = CheckedSliceIndex(slice: slice.id, offset: offset.id);
+        self.store_expression(row, TypeId(index: TypeCode.byte), CheckedExprNode.SliceIndex(index))
+    },
+
+    visible_field_index = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, record: CheckedSignature, name: Span) usize {
+        field_source = declaration_source(signatures, record);
+        private_visible = self.in_template || !interface_record_origin(record.origin);
+        source = self.input.text;
+        index :: usize = 0;
+        while(index < record.record.count, {
+            field = signatures.field(record.record, index);
+            (private_visible || field.exported != 0) && same_name_in(field_source, field.name, source, name) ? index
+            index = index + 1;
+        });
+        index
+    },
+
+    check_field_argument = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                            record: CheckedSignature, prior: Ptr<Vector<CheckedArgument>>) Res<CheckedCallInput, CompileError> {
+        cst = self.input.cst;
+        !cst.is_kind(row, CstKind.named_argument) ?
+            Res.Err(error_at(DiagnosticCode.RecordConstructorArguments(), cst.span_at(row)))
+        name = cst.span_at(cst.child(row, CstField.name));
+        index = self.visible_field_index(signatures, record, name);
+        (index == record.record.count || has_argument_slot(prior, index)) ?
+            Res.Err(error_at(DiagnosticCode.RecordConstructorArguments(), name))
+        field = signatures.field(record.record, index);
+        self.check_input_value(signatures, cst.child(row, CstField.value), index, field.type_id, no_type())
+    },
+
+    check_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                  hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        source = self.input.text;
+        cst = self.input.cst;
+        callee = cst.child(row, CstField.callee);
+        cst.is_kind(callee, CstKind.member) && cst.child(row, CstField.type_arguments) != cst.len() ?
+            Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
+        cst.is_kind(callee, CstKind.member) ?
+            self.check_member_call(signatures, row, hint, callee, try_return)
+        !cst.is_kind(callee, CstKind.identifier) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
+
+        name = cst.span_at(callee);
+        binding_exists(self.lookup_binding(signatures, name)) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
+        source.type_name_is(name, RecordStorageName.at) ? self.check_record_storage_call(signatures, row, false)
+        source.type_name_is(name, RecordStorageName.bytes) ? self.check_record_storage_call(signatures, row, true)
+        ordinary_call = cst.child(row, CstField.type_arguments) == cst.len();
+        argument_return = ordinary_call ? | true => try_return | false => no_type();
+        self.catalog_callee(signatures, row, name, hint) ? .Some(function) =>
+            self.check_named_call(signatures, row, function, argument_return)
+        (self.template_argument.index != 0) ? Res.Err(error_at(DiagnosticCode.UnknownFunction(), name))
+        find_signature(source, signatures, name) ? .Some(function) =>
+            self.check_named_call(signatures, row, function, argument_return)
+        Res.Err(error_at(DiagnosticCode.UnknownFunction(), name))
+    },
+
+    check_record_storage_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                                 view: bool) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        types = cst.child_list(row, CstField.type_arguments);
+        (types.count != 1) ? Res.Err(error_at(DiagnosticCode.MissingSpecialization(), types.span))
+        name = cst.span_at(types.first.offset);
+        type_id = self.checked_template_argument(signatures, name);
+        !signatures.can_copy_record_bytes(type_id) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedRecord(), name))
+        arguments = cst.child_list(row, CstField.arguments);
+        count :: usize = view ? | true => 1 | false => 2;
+        (arguments.count != count) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
+        argument = arguments.first.offset;
+        view ? self.check_record_bytes(signatures, row, argument, type_id)
+        second ::= arguments.first;
+        !second.advance_sibling(arguments.tree) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
+        bytes = self.check_typed_expression(signatures, argument, TypeId(index: TypeCode.slice)).try();
+        self.check_record_offset(signatures, row, bytes, second.offset, type_id)
+    },
+
+    check_record_bytes = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                          argument: usize, type_id: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        !is_borrowable_place(cst, argument) ? Res.Err(error_at(DiagnosticCode.BorrowRequiresBinding(), cst.span_at(argument)))
+        value = self.check_typed_expression(signatures, argument, type_id).try();
+        self.store_expression(row, TypeId(index: TypeCode.slice), CheckedExprNode.RecordBytes(value.id))
+    },
+
+    check_record_offset = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                           slice: CheckedExpression, index: usize, type_id: TypeId) Res<CheckedExpression, CompileError> {
+        offset = self.check_typed_expression(signatures, index, TypeId(index: TypeCode.usize)).try();
+        self.store_expression(row, type_id,
+            CheckedExprNode.RecordAt(CheckedSliceIndex(slice: slice.id, offset: offset.id)))
+    },
+
+    catalog_callee = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, name: Span,
+                      hint: TypeId) Res<FunctionId> {
+        source = self.input.text;
+        cst = self.input.cst;
+        types = cst.child_list(row, CstField.type_arguments);
+        foreign = self.template_argument.index != 0;
+        (types.count == 0) ? catalog_call_target(signatures, source, name, no_type(), hint, foreign)
+        (types.count != 1) ? Res.None()
+        type_name = cst.span_at(types.first.offset);
+        argument = self.checked_template_argument(signatures, type_name);
+        (argument.index == 0) ? Res.None()
+        catalog_call_target(signatures, source, name, argument, hint, foreign)
+    },
+
+    checked_template_argument = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span) TypeId {
+        source = self.input.text;
+        foreign = self.template_argument.index != 0;
+        foreign && same_name(source, name, self.template_parameter) ? self.template_argument
+        catalog_argument_type(signatures, source, name, foreign)
+    },
+
+    checked_record_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                            receiver: CheckedExpression, name: Span, record: CheckedSignature) Res<CheckedExpression, CompileError> {
+        !is_record_signature(record) ? Res.Err(error_at(DiagnosticCode.ExpectedRecord(), self.span_at(receiver.row)))
+        index = self.visible_field_index(signatures, record, name);
+        (index == record.record.count) ? Res.Err(error_at(DiagnosticCode.UnknownRecordField(), name))
+        field = signatures.field(record.record, index);
+        propagates = self.operand_propagates(receiver.id);
+        propagates && signatures.owns_storage(receiver.result_type) ?
+            Res.Err(error_at(DiagnosticCode.UnreleasedOwner(), self.span_at(receiver.row)))
+        writable :: u8 = (field.writable != 0 && self.writable_place(signatures, receiver.id)) ? | true => 1 | false => 0;
+        projection = CheckedField(receiver: receiver.id, receiver_type: receiver.result_type,
+                                  writable: writable, slot: index);
+        span = self.span_at(row);
+        self.store_evaluated(row, span, field.type_id, CheckedExprNode.Field(projection), expression_evaluation(propagates))
+    },
+
+    resolve_record_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                            receiver: CheckedExpression) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        name = span_at(cst, child(cst, row, CstField.property));
+        signatures.record_for(receiver_record_type(signatures, receiver.result_type)) ? .Some(record) =>
+            self.checked_record_field(signatures, row, receiver, name, record)
+        Res.Err(error_at(DiagnosticCode.ExpectedRecord(), span_at(cst, receiver.row)))
+    },
+
+    check_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                   row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        receiver = child(cst, row, CstField.object);
+        !cst.is_kind(receiver, CstKind.identifier) ? self.check_value_field(signatures, row, try_return)
+        qualifier = cst.span_at(receiver);
+        binding = self.lookup_binding(signatures, qualifier);
+        !binding_exists(binding) ? self.check_qualified_field(signatures, row, qualifier)
+        value = self.read_bound_name(signatures, receiver, qualifier, binding).try();
+        self.resolve_record_field(signatures, row, value)
+    },
+
+    check_qualified_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                             qualifier: Span) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        name = cst.span_at(cst.child(row, CstField.property));
+        self.find_group(signatures, qualifier, false) ? .Some(group) =>
+            self.check_constant_at(signatures, row, cst.span_at(row), name, group)
+        Res.Err(error_at(DiagnosticCode.UnknownName(), qualifier))
+    },
+
+    check_constant_at = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         span: Span, name: Span, group: CheckedSignature) Res<CheckedExpression, CompileError> {
+        find_constant(self.input.text, signatures, group, name) ? .Some(member) =>
+            self.check_constant_value(row, span, group, member)
+        Res.Err(error_at(DiagnosticCode.UnknownConstantMember(), name))
+    },
+
+    check_constant_value = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, group: CheckedSignature,
+                             member: CheckedConstant) Res<CheckedExpression, CompileError> {
+        member.value ?
+            | .Integer(value) => self.store_expression_at(row, span, member.type_id, CheckedExprNode.Integer(value))
+            | .Bytes(literal) => self.store_expression_at(row, span, TypeId(index: TypeCode.slice),
+                CheckedExprNode.StaticBytes(CheckedStaticBytes(literal: literal, file: declaration_file(group.origin))))
+    },
+
+    check_value_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                         row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        receiver = self.input.cst.child(row, CstField.object);
+        object = self.check_call_operand(signatures, receiver, no_type(), try_return).try();
+        self.resolve_record_field(signatures, row, object)
+    },
+
+    checked_binary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, op: CheckedBinaryOp, left: CheckedExpression,
+                      right: CheckedExpression) Res<CheckedExpression, CompileError> {
+        type_error(signatures, right.result_type, left.result_type, span_at(self.input.cst, right.row)) ? .Some(error) => Res.Err(error)
+        propagates = self.operand_propagates(left.id) || self.operand_propagates(right.id);
+        binary = CheckedBinary(op: op, left: left.id, right: right.id);
+        span = self.span_at(row);
+        self.store_evaluated(row, span, infix_result_type(op, left.result_type),
+            CheckedExprNode.Binary(binary), expression_evaluation(propagates))
+    },
+
+    check_shift = (self: MutPtr<ExpressionChecker>, row: usize, count: usize,
+                   left: CheckedExpression) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        result_type = left.result_type;
+        !(result_type.index == TypeCode.word || result_type.index == TypeCode.usize) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedU16(), cst.span_at(left.row)))
+        span = span_at(cst, count);
+        !is_kind(cst, count, CstKind.number) ? Res.Err(error_at(DiagnosticCode.InvalidShiftCount(), span))
+        max_bits :: usize = (result_type.index == TypeCode.usize) ? | true => 63 | false => 15;
+        parse_literal(self.input.text, span, max_bits) ? .Some(bits) => self.store_expression(row, result_type,
+            CheckedExprNode.Shift(CheckedShift(value: left.id, count: bits)))
+        Res.Err(error_at(DiagnosticCode.InvalidShiftCount(), span))
+    },
+
+    check_binary_left = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, left_row: usize,
+                         hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        left = self.check_call_operand(signatures, left_row, hint, try_return).try();
+        require_binary_operand(self.input.cst, left)
+    },
+
+    check_infix_right = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                         left: CheckedExpression, right: usize, op: CheckedBinaryOp, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        (requires_usize_operands(op) && left.result_type.index != TypeCode.usize) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedUsize(), cst.span_at(left.row)))
+        (left.result_type.index == TypeCode.bool && !allows_bool_operands(op)) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedU8(), span_at(cst, left.row)))
+        operand = self.check_call_operand(signatures, right, left.result_type, try_return).try();
+        self.checked_binary(signatures, row, op, left, operand)
+    },
+
+    check_infix_from_right = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                              op: CheckedBinaryOp, left_literal: usize, right: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        operand = self.check_call_operand(signatures, right, no_type(), try_return).try();
+        literal = self.check_literal(left_literal, operand.result_type).try();
+        self.checked_binary(signatures, row, op, literal, operand)
+    },
+
+    check_infix = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, hint: TypeId,
+                   op: CheckedBinaryOp, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        uses_usize = requires_usize_operands(op);
+        left = cst.child(row, CstField.left);
+        right = cst.child(row, CstField.right);
+        left_literal = cst.unparen(left);
+        width_unspecified = hint.index == 0 || hint.index == TypeCode.bool;
+        infer_from_right = !uses_usize && width_unspecified &&
+            cst.is_kind(left_literal, CstKind.number) && !cst.is_kind(cst.unparen(right), CstKind.number);
+        infer_from_right ? self.check_infix_from_right(signatures, row, op, left_literal, right, try_return)
+
+        operand_hint = (uses_usize || (width_unspecified && defaults_to_usize(op))) ?
+            | true => TypeId(index: TypeCode.usize)
+            | false => hint;
+        operand = self.check_binary_left(signatures, left, operand_hint, try_return).try();
+        self.check_infix_right(signatures, row, operand, right, op, try_return)
+    },
+
+    check_shift_expression = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                              hint: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        left = self.check_binary_left(signatures, cst.child(row, CstField.left), hint, no_type()).try();
+        self.check_shift(row, unparen(cst, child(cst, row, CstField.right)), left)
+    },
+
+    check_logical = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                     short_circuit_on_true: bool, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        boolean = TypeId(index: TypeCode.bool);
+        left = self.check_typed_operand(signatures, cst.child(row, CstField.left), boolean, try_return).try();
+        right = self.check_typed_operand(signatures, cst.child(row, CstField.right), boolean, try_return).try();
+        propagates = self.operand_propagates(left.id) || self.operand_propagates(right.id);
+        operands = CheckedLogical(left: left.id, right: right.id);
+        node = short_circuit_on_true ?
+            | true => CheckedExprNode.LogicalOr(operands)
+            | false => CheckedExprNode.LogicalAnd(operands);
+        self.store_evaluated(row, cst.span_at(row), boolean, node, expression_evaluation(propagates))
+    },
+
+    check_binary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
+                    hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        operator = cst.child(row, CstField.operator);
+        cst.is_kind(operator, CstKind.shift_left) ?
+            self.check_shift_expression(signatures, row, hint)
+        logical_or = cst.is_kind(operator, CstKind.logical_or);
+        (logical_or || cst.is_kind(operator, CstKind.logical_and)) ?
+            self.check_logical(signatures, row, logical_or, try_return)
+        op = cst.read_infix_operator(operator).try();
+        self.check_infix(signatures, row, hint, op, try_return)
+    },
+
+    check_unary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
+                   row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        operator = cst.child(row, CstField.operator);
+        !cst.is_kind(operator, CstKind.logical_not) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(operator)))
+        operand = cst.child(row, CstField.operand);
+        value = self.check_typed_operand(signatures, operand, TypeId(index: TypeCode.bool), try_return).try();
+        evaluation = expression_evaluation(self.operand_propagates(value.id));
+        self.store_evaluated(row, cst.span_at(row), TypeId(index: TypeCode.bool), CheckedExprNode.Not(value.id), evaluation)
+    },
+
+    check_static_bytes = (self: MutPtr<ExpressionChecker>, row: usize) Res<CheckedExpression, CompileError> {
+        token = self.span_at(row);
+        read_string_literal(self.input.text, token) ? .Some(literal) => self.store_expression_at(row, token, TypeId(index: TypeCode.slice),
+            CheckedExprNode.StaticBytes(CheckedStaticBytes(literal: literal, file: SourceFile.Body())))
+        Res.Err(error_at(DiagnosticCode.InvalidStringEscape(), token))
+    },
+
+    check_expression_in_statement = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
+                            hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        row = cst.unparen(expression);
+        (row == cst.len()) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), empty_span()))
+        kind = cst[row];
+        (kind == CstKind.identifier) ? self.check_name(signatures, row)
+        (kind == CstKind.number) ? self.check_literal(row, hint)
+        (kind == CstKind.string) ? self.check_static_bytes(row)
+        (kind == CstKind.boolean) ? self.check_boolean(row)
+        (kind == CstKind.unit) ? self.store_expression(row, TypeId(index: TypeCode.unit), CheckedExprNode.Unit())
+        (kind == CstKind.call) ? self.check_call(signatures, row, hint, try_return)
+        (kind == CstKind.member) ? self.check_field(signatures, row, try_return)
+        (kind == CstKind.binary) ? self.check_binary(signatures, row, hint, try_return)
+        (kind == CstKind.unary) ? self.check_unary(signatures, row, try_return)
+        (kind == CstKind.index) ? self.check_slice_index(signatures, row)
+        (kind == CstKind.try_expression) ? Res.Err(error_at(DiagnosticCode.TryPlacement(), cst.span_at(row)))
+        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
+    },
+
+    check_call_operand = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
+                          hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        row = cst.unparen(expression);
+        try_return.index != 0 && cst.is_kind(row, CstKind.try_expression) ? self.check_try(signatures, row, no_type(), try_return)
+        self.check_expression_in_statement(signatures, row, hint, try_return)
+    },
+
+    check_typed_operand = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
+                           expected: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
+        checked = self.check_call_operand(signatures, expression, expected, try_return);
+        self.require_expression_type(signatures, checked, expected)
+    },
+
+    check_try_result = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId, return_type: TypeId,
+                        operand: ExprId, input: ResultCases) Res<CheckedExpression, CompileError> {
+        span = self.span_at(row);
+        !signatures.result_error_matches(return_type, input.error) ? Res.Err(error_at(DiagnosticCode.TryErrorTypeMismatch(), span))
+        target = (expected.index == 0) ? | true => input.ok | false => expected;
+        type_error(signatures, input.ok, target, span) ? .Some(error) => Res.Err(error)
+        attempt = CheckedTry(operand: operand, return_type: return_type);
+        self.store_evaluated(row, span, input.ok, CheckedExprNode.Try(attempt), ExpressionEvaluation.Propagate())
+    },
+
+    require_expression_type = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, checked: Res<CheckedExpression, CompileError>,
+                               expected: TypeId) Res<CheckedExpression, CompileError> {
+        (expected.index == 0) ? checked
+        expression = checked.try();
+        self.check_value_type(signatures, expression, expected)
+    },
+
+    widen_usize_value = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression) Res<CheckedExpression, CompileError> {
+        (expression.result_type.index == TypeCode.bool) ?
+            self.store_expression(expression.row, TypeId(index: TypeCode.usize), CheckedExprNode.Widen(expression.id))
+        self.check_value_type(signatures, expression, TypeId(index: TypeCode.usize))
+    },
+
+    check_value_type = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression,
+                        expected: TypeId) Res<CheckedExpression, CompileError> {
+        actual = expression.result_type;
+        borrow = signatures.is_record_borrow(expected) && actual.index == signatures.record_value_type(expected).index;
+        borrow ? self.check_record_borrow(signatures, expression, expected)
+        type_error(signatures, actual, expected, self.span_at(expression.row)) ? .Some(error) => Res.Err(error)
+        Res.Ok(expression)
+    },
+
+    writable_place = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, id: ExprId) bool {
+        expression = self.expressions.at(id.index - 1);
+        expression.node ?
+            | .Local(local) => local.writable != 0
+            | .Parameter(_) => signatures.is_mutable_record(expression.type_id)
+            | .Field(field) => field.writable != 0
+            | _ => false
+    },
+
+    check_record_borrow = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression,
+                           expected: TypeId) Res<CheckedExpression, CompileError> {
+        cst = self.input.cst;
+        signatures.is_mutable_record(expected) && !self.writable_place(signatures, expression.id) ?
+            Res.Err(error_at(DiagnosticCode.ExpectedMutablePlace(), cst.span_at(expression.row)))
+        row = cst.unparen(expression.row);
+        !is_borrowable_place(cst, row) ? Res.Err(error_at(DiagnosticCode.BorrowRequiresBinding(), cst.span_at(row)))
+        self.store_expression(expression.row, expected, CheckedExprNode.Borrow(expression.id))
+    },
+
+    check_boolean = (self: MutPtr<ExpressionChecker>, row: usize) Res<CheckedExpression, CompileError> {
+        literal = self.span_at(row);
+        value :: usize = self.input.text.type_name_is(literal, "true");
+        self.store_expression_at(row, literal, TypeId(index: TypeCode.bool), CheckedExprNode.Integer(value))
     },
 }
 
@@ -151,26 +879,6 @@ binding_exists* = (binding: Binding) bool {
     binding ? | .Missing => false | _ => true
 }
 
-check_name = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize) Res<CheckedExpression, CompileError> {
-    name = self.input.cst.span_at(row);
-    resolved = self.lookup_binding(signatures, name);
-    read_bound_name(self, signatures, row, name, resolved)
-}
-
-read_bound_name = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                   name: Span, resolved: Binding) Res<CheckedExpression, CompileError> {
-    resolved ?
-        | .Parameter(index) => store_expression_at(self, row, name, signatures.parameter(self.parameters, index).type_id,
-            CheckedExprNode.Parameter(index))
-        | .Local(binding) => check_local_reference(self, row, name, binding)
-        | .Missing => Res.Err(error_at(DiagnosticCode.UnknownName(), name))
-}
-
-check_local_reference = (self: MutPtr<ExpressionChecker>, row: usize, name: Span, binding: LocalBinding) Res<CheckedExpression, CompileError> {
-    local = CheckedLocalRef(name: binding.name, writable: local_writability(binding.mode), initializer: binding.initializer);
-    store_expression_at(self, row, name, binding.result_type, CheckedExprNode.Local(local))
-}
-
 local_writability* = (mode: LocalMode) u8 {
     mode ? | .Immutable => 0 | _ => 1
 }
@@ -187,42 +895,14 @@ expected_type_error = (signatures: Ptr<SignatureTable>, expected: TypeId) Diagno
     (expected.index == TypeCode.slice) ? DiagnosticCode.ExpectedSlice()
     (expected.index == TypeCode.optional_word) ? DiagnosticCode.ExpectedOptionalWord()
     (expected.index == TypeCode.optional_usize) ? DiagnosticCode.ExpectedOptionalUsize()
-    is_record_borrow(signatures, expected) ? DiagnosticCode.ExpectedBorrowedRecord()
+    signatures.is_record_borrow(expected) ? DiagnosticCode.ExpectedBorrowedRecord()
     (expected.index == TypeCode.optional_address) ? DiagnosticCode.ExpectedOptionalAddress()
     (expected.index == TypeCode.owned_address) ? DiagnosticCode.ExpectedOwnedAddress()
     (expected.index == TypeCode.unit) ? DiagnosticCode.ExpectedUnit()
-    is_optional_record(signatures, expected) ? DiagnosticCode.ExpectedOptionalRecord()
-    result_cases(signatures, expected) ? .Some(_) => DiagnosticCode.ExpectedResult()
+    signatures.is_optional_record(expected) ? DiagnosticCode.ExpectedOptionalRecord()
+    signatures.result_cases(expected) ? .Some(_) => DiagnosticCode.ExpectedResult()
     !(expected.index < TypeCode.first_record) ? DiagnosticCode.ExpectedRecord()
     DiagnosticCode.ExpectedU8()
-}
-
-store_expression_at = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId,
-                       node: CheckedExprNode) Res<CheckedExpression, CompileError> {
-    store_evaluated(self, row, span, result_type, node, ExpressionEvaluation.Inline())
-}
-
-store_evaluated = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId,
-                   node: CheckedExprNode, evaluation: ExpressionEvaluation) Res<CheckedExpression, CompileError> {
-    expression = CheckedExpr(span: span, type_id: result_type, node: node, evaluation: evaluation);
-    self.expressions.push_mut(expression) ? .Some(_) => Res.Err(error_at(DiagnosticCode.AllocationFailed(), span))
-    id = ExprId(index: self.expressions.len());
-    Res.Ok(CheckedExpression(row: row, id: id, result_type: result_type))
-}
-
-check_integer_literal = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, result_type: TypeId, limit: usize,
-                         error: DiagnosticCode) Res<CheckedExpression, CompileError> {
-    parse_literal(self.input.text, span, limit) ? .Some(value) =>
-        store_expression_at(self, row, span, result_type, CheckedExprNode.Integer(value))
-    Res.Err(error_at(error, span))
-}
-
-check_literal = (self: MutPtr<ExpressionChecker>, row: usize, hint: TypeId) Res<CheckedExpression, CompileError> {
-    span = self.input.cst.span_at(row);
-    (hint.index == TypeCode.usize) ?
-        check_integer_literal(self, row, span, hint, 0xffffffffffffffff, DiagnosticCode.InvalidUsizeLiteral())
-    (hint.index == TypeCode.word) ? check_integer_literal(self, row, span, hint, 65535, DiagnosticCode.InvalidU16Literal())
-    check_integer_literal(self, row, span, TypeId(index: TypeCode.byte), 255, DiagnosticCode.InvalidByteLiteral())
 }
 
 store_arguments = (arena: MutPtr<Vector<CheckedArgument>>, arguments: Vector<CheckedArgument>,
@@ -243,38 +923,11 @@ restore_arguments = (arena: MutPtr<Vector<CheckedArgument>>, values: Vector<Chec
     result
 }
 
-operand_propagates = (self: MutPtr<ExpressionChecker>, operand: ExprId) bool {
-    self.expressions.at(operand.index - 1).propagates_error()
-}
-
 expression_evaluation = (propagates: bool) ExpressionEvaluation {
     propagates ? | true => ExpressionEvaluation.Propagate() | false => ExpressionEvaluation.Inline()
 }
 
 ApplicationArguments = { values: Arguments, evaluation: ExpressionEvaluation }
-
-check_call_arguments = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, list: Ptr<CstList>,
-                        parameters: CallParameters, receiver: Res<CheckedExpression>, span: Span, try_return: TypeId) Res<ApplicationArguments, CompileError> {
-    values ::= new_dyn_vec<CheckedArgument>();
-    staged = receiver ?
-        | .Some(value) => stage_receiver(values, value, self.input.cst.span_at(value.row))
-        | .None => Res.None();
-    staged ? .Some(error) => discard_arguments(values, error)
-    first = values.len();
-    propagates ::= first != 0 && operand_propagates(self, values.at(0).value);
-    cursor ::= list.first;
-    index :: usize = 0;
-    while(index < list.count, {
-        row = cursor.offset;
-        input = check_call_input(self, signatures, parameters, first + index, row, values, try_return);
-        append_checked_argument(values, input) ? .Some(error) => discard_arguments(values, error)
-        propagates = propagates || operand_propagates(self, values.at(first + index).value);
-        cursor.advance_sibling(list.tree);
-        index = index + 1;
-    });
-    arguments = store_arguments(self.arguments, values, span).try();
-    Res.Ok(ApplicationArguments(values: arguments, evaluation: expression_evaluation(try_return.index != 0 && propagates)))
-}
 
 stage_receiver = (values: MutPtr<Vector<CheckedArgument>>, value: CheckedExpression, span: Span) Res<CompileError> {
     push_call_argument(values, CheckedArgument(slot: 0, value: value.id, binding: empty_span()), span)
@@ -291,26 +944,6 @@ push_call_argument = (values: MutPtr<Vector<CheckedArgument>>, value: CheckedArg
     Res.None()
 }
 
-check_call_input = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, parameters: CallParameters,
-                    index: usize, row: usize, prior: Ptr<Vector<CheckedArgument>>, try_return: TypeId) Res<CheckedCallInput, CompileError> {
-    parameters ?
-        | .Signature(signature) => check_signature_input(self, signatures, signature, index, row, prior, try_return)
-        | .Memory(second) => check_input_value(self, signatures, row, index, memory_argument_type(index, second), no_type())
-}
-
-check_signature_input = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
-                         index: usize, row: usize, prior: Ptr<Vector<CheckedArgument>>, try_return: TypeId) Res<CheckedCallInput, CompileError> {
-    is_record_signature(signature) ? check_field_argument(self, signatures, row, signature, prior)
-    check_input_value(self, signatures, row, index, signatures.parameter(signature.parameters, index).type_id, try_return)
-}
-
-check_input_value = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, index: usize,
-                     expected: TypeId, try_return: TypeId) Res<CheckedCallInput, CompileError> {
-    value = check_typed_operand(self, signatures, row, expected, try_return).try();
-    Res.Ok(CheckedCallInput(argument: CheckedArgument(slot: index, value: value.id, binding: empty_span()),
-        span: self.input.cst.span_at(row)))
-}
-
 discard_arguments = (arguments: Vector<CheckedArgument>, error: CompileError) Res<ApplicationArguments, CompileError> {
     arguments.release();
     Res.Err(error)
@@ -319,24 +952,6 @@ discard_arguments = (arguments: Vector<CheckedArgument>, error: CompileError) Re
 argument_count_error = (constructs_record: bool) DiagnosticCode {
     constructs_record ? DiagnosticCode.RecordConstructorArguments()
     DiagnosticCode.WrongArgumentCount()
-}
-
-check_named_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, call: usize,
-                    callee: FunctionId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    signature = signatures.at(callee.index);
-    span = cst.span_at(call);
-    callable_error(signature, span) ?
-        .Some(error) => Res.Err(error)
-    signature.argument_type.index == 0 && !matches_call_type_arguments(self.input.text, cst, signatures, call, signature, self.in_template) ?
-        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(call)))
-    arguments = cst.child_list(call, CstField.arguments);
-    constructs_record = is_record_signature(signature);
-    expected = constructs_record ?
-        | true => signature.record.count
-        | false => signature.parameters.count;
-    (arguments.count != expected) ? Res.Err(error_at(argument_count_error(constructs_record), arguments.span))
-    check_application(self, signatures, call, callee, signature, arguments, Res.None(), try_return)
 }
 
 callable_error = (signature: CheckedSignature, span: Span) Res<CompileError> {
@@ -355,263 +970,20 @@ matches_call_type_arguments = (source: Slice<u8>, cst: Slice<u8>, signatures: Pt
         cst.span_at(arguments.first.offset), in_template)
 }
 
-check_application = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     callee: FunctionId, signature: CheckedSignature, list: Ptr<CstList>,
-                     receiver: Res<CheckedExpression>, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    span = self.input.cst.span_at(row);
-    arguments = check_call_arguments(self, signatures, list, CallParameters.Signature(signature), receiver, span, try_return).try();
-    is_record_signature(signature) ?
-        store_expression_at(self, row, span, signature.result_type, CheckedExprNode.Record(arguments.values))
-    node = CheckedExprNode.Call(CheckedCall(callee: callee, arguments: arguments.values));
-    store_evaluated(self, row, span, signature.result_type, node, arguments.evaluation)
-}
-
-checked_widen = (self: MutPtr<ExpressionChecker>, receiver: CheckedExpression, row: usize, span: Span,
-                 result_type: TypeId) Res<CheckedExpression, CompileError> {
-    from = receiver.result_type;
-    boolean_to_usize = from.index == TypeCode.bool && result_type.index == TypeCode.usize;
-    !(boolean_to_usize || from.index == TypeCode.byte || from.index == TypeCode.word || from.index == result_type.index) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedU8(), span))
-    self.store_expression(row, result_type, CheckedExprNode.Widen(receiver.id))
-}
-
-check_res_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                         hint: TypeId, name: Span) Res<CheckedExpression, CompileError> {
-    source = self.input.text;
-    ok = source.type_name_is(name, ResCase.ok);
-    (ok || source.type_name_is(name, ResCase.error)) ? check_result_constructor(self, signatures, row, hint, ok)
-    some = source.type_name_is(name, ResCase.some);
-    !(some || source.type_name_is(name, ResCase.none)) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
-    payload = optional_payload_type(signatures, hint);
-    (payload.index == 0) ? Res.Err(error_at(DiagnosticCode.ExpectedOptionalWord(), self.input.cst.span_at(row)))
-    expected = some ? | true => payload | false => no_type();
-    check_constructor(self, signatures, row, Constructor(family: TaggedFamily.Optional(), type_id: hint, payload_type: expected, tag: 0))
-}
-
-check_result_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                            hint: TypeId, ok: bool) Res<CheckedExpression, CompileError> {
-    result_cases(signatures, hint) ? .Some(cases) =>
-        check_result_constructor_payload(self, signatures, row, hint, ok, cases)
-    Res.Err(error_at(DiagnosticCode.ExpectedResult(), self.input.cst.span_at(row)))
-}
-
-check_result_constructor_payload = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                                    hint: TypeId, ok: bool, cases: ResultCases) Res<CheckedExpression, CompileError> {
-    payload = ok ? | true => cases.ok | false => cases.error;
-    slot = ok ? | true => ResultSlot.ok | false => ResultSlot.error;
-    check_constructor(self, signatures, row,
-        Constructor(family: TaggedFamily.Result(), type_id: hint, payload_type: payload, tag: slot))
-}
-
-check_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     constructor: Constructor) Res<CheckedExpression, CompileError> {
-    list = self.input.cst.child_list(row, CstField.arguments);
-    empty = constructor.payload_type.index == 0;
-    expected :: usize = empty ? | true => 0 | false => 1;
-    (list.count != expected) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), list.span))
-    empty ? store_constructor(self, row, constructor, ExprId(index: 0))
-    value = self.check_typed_expression(signatures, list.first.offset, constructor.payload_type).try();
-    store_constructor(self, row, constructor, value.id)
-}
-
-store_constructor = (self: MutPtr<ExpressionChecker>, row: usize, constructor: Constructor,
-                     payload: ExprId) Res<CheckedExpression, CompileError> {
-    value = CheckedTagged(family: constructor.family, tag: constructor.tag, payload: payload);
-    self.store_expression(row, constructor.type_id, CheckedExprNode.Tagged(value))
-}
-
-check_member_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, hint: TypeId,
-                     member: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    receiver = cst.child(member, CstField.object);
-    qualifier = cst.span_at(receiver);
-    name = cst.span_at(cst.child(member, CstField.property));
-    !cst.is_kind(receiver, CstKind.identifier) ? check_receiver_call(self, signatures, row, receiver, name, try_return)
-    self.input.text.type_name_is(qualifier, "Res") ?
-        check_res_constructor(self, signatures, row, hint, name)
-    binding = self.lookup_binding(signatures, qualifier);
-    !binding_exists(binding) ? check_qualified_call(self, signatures, row, qualifier, name)
-    value = read_bound_name(self, signatures, receiver, qualifier, binding).try();
-    check_member_receiver(self, signatures, row, name, value, try_return)
-}
-
-check_qualified_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                        qualifier: Span, name: Span) Res<CheckedExpression, CompileError> {
-    find_group(self, signatures, qualifier, true) ? .Some(group) =>
-        check_variant_constructor(self, signatures, row, group, name)
-    Res.Err(error_at(DiagnosticCode.UnknownName(), qualifier))
-}
-
-check_receiver_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                       receiver: usize, name: Span, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    hint = widening_type(self.input.text, name);
-    value = check_call_operand(self, signatures, receiver, hint, try_return).try();
-    check_member_receiver(self, signatures, row, name, value, try_return)
-}
-
-find_group = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span,
-              variant: bool) Res<CheckedSignature> {
-    find_signature(self.input.text, signatures, name) ? .Some(id) =>
-        visible_group(signatures.at(id.index), variant)
-    Res.None()
-}
-
 visible_group = (group: CheckedSignature, variant: bool) Res<CheckedSignature> {
     is_variant_signature(group) == variant && (variant || group.constants.count != 0) ? Res.Some(group)
     Res.None()
 }
 
-check_variant_constructor = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                             group: CheckedSignature, name: Span) Res<CheckedExpression, CompileError> {
-    find_constant(self.input.text, signatures, group, name) ? .Some(value) =>
-        check_variant_case(self, signatures, row, group, value)
-    Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), name))
-}
-
-check_variant_case = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                      group: CheckedSignature, member: CheckedConstant) Res<CheckedExpression, CompileError> {
-    member.value ?
-        | .Integer(tag) => check_constructor(self, signatures, row, Constructor(family: TaggedFamily.Variant(),
-            type_id: member.type_id, payload_type: variant_payload_type(signatures, group, tag), tag: tag))
-        | .Bytes(_) => Res.Err(error_at(DiagnosticCode.UnknownVariantCase(), self.input.cst.span_at(row)))
-}
-
 receiver_record_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
-    is_record_borrow(signatures, type_id) ? record_value_type(signatures, type_id)
+    signatures.is_record_borrow(type_id) ? signatures.record_value_type(type_id)
     type_id
-}
-
-check_member_receiver = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                         name: Span, value: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    source = self.input.text;
-    cst = self.input.cst;
-    owner = receiver_record_type(signatures, value.result_type);
-    find_method(source, signatures, owner, name) ? .Some(callee) =>
-        check_method_call(self, signatures, row, callee, value, try_return)
-    operand_propagates(self, value.id) ?
-        check_receiver_function(self, signatures, row, name, value, try_return)
-    source.type_name_is(name, "slice_unchecked") ?
-        check_memory_call(self, signatures, row, value, MemoryOp.View())
-    source.type_name_is(name, "copy_from_unchecked") ?
-        check_memory_call(self, signatures, row, value, MemoryOp.Copy())
-    source.type_name_is(name, "store_byte_unchecked") ?
-        check_memory_call(self, signatures, row, value, MemoryOp.StoreByte())
-    source.type_name_is(name, "replace") ?
-        check_replace(self, signatures, row, value)
-    length = source.type_name_is(name, "len");
-    widen_to = widening_type(source, name);
-    !(length || widen_to.index != 0) ?
-        check_receiver_function(self, signatures, row, name, value, try_return)
-    arguments = cst.child_list(row, CstField.arguments);
-    (arguments.count != 0) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
-    length && value.result_type.index != TypeCode.slice ? Res.Err(error_at(DiagnosticCode.ExpectedSlice(), cst.span_at(value.row)))
-    length ? self.store_expression(row, TypeId(index: TypeCode.usize), CheckedExprNode.SliceLength(value.id))
-    checked_widen(self, value, row, cst.span_at(value.row), widen_to)
 }
 
 widening_type = (source: Slice<u8>, name: Span) TypeId {
     source.type_name_is(name, "as_u16") ? TypeId(index: TypeCode.word)
     source.type_name_is(name, "as_usize") ? TypeId(index: TypeCode.usize)
     no_type()
-}
-
-check_receiver_function = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                           name: Span, receiver: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    find_signature(self.input.text, signatures, name) ? .Some(callee) =>
-        check_function_receiver(self, signatures, row, name, receiver, callee, try_return)
-    Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
-}
-
-check_function_receiver = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                           name: Span, receiver: CheckedExpression, callee: FunctionId,
-                           try_return: TypeId) Res<CheckedExpression, CompileError> {
-    signature = signatures.at(callee.index);
-    (signature.parameters.count == 0) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
-    expected = signatures.parameter(signature.parameters, 0).type_id;
-    actual = receiver.result_type;
-    slice_receiver = expected.index == TypeCode.slice && actual.index == expected.index;
-    record_receiver = is_record_borrow(signatures, expected) && signature.result_type.index != TypeCode.slice &&
-        (actual.index == expected.index || actual.index == record_value_type(signatures, expected).index);
-    !(slice_receiver || record_receiver) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
-    check_method_call(self, signatures, row, callee, receiver, try_return)
-}
-
-check_replace = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                 receiver: CheckedExpression) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    pointer = is_mutable_record(signatures, receiver.result_type) && cst.is_kind(receiver.row, CstKind.identifier);
-    !(pointer || writable_record_place(self, signatures, receiver)) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedMutableReceiver(), cst.span_at(receiver.row)))
-    type_id = receiver_record_type(signatures, receiver.result_type);
-    type_borrows_bytes(signatures, type_id) ?
-        Res.Err(error_at(DiagnosticCode.BorrowedRecordReplacement(), cst.span_at(receiver.row)))
-    arguments = cst.child_list(row, CstField.arguments);
-    (arguments.count != 1) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
-    replacement = arguments.first.offset;
-    value = self.check_typed_expression(signatures, replacement, type_id).try();
-    self.store_expression(row, type_id,
-        CheckedExprNode.Replace(CheckedReplace(receiver: receiver.id, value: value.id)))
-}
-
-writable_record_place = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
-                         expression: CheckedExpression) bool {
-    !(writable_place(self, signatures, expression.id) && is_borrowable_place(self.input.cst, expression.row)) ? false
-    record_by_type(signatures, expression.result_type) ? .Some(record) => is_record_signature(record)
-    false
-}
-
-check_memory_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     address: CheckedExpression, op: MemoryOp) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    (address.result_type.index != TypeCode.optional_address) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedOptionalAddress(), cst.span_at(address.row)))
-    args = cst.child_list(row, CstField.arguments);
-    memory = memory_signature(op);
-    (args.count != memory.arity) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), args.span))
-    arguments = check_call_arguments(self, signatures, args, CallParameters.Memory(memory.second_parameter), Res.Some(address), cst.span_at(row), no_type()).try();
-    self.store_expression(row, memory.result_type,
-        CheckedExprNode.Memory(CheckedMemoryCall(op: op, arguments: arguments.values)))
-}
-
-check_method_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     callee: FunctionId, receiver: CheckedExpression, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    signature = signatures.at(callee.index);
-    method = cst.span_at(cst.child(row, CstField.callee));
-    !catalog_method_visible(signatures, signature, method, self.template_argument.index != 0) ?
-        Res.Err(error_at(DiagnosticCode.UnknownFunction(), method))
-    arguments = cst.child_list(row, CstField.arguments);
-    (arguments.count + 1 != signature.parameters.count) ?
-        Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
-    expected = signatures.parameter(signature.parameters, 0).type_id;
-    value = check_value_type(self, signatures, receiver, expected).try();
-    check_application(self, signatures, row, callee, signature, arguments, Res.Some(value), try_return)
-}
-
-check_slice_index = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
-                     row: usize) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    receiver = cst.child(row, CstField.array);
-    slice = self.check_typed_expression(signatures, receiver, TypeId(index: TypeCode.slice)).try();
-    offset = self.check_expression(signatures, cst.child(row, CstField.index), TypeId(index: TypeCode.usize)).try();
-    type_id = offset.result_type.index;
-    !(type_id == TypeCode.byte || type_id == TypeCode.word || type_id == TypeCode.usize) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedUnsignedIndex(), cst.span_at(offset.row)))
-    index = CheckedSliceIndex(slice: slice.id, offset: offset.id);
-    self.store_expression(row, TypeId(index: TypeCode.byte), CheckedExprNode.SliceIndex(index))
-}
-
-visible_field_index = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, record: CheckedSignature, name: Span) usize {
-    field_source = declaration_source(signatures, record);
-    private_visible = self.in_template || !interface_record_origin(record.origin);
-    source = self.input.text;
-    index :: usize = 0;
-    while(index < record.record.count, {
-        field = signatures.field(record.record, index);
-        (private_visible || field.exported != 0) && same_name_in(field_source, field.name, source, name) ? index
-        index = index + 1;
-    });
-    index
 }
 
 has_argument_slot* = (arguments: Ptr<Vector<CheckedArgument>>, index: usize) bool {
@@ -623,196 +995,12 @@ has_argument_slot* = (arguments: Ptr<Vector<CheckedArgument>>, index: usize) boo
     false
 }
 
-check_field_argument = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                        record: CheckedSignature, prior: Ptr<Vector<CheckedArgument>>) Res<CheckedCallInput, CompileError> {
-    cst = self.input.cst;
-    !cst.is_kind(row, CstKind.named_argument) ?
-        Res.Err(error_at(DiagnosticCode.RecordConstructorArguments(), cst.span_at(row)))
-    name = cst.span_at(cst.child(row, CstField.name));
-    index = visible_field_index(self, signatures, record, name);
-    (index == record.record.count || has_argument_slot(prior, index)) ?
-        Res.Err(error_at(DiagnosticCode.RecordConstructorArguments(), name))
-    field = signatures.field(record.record, index);
-    check_input_value(self, signatures, cst.child(row, CstField.value), index, field.type_id, no_type())
-}
-
-check_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-              hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    source = self.input.text;
-    cst = self.input.cst;
-    callee = cst.child(row, CstField.callee);
-    cst.is_kind(callee, CstKind.member) && cst.child(row, CstField.type_arguments) != cst.len() ?
-        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
-    cst.is_kind(callee, CstKind.member) ?
-        check_member_call(self, signatures, row, hint, callee, try_return)
-    !cst.is_kind(callee, CstKind.identifier) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
-
-    name = cst.span_at(callee);
-    binding_exists(self.lookup_binding(signatures, name)) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), name))
-    source.type_name_is(name, RecordStorageName.at) ? check_record_storage_call(self, signatures, row, false)
-    source.type_name_is(name, RecordStorageName.bytes) ? check_record_storage_call(self, signatures, row, true)
-    ordinary_call = cst.child(row, CstField.type_arguments) == cst.len();
-    argument_return = ordinary_call ? | true => try_return | false => no_type();
-    catalog_callee(self, signatures, row, name, hint) ? .Some(function) =>
-        check_named_call(self, signatures, row, function, argument_return)
-    (self.template_argument.index != 0) ? Res.Err(error_at(DiagnosticCode.UnknownFunction(), name))
-    find_signature(source, signatures, name) ? .Some(function) =>
-        check_named_call(self, signatures, row, function, argument_return)
-    Res.Err(error_at(DiagnosticCode.UnknownFunction(), name))
-}
-
-check_record_storage_call = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                             view: bool) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    types = cst.child_list(row, CstField.type_arguments);
-    (types.count != 1) ? Res.Err(error_at(DiagnosticCode.MissingSpecialization(), types.span))
-    name = cst.span_at(types.first.offset);
-    type_id = checked_template_argument(self, signatures, name);
-    !can_copy_record_bytes(signatures, type_id) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedRecord(), name))
-    arguments = cst.child_list(row, CstField.arguments);
-    count :: usize = view ? | true => 1 | false => 2;
-    (arguments.count != count) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
-    argument = arguments.first.offset;
-    view ? check_record_bytes(self, signatures, row, argument, type_id)
-    second ::= arguments.first;
-    !second.advance_sibling(arguments.tree) ? Res.Err(error_at(DiagnosticCode.WrongArgumentCount(), arguments.span))
-    bytes = self.check_typed_expression(signatures, argument, TypeId(index: TypeCode.slice)).try();
-    check_record_offset(self, signatures, row, bytes, second.offset, type_id)
-}
-
-check_record_bytes = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                      argument: usize, type_id: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    !is_borrowable_place(cst, argument) ? Res.Err(error_at(DiagnosticCode.BorrowRequiresBinding(), cst.span_at(argument)))
-    value = self.check_typed_expression(signatures, argument, type_id).try();
-    self.store_expression(row, TypeId(index: TypeCode.slice), CheckedExprNode.RecordBytes(value.id))
-}
-
-check_record_offset = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                       slice: CheckedExpression, index: usize, type_id: TypeId) Res<CheckedExpression, CompileError> {
-    offset = self.check_typed_expression(signatures, index, TypeId(index: TypeCode.usize)).try();
-    self.store_expression(row, type_id,
-        CheckedExprNode.RecordAt(CheckedSliceIndex(slice: slice.id, offset: offset.id)))
-}
-
-catalog_callee = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, name: Span,
-                  hint: TypeId) Res<FunctionId> {
-    source = self.input.text;
-    cst = self.input.cst;
-    types = cst.child_list(row, CstField.type_arguments);
-    foreign = self.template_argument.index != 0;
-    (types.count == 0) ? catalog_call_target(signatures, source, name, no_type(), hint, foreign)
-    (types.count != 1) ? Res.None()
-    type_name = cst.span_at(types.first.offset);
-    argument = checked_template_argument(self, signatures, type_name);
-    (argument.index == 0) ? Res.None()
-    catalog_call_target(signatures, source, name, argument, hint, foreign)
-}
-
-checked_template_argument = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, name: Span) TypeId {
-    source = self.input.text;
-    foreign = self.template_argument.index != 0;
-    foreign && same_name(source, name, self.template_parameter) ? self.template_argument
-    catalog_argument_type(signatures, source, name, foreign)
-}
-
-checked_record_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                        receiver: CheckedExpression, name: Span, record: CheckedSignature) Res<CheckedExpression, CompileError> {
-    !is_record_signature(record) ? Res.Err(error_at(DiagnosticCode.ExpectedRecord(), self.input.cst.span_at(receiver.row)))
-    index = visible_field_index(self, signatures, record, name);
-    (index == record.record.count) ? Res.Err(error_at(DiagnosticCode.UnknownRecordField(), name))
-    field = signatures.field(record.record, index);
-    propagates = operand_propagates(self, receiver.id);
-    propagates && type_owns_storage(signatures, receiver.result_type) ?
-        Res.Err(error_at(DiagnosticCode.UnreleasedOwner(), self.input.cst.span_at(receiver.row)))
-    writable :: u8 = (field.writable != 0 && writable_place(self, signatures, receiver.id)) ? | true => 1 | false => 0;
-    projection = CheckedField(receiver: receiver.id, receiver_type: receiver.result_type,
-                              writable: writable, slot: index);
-    store_evaluated(self, row, self.input.cst.span_at(row), field.type_id, CheckedExprNode.Field(projection), expression_evaluation(propagates))
-}
-
-resolve_record_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                        receiver: CheckedExpression) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    name = span_at(cst, child(cst, row, CstField.property));
-    record_by_type(signatures, receiver_record_type(signatures, receiver.result_type)) ? .Some(record) =>
-        checked_record_field(self, signatures, row, receiver, name, record)
-    Res.Err(error_at(DiagnosticCode.ExpectedRecord(), span_at(cst, receiver.row)))
-}
-
-check_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
-               row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    receiver = child(cst, row, CstField.object);
-    !cst.is_kind(receiver, CstKind.identifier) ? check_value_field(self, signatures, row, try_return)
-    qualifier = cst.span_at(receiver);
-    binding = self.lookup_binding(signatures, qualifier);
-    !binding_exists(binding) ? check_qualified_field(self, signatures, row, qualifier)
-    value = read_bound_name(self, signatures, receiver, qualifier, binding).try();
-    resolve_record_field(self, signatures, row, value)
-}
-
-check_qualified_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                         qualifier: Span) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    name = cst.span_at(cst.child(row, CstField.property));
-    find_group(self, signatures, qualifier, false) ? .Some(group) =>
-        check_constant_at(self, signatures, row, cst.span_at(row), name, group)
-    Res.Err(error_at(DiagnosticCode.UnknownName(), qualifier))
-}
-
-check_constant_at = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     span: Span, name: Span, group: CheckedSignature) Res<CheckedExpression, CompileError> {
-    find_constant(self.input.text, signatures, group, name) ? .Some(member) =>
-        check_constant_value(self, row, span, group, member)
-    Res.Err(error_at(DiagnosticCode.UnknownConstantMember(), name))
-}
-
-check_constant_value = (self: MutPtr<ExpressionChecker>, row: usize, span: Span, group: CheckedSignature,
-                         member: CheckedConstant) Res<CheckedExpression, CompileError> {
-    member.value ?
-        | .Integer(value) => store_expression_at(self, row, span, member.type_id, CheckedExprNode.Integer(value))
-        | .Bytes(literal) => store_expression_at(self, row, span, TypeId(index: TypeCode.slice),
-            CheckedExprNode.StaticBytes(CheckedStaticBytes(literal: literal, file: declaration_file(group.origin))))
-}
-
-check_value_field = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
-                     row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    receiver = self.input.cst.child(row, CstField.object);
-    object = check_call_operand(self, signatures, receiver, no_type(), try_return).try();
-    resolve_record_field(self, signatures, row, object)
-}
-
-checked_binary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, op: CheckedBinaryOp, left: CheckedExpression,
-                  right: CheckedExpression) Res<CheckedExpression, CompileError> {
-    type_error(signatures, right.result_type, left.result_type, span_at(self.input.cst, right.row)) ? .Some(error) => Res.Err(error)
-    propagates = operand_propagates(self, left.id) || operand_propagates(self, right.id);
-    binary = CheckedBinary(op: op, left: left.id, right: right.id);
-    store_evaluated(self, row, self.input.cst.span_at(row), infix_result_type(op, left.result_type),
-        CheckedExprNode.Binary(binary), expression_evaluation(propagates))
-}
-
 infix_result_type = (op: CheckedBinaryOp, operand: TypeId) TypeId {
     op ?
         | .Equal => TypeId(index: TypeCode.bool)
         | .NotEqual => TypeId(index: TypeCode.bool)
         | .LessThan => TypeId(index: TypeCode.bool)
         | _ => operand
-}
-
-check_shift = (self: MutPtr<ExpressionChecker>, row: usize, count: usize,
-               left: CheckedExpression) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    result_type = left.result_type;
-    !(result_type.index == TypeCode.word || result_type.index == TypeCode.usize) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedU16(), cst.span_at(left.row)))
-    span = span_at(cst, count);
-    !is_kind(cst, count, CstKind.number) ? Res.Err(error_at(DiagnosticCode.InvalidShiftCount(), span))
-    max_bits :: usize = (result_type.index == TypeCode.usize) ? | true => 63 | false => 15;
-    parse_literal(self.input.text, span, max_bits) ? .Some(bits) => self.store_expression(row, result_type,
-        CheckedExprNode.Shift(CheckedShift(value: left.id, count: bits)))
-    Res.Err(error_at(DiagnosticCode.InvalidShiftCount(), span))
 }
 
 read_infix_operator = (cst: Slice<u8>, operator: usize) Res<CheckedBinaryOp, CompileError> {
@@ -835,23 +1023,6 @@ require_binary_operand = (cst: Slice<u8>, left: CheckedExpression) Res<CheckedEx
     Res.Ok(left)
 }
 
-check_binary_left = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, left_row: usize,
-                     hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    left = check_call_operand(self, signatures, left_row, hint, try_return).try();
-    require_binary_operand(self.input.cst, left)
-}
-
-check_infix_right = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                     left: CheckedExpression, right: usize, op: CheckedBinaryOp, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    (requires_usize_operands(op) && left.result_type.index != TypeCode.usize) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedUsize(), cst.span_at(left.row)))
-    (left.result_type.index == TypeCode.bool && !allows_bool_operands(op)) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedU8(), span_at(cst, left.row)))
-    operand = check_call_operand(self, signatures, right, left.result_type, try_return).try();
-    checked_binary(self, signatures, row, op, left, operand)
-}
-
 allows_bool_operands = (op: CheckedBinaryOp) bool {
     op ? | .Equal => true | .NotEqual => true | _ => false
 }
@@ -868,178 +1039,9 @@ defaults_to_usize = (op: CheckedBinaryOp) bool {
     op ? | .Add => true | _ => false
 }
 
-check_infix_from_right = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                          op: CheckedBinaryOp, left_literal: usize, right: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    operand = check_call_operand(self, signatures, right, no_type(), try_return).try();
-    literal = check_literal(self, left_literal, operand.result_type).try();
-    checked_binary(self, signatures, row, op, literal, operand)
-}
-
-check_infix = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, hint: TypeId,
-               op: CheckedBinaryOp, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    uses_usize = requires_usize_operands(op);
-    left = cst.child(row, CstField.left);
-    right = cst.child(row, CstField.right);
-    left_literal = cst.unparen(left);
-    width_unspecified = hint.index == 0 || hint.index == TypeCode.bool;
-    infer_from_right = !uses_usize && width_unspecified &&
-        cst.is_kind(left_literal, CstKind.number) && !cst.is_kind(cst.unparen(right), CstKind.number);
-    infer_from_right ? check_infix_from_right(self, signatures, row, op, left_literal, right, try_return)
-
-    operand_hint = (uses_usize || (width_unspecified && defaults_to_usize(op))) ?
-        | true => TypeId(index: TypeCode.usize)
-        | false => hint;
-    operand = check_binary_left(self, signatures, left, operand_hint, try_return).try();
-    check_infix_right(self, signatures, row, operand, right, op, try_return)
-}
-
-check_shift_expression = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                          hint: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    left = check_binary_left(self, signatures, cst.child(row, CstField.left), hint, no_type()).try();
-    check_shift(self, row, unparen(cst, child(cst, row, CstField.right)), left)
-}
-
-check_logical = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                 short_circuit_on_true: bool, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    boolean = TypeId(index: TypeCode.bool);
-    left = check_typed_operand(self, signatures, cst.child(row, CstField.left), boolean, try_return).try();
-    right = check_typed_operand(self, signatures, cst.child(row, CstField.right), boolean, try_return).try();
-    propagates = operand_propagates(self, left.id) || operand_propagates(self, right.id);
-    operands = CheckedLogical(left: left.id, right: right.id);
-    node = short_circuit_on_true ?
-        | true => CheckedExprNode.LogicalOr(operands)
-        | false => CheckedExprNode.LogicalAnd(operands);
-    store_evaluated(self, row, cst.span_at(row), boolean, node, expression_evaluation(propagates))
-}
-
-check_binary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize,
-                hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    operator = cst.child(row, CstField.operator);
-    cst.is_kind(operator, CstKind.shift_left) ?
-        check_shift_expression(self, signatures, row, hint)
-    logical_or = cst.is_kind(operator, CstKind.logical_or);
-    (logical_or || cst.is_kind(operator, CstKind.logical_and)) ?
-        check_logical(self, signatures, row, logical_or, try_return)
-    op = cst.read_infix_operator(operator).try();
-    check_infix(self, signatures, row, hint, op, try_return)
-}
-
-check_unary = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>,
-               row: usize, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    operator = cst.child(row, CstField.operator);
-    !cst.is_kind(operator, CstKind.logical_not) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(operator)))
-    operand = cst.child(row, CstField.operand);
-    value = check_typed_operand(self, signatures, operand, TypeId(index: TypeCode.bool), try_return).try();
-    evaluation = expression_evaluation(operand_propagates(self, value.id));
-    store_evaluated(self, row, cst.span_at(row), TypeId(index: TypeCode.bool), CheckedExprNode.Not(value.id), evaluation)
-}
-
-check_static_bytes = (self: MutPtr<ExpressionChecker>, row: usize) Res<CheckedExpression, CompileError> {
-    token = self.input.cst.span_at(row);
-    read_string_literal(self.input.text, token) ? .Some(literal) => store_expression_at(self, row, token, TypeId(index: TypeCode.slice),
-        CheckedExprNode.StaticBytes(CheckedStaticBytes(literal: literal, file: SourceFile.Body())))
-    Res.Err(error_at(DiagnosticCode.InvalidStringEscape(), token))
-}
-
-check_expression_in_statement = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
-                                 hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    row = cst.unparen(expression);
-    (row == cst.len()) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), empty_span()))
-    kind = cst[row];
-    (kind == CstKind.identifier) ? check_name(self, signatures, row)
-    (kind == CstKind.number) ? check_literal(self, row, hint)
-    (kind == CstKind.string) ? check_static_bytes(self, row)
-    (kind == CstKind.boolean) ? check_boolean(self, row)
-    (kind == CstKind.unit) ? self.store_expression(row, TypeId(index: TypeCode.unit), CheckedExprNode.Unit())
-    (kind == CstKind.call) ? check_call(self, signatures, row, hint, try_return)
-    (kind == CstKind.member) ? check_field(self, signatures, row, try_return)
-    (kind == CstKind.binary) ? check_binary(self, signatures, row, hint, try_return)
-    (kind == CstKind.unary) ? check_unary(self, signatures, row, try_return)
-    (kind == CstKind.index) ? check_slice_index(self, signatures, row)
-    (kind == CstKind.try_expression) ? Res.Err(error_at(DiagnosticCode.TryPlacement(), cst.span_at(row)))
-    Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), cst.span_at(row)))
-}
-
-check_call_operand = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
-                      hint: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    row = cst.unparen(expression);
-    try_return.index != 0 && cst.is_kind(row, CstKind.try_expression) ? self.check_try(signatures, row, no_type(), try_return)
-    check_expression_in_statement(self, signatures, row, hint, try_return)
-}
-
-check_typed_operand = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: usize,
-                       expected: TypeId, try_return: TypeId) Res<CheckedExpression, CompileError> {
-    checked = check_call_operand(self, signatures, expression, expected, try_return);
-    require_expression_type(self, signatures, checked, expected)
-}
-
-check_try_result = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, row: usize, expected: TypeId, return_type: TypeId,
-                    operand: ExprId, input: ResultCases) Res<CheckedExpression, CompileError> {
-    span = self.input.cst.span_at(row);
-    !result_error_matches(signatures, return_type, input.error) ? Res.Err(error_at(DiagnosticCode.TryErrorTypeMismatch(), span))
-    target = (expected.index == 0) ? | true => input.ok | false => expected;
-    type_error(signatures, input.ok, target, span) ? .Some(error) => Res.Err(error)
-    attempt = CheckedTry(operand: operand, return_type: return_type);
-    store_evaluated(self, row, span, input.ok, CheckedExprNode.Try(attempt), ExpressionEvaluation.Propagate())
-}
-
-require_expression_type = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, checked: Res<CheckedExpression, CompileError>,
-                           expected: TypeId) Res<CheckedExpression, CompileError> {
-    (expected.index == 0) ? checked
-    expression = checked.try();
-    check_value_type(self, signatures, expression, expected)
-}
-
-widen_usize_value = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression) Res<CheckedExpression, CompileError> {
-    (expression.result_type.index == TypeCode.bool) ?
-        self.store_expression(expression.row, TypeId(index: TypeCode.usize), CheckedExprNode.Widen(expression.id))
-    check_value_type(self, signatures, expression, TypeId(index: TypeCode.usize))
-}
-
-check_value_type = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression,
-                    expected: TypeId) Res<CheckedExpression, CompileError> {
-    actual = expression.result_type;
-    borrow = is_record_borrow(signatures, expected) && actual.index == record_value_type(signatures, expected).index;
-    borrow ? check_record_borrow(self, signatures, expression, expected)
-    type_error(signatures, actual, expected, self.input.cst.span_at(expression.row)) ? .Some(error) => Res.Err(error)
-    Res.Ok(expression)
-}
-
-writable_place = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, id: ExprId) bool {
-    expression = self.expressions.at(id.index - 1);
-    expression.node ?
-        | .Local(local) => local.writable != 0
-        | .Parameter(_) => is_mutable_record(signatures, expression.type_id)
-        | .Field(field) => field.writable != 0
-        | _ => false
-}
-
-check_record_borrow = (self: MutPtr<ExpressionChecker>, signatures: Ptr<SignatureTable>, expression: CheckedExpression,
-                       expected: TypeId) Res<CheckedExpression, CompileError> {
-    cst = self.input.cst;
-    is_mutable_record(signatures, expected) && !writable_place(self, signatures, expression.id) ?
-        Res.Err(error_at(DiagnosticCode.ExpectedMutablePlace(), cst.span_at(expression.row)))
-    row = cst.unparen(expression.row);
-    !is_borrowable_place(cst, row) ? Res.Err(error_at(DiagnosticCode.BorrowRequiresBinding(), cst.span_at(row)))
-    self.store_expression(expression.row, expected, CheckedExprNode.Borrow(expression.id))
-}
-
 is_borrowable_place = (cst: Slice<u8>, expression: usize) bool {
     row = cst.unparen(expression);
     cst.is_kind(row, CstKind.identifier) ? true
     cst.is_kind(row, CstKind.member) ? is_borrowable_place(cst, cst.child(row, CstField.object))
     false
-}
-
-check_boolean = (self: MutPtr<ExpressionChecker>, row: usize) Res<CheckedExpression, CompileError> {
-    literal = self.input.cst.span_at(row);
-    value :: usize = self.input.text.type_name_is(literal, "true");
-    store_expression_at(self, row, literal, TypeId(index: TypeCode.bool), CheckedExprNode.Integer(value))
 }

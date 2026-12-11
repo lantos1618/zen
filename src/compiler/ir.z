@@ -5,8 +5,7 @@
  memory_argument_type, memory_signature} = checked_body
 {CompileError, DiagnosticCode, error_at} = diagnostic
 {IrFlowId, IrFlowStep, IrMatchArm, VerifiedControl, lower_control, valid_test} = ir_control
-{CheckedSignature, FunctionId, SignatureTable, Parameters, is_nominal_signature, result_cases,
- result_error_matches} = signature_table
+{CheckedSignature, FunctionId, SignatureTable, Parameters, is_nominal_signature} = signature_table
 {Vector, new_dyn_vec, push_mut} = storage
 {Index, IndexEntry, new_index} = index
 {Span, empty_span} = syntax
@@ -188,8 +187,8 @@ valid_selection = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, i
 valid_try = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
              type_id: TypeId, attempt: CheckedTry, return_type: TypeId) bool {
     (attempt.return_type.index != return_type.index || !attempt.operand.valid_prefix(id)) ? false
-    result_cases(signatures, checked.type_of(attempt.operand)) ? .Some(cases) =>
-        cases.ok.index == type_id.index && result_error_matches(signatures, return_type, cases.error)
+    signatures.result_cases(checked.type_of(attempt.operand)) ? .Some(cases) =>
+        cases.ok.index == type_id.index && signatures.result_error_matches(return_type, cases.error)
     false
 }
 

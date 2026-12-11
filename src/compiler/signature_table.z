@@ -157,6 +157,77 @@ SignatureTable* = {
         self.storage.release();
         self.layouts.release()
     },
+
+    result_cases* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<ResultCases> {
+        result_cases_in(self.storage.types, type_id)
+    },
+
+    result_error_matches* = (self: Ptr<SignatureTable>, type_id: TypeId, error_type: TypeId) bool {
+        self.result_cases(type_id) ? .Some(cases) => cases.error.index == error_type.index
+        false
+    },
+
+    is_optional_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        !(self.optional_payload_type(type_id).index < TypeCode.first_record)
+    },
+
+    optional_record_type* = (self: Ptr<SignatureTable>, payload: TypeId) TypeId {
+        find_derived_type(self.storage.types.nodes, self.storage.types.nominal_end,
+            TypeAnnotation(form: TypeForm.optional, type_id: payload, error_type: no_type()))
+    },
+
+    optional_payload_type* = (self: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+        optional_payload_in(self.storage.types, type_id)
+    },
+
+    is_shared_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        borrowed_pointer(self.storage.types, type_id) ? .Some(pointer) => !pointer.writable
+        false
+    },
+
+    is_mutable_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        borrowed_pointer(self.storage.types, type_id) ? .Some(pointer) => pointer.writable
+        false
+    },
+
+    is_record_borrow* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        borrowed_pointer(self.storage.types, type_id) ? .Some(_) => true
+        false
+    },
+
+    record_value_type* = (self: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+        storage_value_type(self.storage, type_id)
+    },
+
+    record_for* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature> {
+        find_nominal_type(self.storage, type_id)
+    },
+
+    needs_tag_validation* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        (self.storage_properties(type_id) & StorageProperty.checks_tag) != 0
+    },
+
+    can_copy_record_bytes* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        self.storage.find_record_type(type_id) ? .Some(record) =>
+            (record_storage_properties(self.layouts.order, record.signature_index) & StorageProperty.cannot_copy) == 0
+        false
+    },
+
+    owns_storage* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        !self.is_record_borrow(type_id) && (self.storage_properties(type_id) & StorageProperty.owns) != 0
+    },
+
+    borrows_bytes* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        (self.storage_properties(type_id) & StorageProperty.borrows_bytes) != 0
+    },
+
+    storage_properties = (self: Ptr<SignatureTable>, type_id: TypeId) u8 {
+        (type_id.index < TypeCode.first_record) ? scalar_storage_properties(type_id)
+        self.result_cases(type_id) ? .Some(cases) => result_storage_properties(self, cases)
+        self.storage.find_record_type(self.record_value_type(type_id)) ? .Some(record) =>
+            record_storage_properties(self.layouts.order, record.signature_index)
+        0
+    },
 }
 
 StorageProperty* = { | owns: u8 = 1 | borrows_bytes: u8 = 2 | checks_tag: u8 = 4 | cannot_copy: u8 = 8 }
@@ -379,10 +450,6 @@ is_catalog_private = (signature: CheckedSignature) bool {
     signature.origin ? | .InterfaceDependency => true | .InterfaceSupport => true | _ => false
 }
 
-result_cases* = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<ResultCases> {
-    result_cases_in(signatures.storage.types, type_id)
-}
-
 result_cases_in = (types: Ptr<TypeArena>, type_id: TypeId) Res<ResultCases> {
     (type_id.index < types.nominal_end.index) ? Res.None()
     arena_slot(types, type_id) ? .Some(slot) => result_node_cases(slot.node)
@@ -391,24 +458,6 @@ result_cases_in = (types: Ptr<TypeArena>, type_id: TypeId) Res<ResultCases> {
 
 result_node_cases = (node: TypeNode) Res<ResultCases> {
     node ? | .Result(cases) => Res.Some(cases) | _ => Res.None()
-}
-
-result_error_matches* = (signatures: Ptr<SignatureTable>, type_id: TypeId, error_type: TypeId) bool {
-    result_cases(signatures, type_id) ? .Some(cases) => cases.error.index == error_type.index
-    false
-}
-
-is_optional_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    !(optional_payload_type(signatures, type_id).index < TypeCode.first_record)
-}
-
-optional_record_type* = (signatures: Ptr<SignatureTable>, payload: TypeId) TypeId {
-    find_derived_type(signatures.storage.types.nodes, signatures.storage.types.nominal_end,
-        TypeAnnotation(form: TypeForm.optional, type_id: payload, error_type: no_type()))
-}
-
-optional_payload_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
-    optional_payload_in(signatures.storage.types, type_id)
 }
 
 optional_payload_in = (types: Ptr<TypeArena>, type_id: TypeId) TypeId {
@@ -441,25 +490,6 @@ borrowed_node = (node: TypeNode) Res<BorrowedPointer> {
         | _ => Res.None()
 }
 
-is_shared_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    borrowed_pointer(signatures.storage.types, type_id) ? .Some(pointer) => !pointer.writable
-    false
-}
-
-is_mutable_record* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    borrowed_pointer(signatures.storage.types, type_id) ? .Some(pointer) => pointer.writable
-    false
-}
-
-is_record_borrow* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    borrowed_pointer(signatures.storage.types, type_id) ? .Some(_) => true
-    false
-}
-
-record_value_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) TypeId {
-    storage_value_type(signatures.storage, type_id)
-}
-
 storage_value_type* = (storage: Ptr<SignatureBuilder>, type_id: TypeId) TypeId {
     payload = optional_payload_in(storage.types, type_id);
     (payload.index != 0) ? payload
@@ -477,42 +507,12 @@ find_nominal_type* = (storage: Ptr<SignatureBuilder>, type_id: TypeId) Res<Check
     Res.None()
 }
 
-record_by_type* = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature> {
-    find_nominal_type(signatures.storage, type_id)
-}
-
-needs_tag_validation* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    (storage_properties(signatures, type_id) & StorageProperty.checks_tag) != 0
-}
-
-can_copy_record_bytes* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    signatures.storage.find_record_type(type_id) ? .Some(record) =>
-        (record_storage_properties(signatures.layouts.order, record.signature_index) & StorageProperty.cannot_copy) == 0
-    false
-}
-
-type_owns_storage* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    !is_record_borrow(signatures, type_id) && (storage_properties(signatures, type_id) & StorageProperty.owns) != 0
-}
-
-type_borrows_bytes* = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
-    (storage_properties(signatures, type_id) & StorageProperty.borrows_bytes) != 0
-}
-
 scalar_storage_properties* = (type_id: TypeId) u8 {
     (type_id.index == TypeCode.optional_address || type_id.index == TypeCode.owned_address) ?
         StorageProperty.owns | StorageProperty.cannot_copy
     (type_id.index == TypeCode.slice) ? StorageProperty.borrows_bytes | StorageProperty.cannot_copy
     (type_id.index == 0 || type_id.index == TypeCode.byte || type_id.index == TypeCode.word || type_id.index == TypeCode.usize) ? 0
     StorageProperty.cannot_copy
-}
-
-storage_properties = (signatures: Ptr<SignatureTable>, type_id: TypeId) u8 {
-    (type_id.index < TypeCode.first_record) ? scalar_storage_properties(type_id)
-    result_cases(signatures, type_id) ? .Some(cases) => result_storage_properties(signatures, cases)
-    signatures.storage.find_record_type(record_value_type(signatures, type_id)) ? .Some(record) =>
-        record_storage_properties(signatures.layouts.order, record.signature_index)
-    0
 }
 
 find_record_layout* = (order: Ptr<Vector<RecordId>>, signature_index: usize) Res<RecordId> {
@@ -531,7 +531,7 @@ record_storage_properties = (order: Ptr<Vector<RecordId>>, signature_index: usiz
 }
 
 result_storage_properties = (signatures: Ptr<SignatureTable>, cases: ResultCases) u8 {
-    storage_properties(signatures, cases.ok) | storage_properties(signatures, cases.error)
+    signatures.storage_properties(cases.ok) | signatures.storage_properties(cases.error)
 }
 
 header_record_type* = (self: Ptr<SignatureBuilder>, sources: ModuleSources, spelling: Slice<u8>, name: Span) TypeId {

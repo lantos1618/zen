@@ -2,8 +2,7 @@
  ExprId, CheckedMatch, CheckedStmt, ResultSlot, StmtId} = checked_body
 {CompileError, DiagnosticCode, error_at} = diagnostic
 {TypeId, TypeCode} = primitives
-{SignatureTable, CheckedSignature, ResultCases, is_variant_signature, optional_payload_type,
- record_by_type, result_cases, variant_payload_type} = signature_table
+{SignatureTable, CheckedSignature, ResultCases, is_variant_signature, variant_payload_type} = signature_table
 {Vector, new_dyn_vec, push_mut} = storage
 {Index, IndexEntry, new_index} = index
 {Span, empty_span} = syntax
@@ -41,6 +40,147 @@ VerifiedControl* = {
         self.arms.release();
         self.tags.release()
     },
+
+    append_remaining_tags = (self: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: usize) Res<CompileError> {
+        tag :: usize = 0;
+        index :: usize = 0;
+        while(tag < count, {
+            explicit = tag == seen.at(index).key;
+            index = index + explicit.as_usize();
+            !explicit && !self.append_case_tag(tag) ? Res.Some(out_of_memory())
+            tag = tag + 1;
+        });
+        Res.None()
+    },
+
+    append_case_tag = (self: MutPtr<VerifiedControl>, tag: usize) bool {
+        self.tags.push_mut(IrCaseTag(number: tag)) ? .Some(_) => false
+        true
+    },
+
+    append_arm_tags = (self: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: usize, tag: usize) Res<CompileError> {
+        (tag == count) ? self.append_remaining_tags(seen, count)
+        !self.append_case_tag(tag) ? Res.Some(out_of_memory())
+        Res.None()
+    },
+
+    append_match_arms = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                         matched: CheckedMatch, layout: MatchLayout, expected: TypeId, seen: Ptr<Index>) Res<IrFlowNode, CompileError> {
+        first = self.arms.len();
+        index :: usize = 0;
+        while(index < matched.arms.count, {
+            arm = body.argument(matched.arms, index);
+            type_id = match_payload(signatures, layout.cases, arm.slot);
+            exit = lower_arm(body, matched.subject, arm.value, expected, PayloadBinding(name: arm.binding, type_id: type_id)).try();
+            start = self.tags.len();
+            self.append_arm_tags(seen, layout.count, arm.slot) ? .Some(error) => Res.Err(error)
+            tags = Arguments(start: start, count: self.tags.len() - start);
+            self.arms.push_mut(IrMatchArm(tags: tags, exit: exit)) ? .Some(_) => Res.Err(out_of_memory())
+            index = index + 1;
+        });
+        Res.Ok(IrFlowNode.Match(IrMatch(subject: matched.subject, is_result: layout.is_result.as_usize(),
+            arms: Arguments(start: first, count: matched.arms.count))))
+    },
+
+    lower_match = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                   matched: CheckedMatch, expected: TypeId) Res<IrFlowNode, CompileError> {
+        match_layout(signatures, body.type_of(matched.subject)) ? .Some(layout) =>
+            self.lower_match_arms(body, signatures, matched, layout, expected)
+        Res.Err(invalid_flow(body.span_of(matched.subject)))
+    },
+
+    lower_match_arms = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                        matched: CheckedMatch, layout: MatchLayout, expected: TypeId) Res<IrFlowNode, CompileError> {
+        seen = layout.index_tags(body, matched).try();
+        result = self.append_match_arms(body, signatures, matched, layout, expected, seen);
+        seen.release();
+        result
+    },
+
+    lower_statement = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                       statement: CheckedStmt, expected: TypeId, index: usize) Res<IrFlowNode, CompileError> {
+        statement.node ?
+            | .Loop(loop) => lower_loop(body, loop.condition, loop.first, index)
+            | .Guard(guard) => lower_guard_exit(body, signatures, guard, expected)
+            | .Match(matched) => self.lower_match(body, signatures, matched, expected)
+            | .Return(value) => checked_value(body, value, expected, IrFlowNode.Return(value))
+            | .Let(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Let(binding))
+            | .Set(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Set(binding))
+            | .Evaluate(value) => checked_value(body, value, body.type_of(value), IrFlowNode.Evaluate(value))
+    },
+
+    store_step = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                  statement: CheckedStmt, expected: TypeId, index: usize) Res<CompileError> {
+        !(statement.next.index < index) ? Res.Some(invalid_flow(empty_span()))
+        lowered = self.lower_statement(body, signatures, statement, expected, index);
+        lowered ?
+            | .Ok(node) => self.append_step(IrFlowId(index: statement.next.index), node)
+            | .Err(error) => Res.Some(error)
+    },
+
+    append_step = (self: MutPtr<VerifiedControl>, next: IrFlowId, node: IrFlowNode) Res<CompileError> {
+        is_exit(node) && next.index != 0 ? Res.Some(invalid_flow(empty_span()))
+        self.steps.push_mut(IrFlowStep(next: next, node: node)) ? .Some(_) => Res.Some(out_of_memory())
+        Res.None()
+    },
+
+    build_steps = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                   expected: TypeId) Res<CompileError> {
+        count = body.statement_count();
+        index :: usize = 0;
+        while(index < count, {
+            index = index + 1;
+            self.store_step_at(body, signatures, expected, index) ? .Some(error) => Res.Some(error)
+        });
+        Res.None()
+    },
+
+    store_step_at = (self: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
+                     expected: TypeId, index: usize) Res<CompileError> {
+        body.statement(StmtId(index: index)) ? .Some(statement) => self.store_step(body, signatures, statement, expected, index)
+        Res.Some(invalid_flow(empty_span()))
+    },
+
+    verify_links = (self: Ptr<VerifiedControl>) Res<CompileError> {
+        incoming ::= new_index();
+        collected = collect_links(incoming, self);
+        result = self.check_collected_links(incoming, collected);
+        incoming.release();
+        result
+    },
+
+    last_step = (self: Ptr<VerifiedControl>, first: IrFlowId) IrFlowStep {
+        tail ::= self.steps.at(first.index - 1);
+        while(tail.next.index != 0, {
+            tail = self.steps.at(tail.next.index - 1);
+        });
+        tail
+    },
+
+    discard = (self: VerifiedControl, error: CompileError) Res<VerifiedControl, CompileError> {
+        self.release();
+        Res.Err(error)
+    },
+
+    // Every edge goes to a lower ID. Requiring one incoming edge for each step,
+    // including the function entry, rules out shared steps and disconnected blocks.
+    check_links = (self: Ptr<VerifiedControl>, incoming: Ptr<Index>) Res<CompileError> {
+        count = self.steps.len();
+        (incoming.len() != count) ? Res.Some(invalid_flow(empty_span()))
+        index :: usize = 0;
+        while(index < count, {
+            (incoming.at(index).key != index + 1) ? Res.Some(invalid_flow(empty_span()))
+            index = index + 1;
+        });
+        exit = self.last_step(self.entry);
+        is_exit(exit.node) ? Res.None()
+        Res.Some(invalid_flow(empty_span()))
+    },
+
+    check_collected_links = (self: Ptr<VerifiedControl>, incoming: Ptr<Index>, collected: Res<CompileError>) Res<CompileError> {
+        collected ? .Some(error) => Res.Some(error)
+        self.check_links(incoming)
+    },
 }
 
 invalid_flow = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
@@ -59,7 +199,7 @@ valid_test* = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, test: Ch
     subject = body.type_of(test.subject);
     (binding.type_id.index == 0) ? binding.name.end == 0 && subject.index == TypeCode.bool
     binding.name.begin < binding.name.end &&
-        optional_payload_type(signatures, subject).index == binding.type_id.index
+        signatures.optional_payload_type(subject).index == binding.type_id.index
 }
 
 lower_arm = (body: Ptr<CheckedBody>, subject: ExprId, value: ExprId, expected: TypeId,
@@ -68,30 +208,6 @@ lower_arm = (body: Ptr<CheckedBody>, subject: ExprId, value: ExprId, expected: T
         (binding.name.end != 0 && (!(binding.name.begin < binding.name.end) || binding.type_id.index == 0))) ?
         Res.Err(invalid_flow(body.span_of(value)))
     Res.Ok(IrArm(result: value, binding: binding))
-}
-
-append_remaining_tags = (control: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: usize) Res<CompileError> {
-    tag :: usize = 0;
-    index :: usize = 0;
-    while(tag < count, {
-        explicit = tag == seen.at(index).key;
-        index = index + explicit.as_usize();
-        append_wildcard_tag(control, tag, explicit) ? .Some(error) => Res.Some(error)
-        tag = tag + 1;
-    });
-    Res.None()
-}
-
-append_wildcard_tag = (control: MutPtr<VerifiedControl>, tag: usize, explicit: bool) Res<CompileError> {
-    explicit ? Res.None()
-    control.tags.push_mut(IrCaseTag(number: tag)) ? .Some(_) => Res.Some(out_of_memory())
-    Res.None()
-}
-
-append_arm_tags = (control: MutPtr<VerifiedControl>, seen: Ptr<Index>, count: usize, tag: usize) Res<CompileError> {
-    (tag == count) ? append_remaining_tags(control, seen, count)
-    control.tags.push_mut(IrCaseTag(number: tag)) ? .Some(_) => Res.Some(out_of_memory())
-    Res.None()
 }
 
 MatchCases = | Result: ResultCases | Variant: CheckedSignature
@@ -144,28 +260,10 @@ result_payload = (cases: ResultCases, slot: usize) TypeId {
     cases.error
 }
 
-append_match_arms = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                     matched: CheckedMatch, layout: MatchLayout, expected: TypeId, seen: Ptr<Index>) Res<IrFlowNode, CompileError> {
-    first = control.arms.len();
-    index :: usize = 0;
-    while(index < matched.arms.count, {
-        arm = body.argument(matched.arms, index);
-        type_id = match_payload(signatures, layout.cases, arm.slot);
-        exit = lower_arm(body, matched.subject, arm.value, expected, PayloadBinding(name: arm.binding, type_id: type_id)).try();
-        start = control.tags.len();
-        append_arm_tags(control, seen, layout.count, arm.slot) ? .Some(error) => Res.Err(error)
-        tags = Arguments(start: start, count: control.tags.len() - start);
-        control.arms.push_mut(IrMatchArm(tags: tags, exit: exit)) ? .Some(_) => Res.Err(out_of_memory())
-        index = index + 1;
-    });
-    Res.Ok(IrFlowNode.Match(IrMatch(subject: matched.subject, is_result: layout.is_result.as_usize(),
-        arms: Arguments(start: first, count: matched.arms.count))))
-}
-
 match_layout = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<MatchLayout> {
-    result_cases(signatures, type_id) ? .Some(cases) =>
+    signatures.result_cases(type_id) ? .Some(cases) =>
         Res.Some(MatchLayout(cases: MatchCases.Result(cases), count: ResultSlot.count, is_result: true))
-    record_by_type(signatures, type_id) ? .Some(variant) => variant_layout(variant)
+    signatures.record_for(type_id) ? .Some(variant) => variant_layout(variant)
     Res.None()
 }
 
@@ -174,36 +272,9 @@ variant_layout = (variant: CheckedSignature) Res<MatchLayout> {
     Res.Some(MatchLayout(cases: MatchCases.Variant(variant), count: variant.constants.count, is_result: false))
 }
 
-lower_match = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-               matched: CheckedMatch, expected: TypeId) Res<IrFlowNode, CompileError> {
-    match_layout(signatures, body.type_of(matched.subject)) ? .Some(layout) =>
-        lower_match_arms(control, body, signatures, matched, layout, expected)
-    Res.Err(invalid_flow(body.span_of(matched.subject)))
-}
-
-lower_match_arms = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                    matched: CheckedMatch, layout: MatchLayout, expected: TypeId) Res<IrFlowNode, CompileError> {
-    seen = layout.index_tags(body, matched).try();
-    result = append_match_arms(control, body, signatures, matched, layout, expected, seen);
-    seen.release();
-    result
-}
-
 discard_match_index = (seen: Index, error: CompileError) Res<Index, CompileError> {
     seen.release();
     Res.Err(error)
-}
-
-lower_statement = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                   statement: CheckedStmt, expected: TypeId, index: usize) Res<IrFlowNode, CompileError> {
-    statement.node ?
-        | .Loop(loop) => lower_loop(body, loop.condition, loop.first, index)
-        | .Guard(guard) => lower_guard_exit(body, signatures, guard, expected)
-        | .Match(matched) => lower_match(control, body, signatures, matched, expected)
-        | .Return(value) => checked_value(body, value, expected, IrFlowNode.Return(value))
-        | .Let(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Let(binding))
-        | .Set(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Set(binding))
-        | .Evaluate(value) => checked_value(body, value, body.type_of(value), IrFlowNode.Evaluate(value))
 }
 
 checked_value = (body: Ptr<CheckedBody>, value: ExprId, expected: TypeId, node: IrFlowNode) Res<IrFlowNode, CompileError> {
@@ -223,38 +294,6 @@ lower_loop = (body: Ptr<CheckedBody>, condition: ExprId, first: StmtId, index: u
     (!(first.index < index) || body.type_of(condition).index != TypeCode.bool) ?
         Res.Err(invalid_flow(body.span_of(condition)))
     Res.Ok(IrFlowNode.Loop(IrLoop(condition: condition, body: IrFlowId(index: first.index))))
-}
-
-store_step = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-              statement: CheckedStmt, expected: TypeId, index: usize) Res<CompileError> {
-    !(statement.next.index < index) ? Res.Some(invalid_flow(empty_span()))
-    lowered = lower_statement(control, body, signatures, statement, expected, index);
-    lowered ?
-        | .Ok(node) => append_step(control, IrFlowId(index: statement.next.index), node)
-        | .Err(error) => Res.Some(error)
-}
-
-append_step = (control: MutPtr<VerifiedControl>, next: IrFlowId, node: IrFlowNode) Res<CompileError> {
-    is_exit(node) && next.index != 0 ? Res.Some(invalid_flow(empty_span()))
-    control.steps.push_mut(IrFlowStep(next: next, node: node)) ? .Some(_) => Res.Some(out_of_memory())
-    Res.None()
-}
-
-build_steps = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-               expected: TypeId) Res<CompileError> {
-    count = body.statement_count();
-    index :: usize = 0;
-    while(index < count, {
-        index = index + 1;
-        store_step_at(control, body, signatures, expected, index) ? .Some(error) => Res.Some(error)
-    });
-    Res.None()
-}
-
-store_step_at = (control: MutPtr<VerifiedControl>, body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                 expected: TypeId, index: usize) Res<CompileError> {
-    body.statement(StmtId(index: index)) ? .Some(statement) => store_step(control, body, signatures, statement, expected, index)
-    Res.Some(invalid_flow(empty_span()))
 }
 
 claim = (incoming: MutPtr<Index>, id: IrFlowId) bool {
@@ -279,51 +318,10 @@ collect_links = (incoming: MutPtr<Index>, control: Ptr<VerifiedControl>) Res<Com
     Res.None()
 }
 
-// Every edge goes to a lower ID. Requiring one incoming edge for each step,
-// including the function entry, rules out shared steps and disconnected blocks.
-check_links = (incoming: Ptr<Index>, control: Ptr<VerifiedControl>) Res<CompileError> {
-    count = control.steps.len();
-    (incoming.len() != count) ? Res.Some(invalid_flow(empty_span()))
-    index :: usize = 0;
-    while(index < count, {
-        (incoming.at(index).key != index + 1) ? Res.Some(invalid_flow(empty_span()))
-        index = index + 1;
-    });
-    exit = last_step(control, control.entry);
-    is_exit(exit.node) ? Res.None()
-    Res.Some(invalid_flow(empty_span()))
-}
-
-verify_links = (control: Ptr<VerifiedControl>) Res<CompileError> {
-    incoming ::= new_index();
-    collected = collect_links(incoming, control);
-    result = check_collected_links(incoming, control, collected);
-    incoming.release();
-    result
-}
-
-check_collected_links = (incoming: Ptr<Index>, control: Ptr<VerifiedControl>, collected: Res<CompileError>) Res<CompileError> {
-    collected ? .Some(error) => Res.Some(error)
-    check_links(incoming, control)
-}
-
-last_step = (control: Ptr<VerifiedControl>, first: IrFlowId) IrFlowStep {
-    tail ::= control.steps.at(first.index - 1);
-    while(tail.next.index != 0, {
-        tail = control.steps.at(tail.next.index - 1);
-    });
-    tail
-}
-
 lower_control* = (body: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, result_type: TypeId) Res<VerifiedControl, CompileError> {
     control ::= VerifiedControl(entry: IrFlowId(index: body.first_statement().index), steps: new_dyn_vec<IrFlowStep>(),
         arms: new_dyn_vec<IrMatchArm>(), tags: new_dyn_vec<IrCaseTag>());
-    build_steps(control, body, signatures, result_type) ? .Some(error) => discard_control(control, error)
-    verify_links(control) ? .Some(error) => discard_control(control, error)
+    control.build_steps(body, signatures, result_type) ? .Some(error) => control.discard(error)
+    control.verify_links() ? .Some(error) => control.discard(error)
     Res.Ok(control)
-}
-
-discard_control = (control: VerifiedControl, error: CompileError) Res<VerifiedControl, CompileError> {
-    control.release();
-    Res.Err(error)
 }

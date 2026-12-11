@@ -1,6 +1,6 @@
 {DiagnosticCode} = diagnostic
 {Cst, CstNodeId, CstLayout, CstField, CstKind, child, child_list, empty_span, is_kind, next_child, same_name, span_at} = syntax
-{check_trait_bound} = impls
+
 {NamedTypeApplication, read_named_type_application} = type_syntax
 
 read_specialization_parameter = (cst: Slice<u8>, declaration: usize) Res<SpecializationParameter> {
@@ -77,7 +77,6 @@ no_specialization = () Specialization {
 
 check_specialization = (header: Ptr<ImplSource>, specialization: Specialization) Res<Specialization, CompileError> {
     (specialization.trait.end == 0) ? Res.Ok(specialization)
-    check_trait_bound(header, specialization.argument, specialization.trait) ? .Some(error) => Res.Err(error)
+    header.check_trait_bound(specialization.argument, specialization.trait) ? .Some(error) => Res.Err(error)
     Res.Ok(specialization)
 }
-

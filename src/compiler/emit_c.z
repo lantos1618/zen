@@ -9,9 +9,9 @@
  CheckedShift, CheckedBinaryOp, CheckedField, CheckedAssignment,
  CheckedArgument, CheckedTagged, CheckedReplace, CheckedStaticBytes,
  CheckedTry, MemoryOp, ResultSlot, CheckedGuardReturn, CheckedSelection, CheckedTest, PayloadBinding} = checked_body
-{SignatureTable, CheckedSignature, Parameters, CheckedRecordField, declaration_source, optional_payload_type, optional_record_type, is_shared_record, is_record_borrow, record_value_type,
- record_by_type, is_record_signature, is_variant_signature, variant_payload_type, compact_variant_tag,
- ResultCases, result_cases, source_for_file, needs_tag_validation, declaration_error} = signature_table
+{SignatureTable, CheckedSignature, Parameters, CheckedRecordField, declaration_source, is_record_signature,
+ is_variant_signature, variant_payload_type, compact_variant_tag, ResultCases, source_for_file,
+ declaration_error} = signature_table
 {quoted_content} = signature_entries
 {specialized_argument} = signature_imports
 {argument_spelling} = signature_types
@@ -21,7 +21,59 @@
 
 PairSlot = { | left: usize = 0 | right: usize = 1 }
 CRuntimeHelper = { result_type: TypeId, name: Slice<u8>, body: Slice<u8> }
-OutputSymbolIndex = { spans: Vector<Span>, keys: Index }
+OutputSymbolIndex = {
+    spans: Vector<Span>,
+    keys:: Index,
+
+    index_names = (self: MutPtr<OutputSymbolIndex>, bytes: Slice<u8>) bool {
+        index :: usize = 0;
+        while(index < self.spans.len(), {
+            span = self.spans.at(index);
+            span.begin != span.end && !self.keys.add(IndexEntry(key: symbol_hash(bytes, span), value: index)) ? false
+            index = index + 1;
+        });
+        self.keys.sort()
+    },
+
+    check_names = (self: Ptr<OutputSymbolIndex>, signatures: Ptr<SignatureTable>, bytes: Slice<u8>) Res<CompileError> {
+        index :: usize = 0;
+        while(index < self.spans.len(), {
+            name = self.spans.at(index);
+            signature = signatures.at(index);
+            name.begin < name.end && self.contains(bytes, bytes, name, index + 1) ?
+                Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), signature.name))
+            self.check_native_name(signatures, signature, bytes) ? .Some(error) => Res.Some(error)
+            index = index + 1;
+        });
+        Res.None()
+    },
+
+    check_native_name = (self: Ptr<OutputSymbolIndex>, signatures: Ptr<SignatureTable>,
+                         signature: CheckedSignature, bytes: Slice<u8>) Res<CompileError> {
+        raw = signature.native.symbol;
+        (raw.end == 0) ? Res.None()
+        self.contains(bytes, declaration_source(signatures, signature), quoted_content(raw), 0) ?
+            Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), raw))
+        Res.None()
+    },
+
+    contains = (self: Ptr<OutputSymbolIndex>, bytes: Slice<u8>, source: Slice<u8>, name: Span, first: usize) bool {
+        key = symbol_hash(source, name);
+        index ::= self.keys.lower_bound(key);
+        while(index < self.keys.len(), {
+            entry = self.keys.at(index);
+            (entry.key != key || entry.value < first) ? false
+            same_name_in(bytes, self.spans.at(entry.value), source, name) ? true
+            index = index + 1;
+        });
+        false
+    },
+
+    release = (self: OutputSymbolIndex) () {
+        self.keys.release();
+        self.spans.release()
+    },
+}
 
 CInteger = {
     | portable_int_max: usize = 32767
@@ -239,7 +291,7 @@ write_record_type_name = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
 
 record_argument_span = (signatures: Ptr<SignatureTable>, record: CheckedSignature) Span {
     (record.argument_type.index == 0) ? specialized_argument(signatures, record)
-    record_by_type(signatures, record.argument_type) ? .Some(argument) => argument.name
+    signatures.record_for(record.argument_type) ? .Some(argument) => argument.name
     empty_span()
 }
 
@@ -252,7 +304,7 @@ write_nominal_name = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, rec
     prefix = generic.append(CText.record_argument_prefix);
     (record.argument_type.index == 0) ?
         write_name_segment(prefix, argument_spelling(signatures.sources(), signatures.specialization()), argument)
-    record_by_type(signatures, record.argument_type) ? .Some(concrete) =>
+    signatures.record_for(record.argument_type) ? .Some(concrete) =>
         write_name_segment(prefix, declaration_source(signatures, concrete), argument)
     fail_body_writer(prefix)
 }
@@ -277,24 +329,24 @@ nominal_name_length = (signatures: Ptr<SignatureTable>, record: CheckedSignature
 }
 
 write_c_type = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) ModuleWriter {
-    result_cases(signatures, type_id) ? .Some(cases) =>
+    signatures.result_cases(type_id) ? .Some(cases) =>
         write_result_type_name(writer, signatures, cases).append(CText.space)
-    (type_id.index != TypeCode.optional_address && optional_payload_type(signatures, type_id).index != 0) ?
+    (type_id.index != TypeCode.optional_address && signatures.optional_payload_type(type_id).index != 0) ?
         write_optional_type_name(writer, signatures, type_id).append(CText.space)
     (type_id.index == TypeCode.slice) ? writer.uses(RuntimeRequirements.slice).append(c_result_type(type_id)).append(CText.space)
     (type_id.index < TypeCode.first_record) ? writer.append(c_result_type(type_id)).append(CText.space)
-    record_by_type(signatures, record_value_type(signatures, type_id)) ? .Some(record) =>
+    signatures.record_for(signatures.record_value_type(type_id)) ? .Some(record) =>
         write_record_c_type(writer, signatures, record, type_id)
     fail_body_writer(writer)
 }
 
 write_result_type_name = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, cases: ResultCases) ModuleWriter {
-    record_by_type(signatures, cases.ok) ? .Some(ok) => write_result_name_with_ok(writer, signatures, ok, cases.error)
+    signatures.record_for(cases.ok) ? .Some(ok) => write_result_name_with_ok(writer, signatures, ok, cases.error)
     fail_body_writer(writer)
 }
 
 write_result_name_with_ok = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, ok: CheckedSignature, error_type: TypeId) ModuleWriter {
-    record_by_type(signatures, error_type) ? .Some(error) => write_result_name(writer, signatures, ok, error)
+    signatures.record_for(error_type) ? .Some(error) => write_result_name(writer, signatures, ok, error)
     fail_body_writer(writer)
 }
 
@@ -314,10 +366,10 @@ write_result_prefix = (writer: ModuleWriter, ok: CheckedSignature, error: Checke
 }
 
 write_record_c_type = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, record: CheckedSignature, type_id: TypeId) ModuleWriter {
-    shared = is_shared_record(signatures, type_id);
+    shared = signatures.is_shared_record(type_id);
     prefix = writer.append_if(CText.borrowed_type_prefix, shared);
     typed = write_record_type_name(prefix, signatures, record);
-    is_record_borrow(signatures, type_id) ? typed.append(CText.pointer_suffix)
+    signatures.is_record_borrow(type_id) ? typed.append(CText.pointer_suffix)
     typed.append(CText.space)
 }
 
@@ -380,7 +432,7 @@ write_function_symbol = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
     prefix = write_function_prefix(writer, signature.argument_type);
     names = declaration_source(signatures, signature);
     (signature.method_owner.index == 0) ? prefix.append_span(names, signature.name)
-    record_by_type(signatures, signature.method_owner) ? .Some(record) =>
+    signatures.record_for(signature.method_owner) ? .Some(record) =>
         write_receiver_symbol(prefix, declaration_source(signatures, record), record.name).append_span(names, signature.name)
     fail_body_writer(prefix)
 }
@@ -554,7 +606,7 @@ prepare_call = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
         operand = body.call_operand(plan, index);
         output = (operand.temporary_type.index != 0) ?
             | true => write_ordered_operand(output, signatures, body, id, depth, index, operand.value, operand.temporary_type)
-            | false => prepare_value(output, signatures, body, operand.value, depth);
+            | false => output.prepare_value(signatures, body, operand.value, depth);
         index = index + 1;
     });
     output
@@ -650,7 +702,7 @@ write_record_initializer = (writer: ModuleWriter, signatures: Ptr<SignatureTable
 
 prepare_record = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                   id: ExprId, arguments: Arguments, depth: usize) ModuleWriter {
-    record_by_type(signatures, body.type_of(id)) ? .Some(record) =>
+    signatures.record_for(body.type_of(id)) ? .Some(record) =>
         write_record_fields(writer, signatures, body, id, arguments, record, depth)
     fail_body_writer(writer)
 }
@@ -663,7 +715,7 @@ write_record_fields = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bo
     while(index < arguments.count && !output.text.failed, {
         argument = body.argument(arguments, index);
         field = signatures.field(record.record, argument.slot);
-        ready = prepare_value(output, signatures, body, argument.value, depth);
+        ready = output.prepare_value(signatures, body, argument.value, depth);
         initialized = write_record_initializer(ready, signatures, body, id, argument.value, names, field.name);
         output = initialized.append(CText.statement_end).indent(depth);
         index = index + 1;
@@ -673,7 +725,7 @@ write_record_fields = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bo
 
 write_field = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                field: CheckedField) ModuleWriter {
-    record_by_type(signatures, record_value_type(signatures, field.receiver_type)) ? .Some(record) =>
+    signatures.record_for(signatures.record_value_type(field.receiver_type)) ? .Some(record) =>
         write_record_projection(writer, signatures, body, field, record)
     fail_body_writer(writer)
 }
@@ -682,7 +734,7 @@ write_record_projection = (writer: ModuleWriter, signatures: Ptr<SignatureTable>
                            body: Ptr<LoweredBody>, field: CheckedField, record: CheckedSignature) ModuleWriter {
     name = signatures.field(record.record, field.slot).name;
     receiver = write_expression(writer.append(CText.open_paren), signatures, body, field.receiver);
-    access = choose_text(is_record_borrow(signatures, field.receiver_type), CText.borrowed_field_access, CText.record_field_access);
+    access = choose_text(signatures.is_record_borrow(field.receiver_type), CText.borrowed_field_access, CText.record_field_access);
     member = receiver.append(CText.close_paren).append(access);
     member.append_span(declaration_source(signatures, record), name)
 }
@@ -700,7 +752,7 @@ write_parameter = (writer: ModuleWriter, index: usize) ModuleWriter {
 write_optional_type_name = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) ModuleWriter {
     (type_id.index == TypeCode.optional_word) ? writer.uses(RuntimeRequirements.optional_word).append(CText.optional_word_c_type)
     (type_id.index == TypeCode.optional_usize) ? writer.uses(RuntimeRequirements.optional_usize).append(CText.optional_usize_c_type)
-    record_by_type(signatures, record_value_type(signatures, type_id)) ? .Some(record) =>
+    signatures.record_for(signatures.record_value_type(type_id)) ? .Some(record) =>
         write_nominal_name(writer.append(CText.optional_record_prefix), signatures, record)
     fail_body_writer(writer)
 }
@@ -729,7 +781,7 @@ write_borrow = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr
 }
 
 begin_result_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId, tag: usize) ModuleWriter {
-    result_cases(signatures, type_id) ? .Some(cases) => begin_result_constructor(writer, signatures, cases, tag)
+    signatures.result_cases(type_id) ? .Some(cases) => begin_result_constructor(writer, signatures, cases, tag)
     fail_body_writer(writer)
 }
 
@@ -769,7 +821,7 @@ write_record_at = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
     slice = write_operand_temp_name(width.append(CText.argument_separator), id, PairSlot.left);
     offset = write_operand_temp_name(slice.append(CText.argument_separator), id, PairSlot.right);
     copied = offset.append(CText.close_paren).append(CText.argument_separator);
-    needs_tag_validation(signatures, type_id) ? write_checked_record_at(copied, signatures, id, type_id)
+    signatures.needs_tag_validation(type_id) ? write_checked_record_at(copied, signatures, id, type_id)
     write_record_temp_name(copied, id).append(CText.close_paren)
 }
 
@@ -790,7 +842,7 @@ write_record_checks = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, pa
 }
 
 write_value_checks = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, path: Slice<u8>, type_id: TypeId) ModuleWriter {
-    record_by_type(signatures, type_id) ? .Some(record) => write_nominal_checks(writer, signatures, path, record)
+    signatures.record_for(type_id) ? .Some(record) => write_nominal_checks(writer, signatures, path, record)
     writer
 }
 
@@ -802,7 +854,7 @@ write_nominal_checks = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, p
     index :: usize = 0;
     while(index < record.record.count, {
         field = signatures.field(record.record, index);
-        output = needs_tag_validation(signatures, field.type_id) ?
+        output = signatures.needs_tag_validation(field.type_id) ?
             | true => write_field_checks(output, signatures, path, name_source, field)
             | false => output;
         index = index + 1;
@@ -816,7 +868,7 @@ write_variant_checks = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, p
     tag :: usize = 0;
     while(tag < variant.constants.count, {
         type_id = variant_payload_type(signatures, variant, tag);
-        output = needs_tag_validation(signatures, type_id) ?
+        output = signatures.needs_tag_validation(type_id) ?
             | true => write_variant_payload_check(output, signatures, path, tag, type_id)
             | false => output;
         tag = tag + 1;
@@ -851,7 +903,7 @@ prepare_replace = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: 
                    id: ExprId, op: CheckedReplace, depth: usize) ModuleWriter {
     type_id = body.type_of(id);
     replacement = write_ordered_operand(writer, signatures, body, id, depth, 0, op.value, type_id);
-    ready = prepare_value(replacement, signatures, body, op.receiver, depth);
+    ready = replacement.prepare_value(signatures, body, op.receiver, depth);
     typed = write_c_type(ready, signatures, type_id);
     saved = write_record_temp_name(typed, id).append(CText.assignment);
     old = write_replace_place(saved, signatures, body, op.receiver);
@@ -862,7 +914,7 @@ prepare_replace = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: 
 
 write_replace_place = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                        receiver: ExprId) ModuleWriter {
-    place = is_record_borrow(signatures, body.type_of(receiver)) ?
+    place = signatures.is_record_borrow(body.type_of(receiver)) ?
         | true => writer.append(CText.dereference)
         | false => writer;
     write_expression(place, signatures, body, receiver)
@@ -907,7 +959,7 @@ write_tagged_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bod
 
 write_variant_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
                        body: Ptr<LoweredBody>, type_id: TypeId, variant: CheckedTagged) ModuleWriter {
-    record_by_type(signatures, type_id) ? .Some(record) =>
+    signatures.record_for(type_id) ? .Some(record) =>
         write_variant_literal(writer, signatures, body, record, variant)
     fail_body_writer(writer)
 }
@@ -975,30 +1027,15 @@ write_byte_escape = (writer: ModuleWriter, byte: usize) ModuleWriter {
     middle.append_range(CText.octal_digits, byte % 8, 1)
 }
 
-write_assignment = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                    assignment: CheckedAssignment) ModuleWriter {
-    named = write_local_name(writer, body.source, assignment.name);
-    assigned = named.append(CText.assignment);
-    value = write_expression(assigned, signatures, body, assignment.value);
-    value.append(CText.statement_end)
-}
-
 write_local_declaration = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
                            body: Ptr<LoweredBody>, declaration: CheckedAssignment) ModuleWriter {
     typed = write_c_type(writer, signatures, declaration.type_id);
-    write_assignment(typed, signatures, body, declaration)
-}
-
-write_guard_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                      guard: CheckedGuardReturn, depth: usize) ModuleWriter {
-    (guard.test.binding.type_id.index != 0) ? write_payload_guard(writer, signatures, body, guard, depth)
-    condition = write_boolean_test(writer, signatures, body, guard.test.subject, depth);
-    write_guard_branch(condition, signatures, body, guard.result, depth)
+    typed.write_assignment(signatures, body, declaration)
 }
 
 write_boolean_test = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                       subject: ExprId, depth: usize) ModuleWriter {
-    prepared = prepare_value(writer, signatures, body, subject, depth);
+    prepared = writer.prepare_value(signatures, body, subject, depth);
     write_expression(prepared.append(CText.guard_open), signatures, body, subject)
 }
 
@@ -1008,7 +1045,7 @@ write_payload_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bo
     (body.type_of(subject).index == TypeCode.optional_address) ? write_address_guard(writer, signatures, body, guard, depth)
     open = open_present_selection(writer, signatures, body, subject, depth);
     bound = write_match_binding(open, signatures, body, subject, guard.test.binding, PayloadAccess.Optional(), depth + 1);
-    returned = write_prepared_return(bound.indent(depth + 1), signatures, body, guard.result, depth + 1);
+    returned = bound.indent(depth + 1).write_prepared_return(signatures, body, guard.result, depth + 1);
     returned.indent(depth).append(CText.block_close)
 }
 
@@ -1036,7 +1073,7 @@ write_address_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bo
     scope = writer.append(CText.scope_open);
     binding = guard.test.binding;
     declaration = CheckedAssignment(type_id: binding.type_id, name: binding.name, value: guard.test.subject, writable: 0);
-    prepared = prepare_value(scope.indent(depth + 1), signatures, body, declaration.value, depth + 1);
+    prepared = scope.indent(depth + 1).prepare_value(signatures, body, declaration.value, depth + 1);
     payload = write_local_declaration(prepared, signatures, body, declaration);
     open = payload.indent(depth + 1).append(CText.guard_open);
     condition = write_local_name(open, body.source, binding.name);
@@ -1047,18 +1084,8 @@ write_address_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bo
 write_guard_branch = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                       result: ExprId, depth: usize) ModuleWriter {
     opened = writer.append(CText.condition_body_open);
-    returned = write_prepared_return(opened.indent(depth + 1), signatures, body, result, depth + 1);
+    returned = opened.indent(depth + 1).write_prepared_return(signatures, body, result, depth + 1);
     returned.indent(depth).append(CText.block_close)
-}
-
-write_loop = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-              loop: IrLoop, depth: usize) ModuleWriter {
-    inner = depth + 1;
-    open = writer.append(CText.loop_open);
-    prepared = prepare_value(open.indent(inner), signatures, body, loop.condition, inner);
-    condition = write_expression(prepared.append(CText.loop_break_open), signatures, body, loop.condition);
-    statements = write_statements(condition.append(CText.loop_break_close), signatures, body, loop.body, inner);
-    statements.indent(depth).append(CText.block_close)
 }
 
 write_result_temp = (writer: ModuleWriter, subject: ExprId) ModuleWriter {
@@ -1067,7 +1094,7 @@ write_result_temp = (writer: ModuleWriter, subject: ExprId) ModuleWriter {
 
 prepare_match_subject = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
                          subject: ExprId, depth: usize) ModuleWriter {
-    ready = prepare_value(writer, signatures, body, subject, depth);
+    ready = writer.prepare_value(signatures, body, subject, depth);
     write_subject_temp(ready, signatures, body, subject, depth)
 }
 
@@ -1081,44 +1108,6 @@ write_subject_temp = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, bod
 
 write_result_temp_payload = (writer: ModuleWriter, subject: ExprId, member: Slice<u8>) ModuleWriter {
     write_result_temp(writer, subject).append(CText.result_payload).append(member)
-}
-
-prepare_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                 value: ExprId, depth: usize) ModuleWriter {
-    body.region(value) ? .Some(region) => write_region_step(writer, signatures, body, value, region.step, depth)
-    fail_body_writer(writer)
-}
-
-write_region_step = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
-                     body: Ptr<LoweredBody>, result: ExprId, step: IrStep, depth: usize) ModuleWriter {
-    step ?
-        | .ReturnError(attempt) => write_try_guard(writer, signatures, body, depth, attempt)
-        | .Select(matched) => write_selection(writer, signatures, body, result, matched, depth)
-        | .Call(plan) => prepare_call(writer, signatures, body, result, plan, depth)
-        | .ReadRecord(pair) => write_ordered_pair(declare_record(writer, signatures, body.type_of(result), result, depth),
-            signatures, body, result, depth, pair)
-        | .BuildRecord(fields) => prepare_record(writer, signatures, body, result, fields, depth)
-        | .Replace(op) => prepare_replace(writer, signatures, body, result, op, depth)
-        | .OrderedOperands(operands) => write_ordered_pair(writer, signatures, body, result, depth, operands)
-        | .Branch(branch) => write_branch(writer, signatures, body, result, depth, branch)
-        | .EvaluateFirst(value) => prepare_value(writer, signatures, body, value, depth)
-        | .Direct => writer
-}
-
-write_selection = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                   result: ExprId, matched: CheckedSelection, depth: usize) ModuleWriter {
-    typed = write_c_type(writer, signatures, body.type_of(result));
-    declared = write_operand_temp_name(typed, result, 0).append(CText.statement_end);
-    open = write_selection_test(declared.indent(depth), signatures, body, matched.test, depth);
-    inner = depth + 1;
-    bound = write_match_binding(open, signatures, body, matched.test.subject, matched.test.binding, PayloadAccess.Optional(), inner);
-    first = prepare_value(bound.indent(inner), signatures, body, matched.when_true, inner);
-    when_true = write_operand_assignment(first, signatures, body, result, 0, matched.when_true);
-    otherwise = when_true.append(CText.statement_end).indent(depth).append(CText.else_open);
-    second = prepare_value(otherwise.indent(inner), signatures, body, matched.when_false, inner);
-    when_false = write_operand_assignment(second, signatures, body, result, 0, matched.when_false);
-    closed = when_false.append(CText.statement_end).indent(depth).append(CText.block_close);
-    closed.indent(depth)
 }
 
 write_selection_test = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
@@ -1138,86 +1127,12 @@ branch_tests_false = (when: BranchWhen) bool {
     when ? | .True => false | .False => true
 }
 
-write_branch = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                id: ExprId, depth: usize, branch: IrBranch) ModuleWriter {
-    left = prepare_value(writer, signatures, body, branch.condition, depth);
-    typed = write_c_type(left, signatures, TypeId(index: TypeCode.bool));
-    saved = write_operand_assignment(typed, signatures, body, id, 0, branch.condition);
-    line = saved.append(CText.statement_end).indent(depth);
-    open = line.append(CText.guard_open);
-    test = open.append_if(CText.logical_not_operator, branch_tests_false(branch.when));
-    taken = write_operand_temp_name(test, id, 0).append(CText.condition_body_open);
-    right = prepare_value(taken.indent(depth + 1), signatures, body, branch.right, depth + 1);
-    assigned = write_operand_assignment(right, signatures, body, id, 0, branch.right);
-    close = assigned.append(CText.statement_end).indent(depth);
-    close.append(CText.block_close).indent(depth)
-}
-
-write_ordered_pair = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
-                      body: Ptr<LoweredBody>, id: ExprId, depth: usize, operands: IrOperands) ModuleWriter {
-    left = write_ordered_operand(writer, signatures, body, id, depth, PairSlot.left, operands.left, body.type_of(operands.left));
-    write_ordered_operand(left, signatures, body, id, depth, PairSlot.right, operands.right, body.type_of(operands.right))
-}
-
 write_ordered_operand = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
                          body: Ptr<LoweredBody>, id: ExprId, depth: usize, slot: usize, operand: ExprId, type_id: TypeId) ModuleWriter {
-    prepared = prepare_value(writer, signatures, body, operand, depth);
+    prepared = writer.prepare_value(signatures, body, operand, depth);
     typed = write_c_type(prepared, signatures, type_id);
     value = write_operand_assignment(typed, signatures, body, id, slot, operand);
     value.append(CText.statement_end).indent(depth)
-}
-
-write_try_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                   depth: usize, attempt: CheckedTry) ModuleWriter {
-    saved = prepare_match_subject(writer, signatures, body, attempt.operand, depth);
-    subject = write_result_temp(saved.append(CText.guard_open), attempt.operand);
-    open = subject.append(CText.result_is_error).append(CText.condition_body_open);
-    returning = open.indent(depth + 1).append(CText.return_prefix);
-    initializer = begin_result_value(returning, signatures, attempt.return_type, ResultSlot.error);
-    payload = write_result_temp_payload(initializer, attempt.operand, CText.result_error);
-    line = payload.append(CText.initializer_close).append(CText.statement_end);
-    line.indent(depth).append(CText.block_close).indent(depth)
-}
-
-write_result_match = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                      matched: IrMatch, depth: usize) ModuleWriter {
-    prepared = prepare_match_subject(writer, signatures, body, matched.subject, depth);
-    test = write_result_temp(prepared.append(CText.guard_open), matched.subject);
-    open = test.append(CText.result_is_ok).append(CText.condition_body_open);
-    ok = write_match_arm(open, signatures, body, matched.subject, body.match_arm(matched.arms, ResultSlot.ok).exit, PayloadAccess.Result(ResultSlot.ok), depth + 1);
-    otherwise = ok.indent(depth).append(CText.else_open);
-    error = write_match_arm(otherwise, signatures, body, matched.subject, body.match_arm(matched.arms, ResultSlot.error).exit, PayloadAccess.Result(ResultSlot.error), depth + 1);
-    error.indent(depth).append(CText.block_close)
-}
-
-write_match = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-               matched: IrMatch, depth: usize) ModuleWriter {
-    (matched.is_result != 0) ? write_result_match(writer, signatures, body, matched, depth)
-    type_id = body.type_of(matched.subject);
-    record_by_type(signatures, type_id) ? .Some(variant) =>
-        write_variant_switch(writer, signatures, body, matched, depth, variant)
-    fail_body_writer(writer)
-}
-
-write_variant_switch = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                        matched: IrMatch, depth: usize, variant: CheckedSignature) ModuleWriter {
-    prepared = prepare_match_subject(writer.uses(RuntimeRequirements.variant_switch), signatures, body, matched.subject, depth);
-    open = prepared.append(CText.switch_subject);
-    subject = write_result_temp(open, matched.subject);
-    compact = compact_variant_tag(signatures, variant);
-    tag = (compact < variant.constants.count) ?
-        | true => write_compact_variant_tag(subject, compact)
-        | false => subject.append(CText.variant_tag);
-    output ::= tag.append(CText.condition_body_open);
-    index :: usize = 0;
-    while(index < matched.arms.count, {
-        arm = body.match_arm(matched.arms, index);
-        numbered = write_variant_labels(output, body, arm.tags, depth + 1);
-        output = write_variant_arm(numbered, signatures, body, matched.subject, variant, arm, depth + 2);
-        index = index + 1;
-    });
-    invalid = output.indent(depth + 1).append(CText.invalid_variant);
-    invalid.indent(depth).append(CText.block_close)
 }
 
 write_compact_variant_tag = (writer: ModuleWriter, present: usize) ModuleWriter {
@@ -1225,46 +1140,9 @@ write_compact_variant_tag = (writer: ModuleWriter, present: usize) ModuleWriter 
     positive.append(CText.ternary_else).append_unsigned(1 - present)
 }
 
-write_variant_arm = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                     subject: ExprId, variant: CheckedSignature, arm: IrMatchArm, depth: usize) ModuleWriter {
-    scope = writer.indent(depth).append(CText.scope_open);
-    access = VariantAccess(tag: body.variant_tag(arm.tags, 0), compact: variant_uses_present(signatures, variant));
-    result = write_match_arm(scope, signatures, body, subject, arm.exit, PayloadAccess.Variant(access), depth + 1);
-    result.indent(depth).append(CText.block_close)
-}
-
 write_variant_case_label = (writer: ModuleWriter, depth: usize, tag: usize) ModuleWriter {
     label_writer = writer.indent(depth).append(CText.case_prefix);
     label_writer.append_unsigned(tag).append(CText.case_end)
-}
-
-write_variant_labels = (writer: ModuleWriter, body: Ptr<LoweredBody>, tags: Arguments, depth: usize) ModuleWriter {
-    output ::= writer;
-    index :: usize = 0;
-    while(index < tags.count, {
-        output = write_variant_case_label(output, depth, body.variant_tag(tags, index));
-        index = index + 1;
-    });
-    output
-}
-
-write_match_arm = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                   subject: ExprId, arm: IrArm, access: PayloadAccess, depth: usize) ModuleWriter {
-    bound = write_match_binding(writer, signatures, body, subject, arm.binding, access, depth);
-    write_prepared_return(bound.indent(depth), signatures, body, arm.result, depth)
-}
-
-write_prepared_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                         value: ExprId, depth: usize) ModuleWriter {
-    prepared = prepare_value(writer, signatures, body, value, depth);
-    write_return(prepared, signatures, body, value, depth)
-}
-
-write_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                value: ExprId, depth: usize) ModuleWriter {
-    body.type_of(value).index == TypeCode.unit ? write_unit_return(writer, signatures, body, value, depth)
-    expression = write_expression(writer.append(CText.return_prefix), signatures, body, value);
-    expression.append(CText.statement_end)
 }
 
 is_unit_node = (node: CheckedExprNode) bool { node ? | .Unit => true | _ => false }
@@ -1272,56 +1150,6 @@ is_unit_node = (node: CheckedExprNode) bool { node ? | .Unit => true | _ => fals
 is_unit_literal = (body: Ptr<LoweredBody>, value: ExprId) bool {
     body.expr(value) ? .Some(expression) => is_unit_node(expression.node)
     false
-}
-
-write_unit_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                     value: ExprId, depth: usize) ModuleWriter {
-    is_unit_literal(body, value) ? writer.append(CText.bare_return)
-    call = write_expression(writer, signatures, body, value);
-    end = call.append(CText.statement_end);
-    end.indent(depth).append(CText.bare_return)
-}
-
-write_evaluation = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                    value: ExprId) ModuleWriter {
-    discard = body.type_of(value).index != TypeCode.unit;
-    prefix = writer.append_if(CText.discard_prefix, discard);
-    write_expression(prefix, signatures, body, value).append(CText.statement_end)
-}
-
-write_statements = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                    first: IrFlowId, depth: usize) ModuleWriter {
-    output ::= writer;
-    next ::= first;
-    while(next.index != 0 && !output.text.failed, {
-        step = body.flow_step(next);
-        output = write_statement(output, signatures, body, depth, step);
-        next = step.next;
-    });
-    output
-}
-
-write_statement = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-                   depth: usize, statement: IrFlowStep) ModuleWriter {
-    line = writer.indent(depth);
-    statement.node ?
-        | .Let(declaration) => write_let(line, signatures, body, declaration, depth)
-        | .Set(assignment) => write_assignment(
-            prepare_value(line, signatures, body, assignment.value, depth), signatures, body, assignment)
-        | .Guard(guard) => write_guard_return(line, signatures, body, guard, depth)
-        | .Loop(loop) => write_loop(line, signatures, body, loop, depth)
-        | .Match(matched) => write_match(line, signatures, body, matched, depth)
-        | .Evaluate(value) => write_evaluation(prepare_value(line, signatures, body, value, depth), signatures, body, value)
-        | .Return(value) => write_prepared_return(line, signatures, body, value, depth)
-}
-
-write_let = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
-             declaration: CheckedAssignment, depth: usize) ModuleWriter {
-    prepared = prepare_value(writer, signatures, body, declaration.value, depth);
-    initialized = write_local_declaration(prepared, signatures, body, declaration);
-    body.uses_local_after(declaration.name, declaration.value) ? initialized
-    discard = initialized.indent(depth).append(CText.discard_prefix);
-    write_local_name(discard, body.source, declaration.name).append(CText.statement_end)
 }
 
 write_unused_parameter = (writer: ModuleWriter, index: usize, used: bool) ModuleWriter {
@@ -1407,7 +1235,7 @@ ModuleWriter* = {
                   signature: CheckedSignature, body: LoweredBody) ModuleWriter {
         opening = open_function(writer, signatures, signature);
         start = write_unused_parameters(opening, signature.parameters, body);
-        output = write_statements(start, signatures, body, body.entry(), 1);
+        output = start.write_statements(signatures, body, body.entry(), 1);
         body.release();
         output.append(CText.definition_end)
     },
@@ -1420,6 +1248,229 @@ ModuleWriter* = {
 
     into_text* = (writer: ModuleWriter) TextWriter { writer.text },
     release* = (writer: ModuleWriter) () { writer.text.release() },
+
+    write_assignment = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                        assignment: CheckedAssignment) ModuleWriter {
+        named = write_local_name(writer, body.source, assignment.name);
+        assigned = named.append(CText.assignment);
+        value = write_expression(assigned, signatures, body, assignment.value);
+        value.append(CText.statement_end)
+    },
+
+    write_guard_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                          guard: CheckedGuardReturn, depth: usize) ModuleWriter {
+        (guard.test.binding.type_id.index != 0) ? write_payload_guard(writer, signatures, body, guard, depth)
+        condition = write_boolean_test(writer, signatures, body, guard.test.subject, depth);
+        write_guard_branch(condition, signatures, body, guard.result, depth)
+    },
+
+    write_loop = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                  loop: IrLoop, depth: usize) ModuleWriter {
+        inner = depth + 1;
+        open = writer.append(CText.loop_open);
+        prepared = open.indent(inner).prepare_value(signatures, body, loop.condition, inner);
+        condition = write_expression(prepared.append(CText.loop_break_open), signatures, body, loop.condition);
+        statements = condition.append(CText.loop_break_close).write_statements(signatures, body, loop.body, inner);
+        statements.indent(depth).append(CText.block_close)
+    },
+
+    prepare_value = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                     value: ExprId, depth: usize) ModuleWriter {
+        body.region(value) ? .Some(region) => writer.write_region_step(signatures, body, value, region.step, depth)
+        fail_body_writer(writer)
+    },
+
+    write_region_step = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
+                         body: Ptr<LoweredBody>, result: ExprId, step: IrStep, depth: usize) ModuleWriter {
+        step ?
+            | .ReturnError(attempt) => writer.write_try_guard(signatures, body, depth, attempt)
+            | .Select(matched) => writer.write_selection(signatures, body, result, matched, depth)
+            | .Call(plan) => prepare_call(writer, signatures, body, result, plan, depth)
+            | .ReadRecord(pair) => declare_record(writer, signatures, body.type_of(result), result, depth).write_ordered_pair(
+                signatures, body, result, depth, pair)
+            | .BuildRecord(fields) => prepare_record(writer, signatures, body, result, fields, depth)
+            | .Replace(op) => prepare_replace(writer, signatures, body, result, op, depth)
+            | .OrderedOperands(operands) => writer.write_ordered_pair(signatures, body, result, depth, operands)
+            | .Branch(branch) => writer.write_branch(signatures, body, result, depth, branch)
+            | .EvaluateFirst(value) => writer.prepare_value(signatures, body, value, depth)
+            | .Direct => writer
+    },
+
+    write_selection = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                       result: ExprId, matched: CheckedSelection, depth: usize) ModuleWriter {
+        typed = write_c_type(writer, signatures, body.type_of(result));
+        declared = write_operand_temp_name(typed, result, 0).append(CText.statement_end);
+        open = write_selection_test(declared.indent(depth), signatures, body, matched.test, depth);
+        inner = depth + 1;
+        bound = write_match_binding(open, signatures, body, matched.test.subject, matched.test.binding, PayloadAccess.Optional(), inner);
+        first = bound.indent(inner).prepare_value(signatures, body, matched.when_true, inner);
+        when_true = write_operand_assignment(first, signatures, body, result, 0, matched.when_true);
+        otherwise = when_true.append(CText.statement_end).indent(depth).append(CText.else_open);
+        second = otherwise.indent(inner).prepare_value(signatures, body, matched.when_false, inner);
+        when_false = write_operand_assignment(second, signatures, body, result, 0, matched.when_false);
+        closed = when_false.append(CText.statement_end).indent(depth).append(CText.block_close);
+        closed.indent(depth)
+    },
+
+    write_branch = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                    id: ExprId, depth: usize, branch: IrBranch) ModuleWriter {
+        left = writer.prepare_value(signatures, body, branch.condition, depth);
+        typed = write_c_type(left, signatures, TypeId(index: TypeCode.bool));
+        saved = write_operand_assignment(typed, signatures, body, id, 0, branch.condition);
+        line = saved.append(CText.statement_end).indent(depth);
+        open = line.append(CText.guard_open);
+        test = open.append_if(CText.logical_not_operator, branch_tests_false(branch.when));
+        taken = write_operand_temp_name(test, id, 0).append(CText.condition_body_open);
+        right = taken.indent(depth + 1).prepare_value(signatures, body, branch.right, depth + 1);
+        assigned = write_operand_assignment(right, signatures, body, id, 0, branch.right);
+        close = assigned.append(CText.statement_end).indent(depth);
+        close.append(CText.block_close).indent(depth)
+    },
+
+    write_ordered_pair = (writer: ModuleWriter, signatures: Ptr<SignatureTable>,
+                          body: Ptr<LoweredBody>, id: ExprId, depth: usize, operands: IrOperands) ModuleWriter {
+        left = write_ordered_operand(writer, signatures, body, id, depth, PairSlot.left, operands.left, body.type_of(operands.left));
+        write_ordered_operand(left, signatures, body, id, depth, PairSlot.right, operands.right, body.type_of(operands.right))
+    },
+
+    write_try_guard = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                       depth: usize, attempt: CheckedTry) ModuleWriter {
+        saved = prepare_match_subject(writer, signatures, body, attempt.operand, depth);
+        subject = write_result_temp(saved.append(CText.guard_open), attempt.operand);
+        open = subject.append(CText.result_is_error).append(CText.condition_body_open);
+        returning = open.indent(depth + 1).append(CText.return_prefix);
+        initializer = begin_result_value(returning, signatures, attempt.return_type, ResultSlot.error);
+        payload = write_result_temp_payload(initializer, attempt.operand, CText.result_error);
+        line = payload.append(CText.initializer_close).append(CText.statement_end);
+        line.indent(depth).append(CText.block_close).indent(depth)
+    },
+
+    write_result_match = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                          matched: IrMatch, depth: usize) ModuleWriter {
+        prepared = prepare_match_subject(writer, signatures, body, matched.subject, depth);
+        test = write_result_temp(prepared.append(CText.guard_open), matched.subject);
+        open = test.append(CText.result_is_ok).append(CText.condition_body_open);
+        ok = open.write_match_arm(signatures, body, matched.subject, body.match_arm(matched.arms, ResultSlot.ok).exit, PayloadAccess.Result(ResultSlot.ok), depth + 1);
+        otherwise = ok.indent(depth).append(CText.else_open);
+        error = otherwise.write_match_arm(signatures, body, matched.subject, body.match_arm(matched.arms, ResultSlot.error).exit, PayloadAccess.Result(ResultSlot.error), depth + 1);
+        error.indent(depth).append(CText.block_close)
+    },
+
+    write_match = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                   matched: IrMatch, depth: usize) ModuleWriter {
+        (matched.is_result != 0) ? writer.write_result_match(signatures, body, matched, depth)
+        type_id = body.type_of(matched.subject);
+        signatures.record_for(type_id) ? .Some(variant) =>
+            writer.write_variant_switch(signatures, body, matched, depth, variant)
+        fail_body_writer(writer)
+    },
+
+    write_variant_switch = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                            matched: IrMatch, depth: usize, variant: CheckedSignature) ModuleWriter {
+        prepared = prepare_match_subject(writer.uses(RuntimeRequirements.variant_switch), signatures, body, matched.subject, depth);
+        open = prepared.append(CText.switch_subject);
+        subject = write_result_temp(open, matched.subject);
+        compact = compact_variant_tag(signatures, variant);
+        tag = (compact < variant.constants.count) ?
+            | true => write_compact_variant_tag(subject, compact)
+            | false => subject.append(CText.variant_tag);
+        output ::= tag.append(CText.condition_body_open);
+        index :: usize = 0;
+        while(index < matched.arms.count, {
+            arm = body.match_arm(matched.arms, index);
+            numbered = output.write_variant_labels(body, arm.tags, depth + 1);
+            output = numbered.write_variant_arm(signatures, body, matched.subject, variant, arm, depth + 2);
+            index = index + 1;
+        });
+        invalid = output.indent(depth + 1).append(CText.invalid_variant);
+        invalid.indent(depth).append(CText.block_close)
+    },
+
+    write_variant_arm = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                         subject: ExprId, variant: CheckedSignature, arm: IrMatchArm, depth: usize) ModuleWriter {
+        scope = writer.indent(depth).append(CText.scope_open);
+        access = VariantAccess(tag: body.variant_tag(arm.tags, 0), compact: variant_uses_present(signatures, variant));
+        result = scope.write_match_arm(signatures, body, subject, arm.exit, PayloadAccess.Variant(access), depth + 1);
+        result.indent(depth).append(CText.block_close)
+    },
+
+    write_variant_labels = (writer: ModuleWriter, body: Ptr<LoweredBody>, tags: Arguments, depth: usize) ModuleWriter {
+        output ::= writer;
+        index :: usize = 0;
+        while(index < tags.count, {
+            output = write_variant_case_label(output, depth, body.variant_tag(tags, index));
+            index = index + 1;
+        });
+        output
+    },
+
+    write_match_arm = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                       subject: ExprId, arm: IrArm, access: PayloadAccess, depth: usize) ModuleWriter {
+        bound = write_match_binding(writer, signatures, body, subject, arm.binding, access, depth);
+        bound.indent(depth).write_prepared_return(signatures, body, arm.result, depth)
+    },
+
+    write_prepared_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                             value: ExprId, depth: usize) ModuleWriter {
+        prepared = writer.prepare_value(signatures, body, value, depth);
+        prepared.write_return(signatures, body, value, depth)
+    },
+
+    write_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                    value: ExprId, depth: usize) ModuleWriter {
+        body.type_of(value).index == TypeCode.unit ? writer.write_unit_return(signatures, body, value, depth)
+        expression = write_expression(writer.append(CText.return_prefix), signatures, body, value);
+        expression.append(CText.statement_end)
+    },
+
+    write_unit_return = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                         value: ExprId, depth: usize) ModuleWriter {
+        is_unit_literal(body, value) ? writer.append(CText.bare_return)
+        call = write_expression(writer, signatures, body, value);
+        end = call.append(CText.statement_end);
+        end.indent(depth).append(CText.bare_return)
+    },
+
+    write_evaluation = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                        value: ExprId) ModuleWriter {
+        discard = body.type_of(value).index != TypeCode.unit;
+        prefix = writer.append_if(CText.discard_prefix, discard);
+        write_expression(prefix, signatures, body, value).append(CText.statement_end)
+    },
+
+    write_statements = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                        first: IrFlowId, depth: usize) ModuleWriter {
+        output ::= writer;
+        next ::= first;
+        while(next.index != 0 && !output.text.failed, {
+            step = body.flow_step(next);
+            output = output.write_statement(signatures, body, depth, step);
+            next = step.next;
+        });
+        output
+    },
+
+    write_statement = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                       depth: usize, statement: IrFlowStep) ModuleWriter {
+        line = writer.indent(depth);
+        statement.node ?
+            | .Let(declaration) => line.write_let(signatures, body, declaration, depth)
+            | .Set(assignment) => line.prepare_value(signatures, body, assignment.value, depth).write_assignment(signatures, body, assignment)
+            | .Guard(guard) => line.write_guard_return(signatures, body, guard, depth)
+            | .Loop(loop) => line.write_loop(signatures, body, loop, depth)
+            | .Match(matched) => line.write_match(signatures, body, matched, depth)
+            | .Evaluate(value) => line.prepare_value(signatures, body, value, depth).write_evaluation(signatures, body, value)
+            | .Return(value) => line.write_prepared_return(signatures, body, value, depth)
+    },
+
+    write_let = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, body: Ptr<LoweredBody>,
+                 declaration: CheckedAssignment, depth: usize) ModuleWriter {
+        prepared = writer.prepare_value(signatures, body, declaration.value, depth);
+        initialized = write_local_declaration(prepared, signatures, body, declaration);
+        body.uses_local_after(declaration.name, declaration.value) ? initialized
+        discard = initialized.indent(depth).append(CText.discard_prefix);
+        write_local_name(discard, body.source, declaration.name).append(CText.statement_end)
+    },
 }
 
 binary_requirements = (op: CheckedBinaryOp) u16 {
@@ -1485,7 +1536,7 @@ write_optional_definition = (writer: ModuleWriter, signatures: Ptr<SignatureTabl
     (type_id.index == 0) ? writer
     name = write_optional_type_name(writer, signatures, type_id);
     open = name.append(CText.optional_record_fields);
-    typed = write_c_type(open.indent(1), signatures, optional_payload_type(signatures, type_id));
+    typed = write_c_type(open.indent(1), signatures, signatures.optional_payload_type(type_id));
     value = typed.append(CText.optional_value_member).append(CText.statement_end);
     value.append(CText.record_end)
 }
@@ -1494,7 +1545,7 @@ write_optional_record_types = (writer: ModuleWriter, signatures: Ptr<SignatureTa
     output ::= writer;
     index :: usize = 0;
     while(index < signatures.record_count(), {
-        type_id = optional_record_type(signatures, signatures.ordered_record(index).result_type);
+        type_id = signatures.optional_record_type(signatures.ordered_record(index).result_type);
         output = write_optional_definition(output, signatures, type_id);
         index = index + 1;
     });
@@ -1527,7 +1578,7 @@ write_result_types = (writer: ModuleWriter, signatures: Ptr<SignatureTable>) Mod
 }
 
 write_result_type_at = (writer: ModuleWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) ModuleWriter {
-    result_cases(signatures, type_id) ? .Some(cases) => write_result_definition(writer, signatures, cases)
+    signatures.result_cases(type_id) ? .Some(cases) => write_result_definition(writer, signatures, cases)
     writer
 }
 
@@ -1545,14 +1596,11 @@ check_output_symbols* = (signatures: Ptr<SignatureTable>) Res<CompileError> {
     names = collect_output_names(spans, signatures);
     failed = names.text.failed;
     bytes = names.text.into_bytes();
-    keys ::= new_index();
-    indexed = !failed && collect_symbol_index(keys, spans, bytes.slice());
-    symbols = OutputSymbolIndex(spans: spans, keys: keys);
-    error = indexed ?
-        | true => check_symbol_names(signatures, symbols, bytes.slice())
+    symbols ::= OutputSymbolIndex(spans: spans, keys: new_index());
+    error = (!failed && symbols.index_names(bytes.slice())) ?
+        | true => symbols.check_names(signatures, bytes.slice())
         | false => symbol_index_error();
-    symbols.keys.release();
-    symbols.spans.release();
+    symbols.release();
     bytes.release();
     error
 }
@@ -1588,56 +1636,6 @@ symbol_hash = (source: Slice<u8>, name: Span) usize {
         offset = offset + 1;
     });
     hash
-}
-
-collect_symbol_index = (keys: MutPtr<Index>, spans: Ptr<Vector<Span>>, bytes: Slice<u8>) bool {
-    index :: usize = 0;
-    while(index < spans.len(), {
-        span = spans.at(index);
-        !add_symbol_key(keys, bytes, span, index) ? false
-        index = index + 1;
-    });
-    keys.sort()
-}
-
-add_symbol_key = (keys: MutPtr<Index>, bytes: Slice<u8>, span: Span, index: usize) bool {
-    (span.begin == span.end) ? true
-    keys.add(IndexEntry(key: symbol_hash(bytes, span), value: index))
-}
-
-check_symbol_names = (signatures: Ptr<SignatureTable>, symbols: Ptr<OutputSymbolIndex>, bytes: Slice<u8>) Res<CompileError> {
-    index :: usize = 0;
-    while(index < symbols.spans.len(), {
-        name = symbols.spans.at(index);
-        signature = signatures.at(index);
-        name.begin < name.end && indexed_symbol_exists(symbols, bytes, bytes, name, index + 1) ?
-            Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), signature.name))
-        check_native_symbol(signatures, signature, symbols, bytes) ? .Some(error) => Res.Some(error)
-        index = index + 1;
-    });
-    Res.None()
-}
-
-check_native_symbol = (signatures: Ptr<SignatureTable>, signature: CheckedSignature,
-                       symbols: Ptr<OutputSymbolIndex>, bytes: Slice<u8>) Res<CompileError> {
-    (signature.native.symbol.end == 0) ? Res.None()
-    name = quoted_content(signature.native.symbol);
-    indexed_symbol_exists(symbols, bytes, declaration_source(signatures, signature), name, 0) ?
-        Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), signature.native.symbol))
-    Res.None()
-}
-
-indexed_symbol_exists = (symbols: Ptr<OutputSymbolIndex>, bytes: Slice<u8>,
-                         source: Slice<u8>, name: Span, first: usize) bool {
-    key = symbol_hash(source, name);
-    index ::= symbols.keys.lower_bound(key);
-    while(index < symbols.keys.len(), {
-        entry = symbols.keys.at(index);
-        (entry.key != key || entry.value < first) ? false
-        same_name_in(bytes, symbols.spans.at(entry.value), source, name) ? true
-        index = index + 1;
-    });
-    false
 }
 
 start_c_output* = (source: Slice<u8>, signatures: Ptr<SignatureTable>) ModuleWriter {

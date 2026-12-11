@@ -20,7 +20,7 @@ ZEN_COMPILER_MODULES = syntax diagnostic storage index primitives type_syntax as
 ZEN_COMPILER_INTERFACES = build/compiler-interfaces
 ZEN_COMPILER_HEADERS = $(addprefix $(ZEN_COMPILER_INTERFACES)/,$(addsuffix .zh,$(ZEN_COMPILER_MODULES) mem))
 ZEN_GENERATED_HEADERS = $(addprefix $(ZEN_COMPILER_INTERFACES)/,index.zh text_writer.zh signature_table.zh checked_body.zh ir_control.zh ir.zh emit_c.zh \
-                                                         syntax.zh ast.zh signature_entries.zh sema_expr.zh)
+                                                         syntax.zh ast.zh signature_entries.zh sema_expr.zh impls.zh)
 ZEN_AUTHORED_HEADERS = $(filter-out $(ZEN_GENERATED_HEADERS),$(ZEN_COMPILER_HEADERS))
 ZEN_COMPILER_C = $(addprefix build/zen-compiler-,$(addsuffix .c,$(ZEN_COMPILER_MODULES)))
 ZEN_COMPILER_OBJECTS = $(patsubst build/%.c,$(OBJ)/%.o,$(ZEN_COMPILER_C))
@@ -181,6 +181,7 @@ $(ZEN_AUTHORED_HEADERS): | $(ZEN_COMPILER_INTERFACES)
 	cp $< $@
 
 $(filter-out $(ZEN_COMPILER_INTERFACES)/syntax.zh,$(ZEN_GENERATED_HEADERS)): $(ZEN_COMPILER_INTERFACES)/syntax.zh
+$(addprefix $(ZEN_COMPILER_INTERFACES)/,ast.zh signature_table.zh): $(ZEN_COMPILER_INTERFACES)/impls.zh
 $(ZEN_COMPILER_INTERFACES)/signature_entries.zh: $(ZEN_COMPILER_INTERFACES)/signature_table.zh
 $(ZEN_COMPILER_INTERFACES)/checked_body.zh: $(ZEN_COMPILER_INTERFACES)/signature_table.zh
 $(ZEN_COMPILER_INTERFACES)/sema_expr.zh: $(ZEN_COMPILER_INTERFACES)/checked_body.zh $(ZEN_COMPILER_INTERFACES)/signature_entries.zh

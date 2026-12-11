@@ -3,7 +3,7 @@
 {DiagnosticCode, error_at, header_error_at} = diagnostic
 {TypeApplication, TypeSpelling, TypeSyntax, builtin_application_type, has_single_type_argument,
  read_named_application_node, read_type_at, read_type_syntax, single_named_argument} = type_syntax
-{find_impl_method, valid_impl, valid_impl_member} = impls
+{ImplSource} = impls
 {catalog_type_visible, find_interface_public, record_member_name} = imports
 {SignatureRows, append_signature, discard_signatures, function_rows, is_constant_group, is_variant_declaration, read_native_binding} = signature_entries
 {CheckedParameter, CheckedSignature, DeclarationOrigin, TypeAnnotation, TypeForm, declaration_spelling,
@@ -473,7 +473,7 @@ MethodContainer = { row: usize, body: usize, owner: TypeId, paired: bool }
 collect_methods = (storage: SignatureBuilder, sources: ModuleSources, row: usize) Res<SignatureBuilder, CompileError> {
     cst = sources.local.cst;
     paired = cst.is_kind(row, CstKind.impl);
-    paired && !valid_impl(sources.local, row) ?
+    paired && !sources.local.valid_impl(row) ?
         discard_signatures(storage, error_at(DiagnosticCode.ExpectedImplMember(), cst.span_at(row)))
     body = paired ? | true => cst.child(row, CstField.body) | false => cst.child(row, CstField.value);
     target = paired ? | true => cst.child(row, CstField.target) | false => record_member_name(cst, row);
@@ -512,8 +512,8 @@ read_paired_method = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources,
                        owner: TypeId) Res<SignatureRows, CompileError> {
     cst = sources.local.cst;
     span = cst.span_at(member);
-    !valid_impl_member(cst, member, false) ? Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), span))
-    header = find_impl_method(sources.local, sources.header, impl, member);
+    !sources.local.valid_impl_member(member, false) ? Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), span))
+    header = sources.local.find_impl_method(sources.header, impl, member);
     (header == sources.header.cst.len()) ? Res.Err(error_at(DiagnosticCode.MissingImplSignature(), span))
     read_header_definition(storage, sources, cst.child(member, CstField.value), record_member_name(cst, member), header, owner)
 }

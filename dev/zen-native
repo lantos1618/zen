@@ -1,0 +1,103 @@
+#!/bin/bash
+# From the repository root, rebuild Zen on Apple silicon with a native seed.
+set -eu
+
+fail() {
+    printf '%s\n' "zen-native: $*" >&2
+    exit 1
+}
+
+rebuild=false
+level=${ZEN_OPT:-}
+if [ "${1-}" = --rebuild-host ]; then rebuild=true; shift; fi
+if [ "$#" = 3 ] && [[ "$1" == -O* ]]; then level=$1; shift; fi
+[ "$#" = 2 ] && [ "$1" = -o ] && [ -n "$2" ] ||
+    fail 'usage: dev/zen-native [--rebuild-host] [-O0|-O1|-O2] -o NEW_PROGRAM'
+out=$2
+[ ! -e "$out" ] && [ ! -L "$out" ] || fail "$out already exists"
+zen=${ZEN:-build/mac-arm64/zen-native}
+tree=${TREE_SITTER_OBJECT:-build/mac-arm64/tree-sitter.o}
+[ -f "$tree" ] || fail "missing Tree-sitter object $tree"
+set -f
+sources=$(<src/compiler/modules)
+set -- $sources src/compiler/sha256_macos.z
+
+# A build reads one complete set of host objects. Only a successful build
+# switches the cache to a new set, even when rebuilding unchanged sources.
+cache=build/mac-arm64/obj${ZEN_PROFILE_BUILD:+-profile}
+old=
+if [ -f "$cache/current" ]; then
+    IFS= read -r old < "$cache/current" || old=
+    case $old in
+        */*) old= ;;
+        host.??????) ;;
+        *) old= ;;
+    esac
+fi
+obj=$cache/$old
+headers=
+if [ -n "$old" ] && [ -f "$obj/headers" ]; then
+    IFS= read -r headers < "$obj/headers" || headers=
+fi
+lib=${ZEN_TREE_SITTER:-${headers:-"$PWD/build/mac-arm64/tree-sitter-0.27.2/lib"}}
+
+host_ready() {
+    [ -n "$lib" ] && [ "$lib" = "$headers" ] || return 1
+    for source in dev/zen-native src/compiler/main.c src/compiler/main.h src/compiler/driver.h \
+        src/compiler/{batch_driver,mac_link_driver,package_driver,package_sources,import_c,native_driver}.{c,h} \
+        src/host/zen_host_{file,git,tools}.{c,h} src/host/zen_std.h src/host/zen_host_std.c \
+        src/host/zen_host_parse.{c,h} src/host/tree_sitter_error.{c,h} \
+        src/parser.c src/tree_sitter/parser.h "$lib/include/tree_sitter/api.h"; do
+        [ -f "$source" ] && [ ! "$source" -nt "$obj/headers" ] || return 1
+    done
+    for name in zen-compiler-entry batch_driver mac_link_driver package_driver package_sources import_c native_driver zen-host-file zen-host-parse zen-host-git zen-host-std zen-host-tools tree_sitter_error parser; do
+        [ -s "$obj/$name.o" ] || return 1
+    done
+}
+
+build_zen() {
+    exec "$zen" --build-mac --jobs="${ZEN_JOBS:-10}" --memory ${level:+"$level"} \
+        --registry src/registry/imports.z src/compiler/outputs.zh src/compiler/registry.z \
+        --interfaces src/compiler -o "$out" $wait_flag --objects \
+        "$obj/zen-compiler-entry.o" "$obj/batch_driver.o" "$obj/mac_link_driver.o" "$obj/package_driver.o" \
+        "$obj/package_sources.o" "$obj/import_c.o" "$obj/native_driver.o" "$obj/zen-host-file.o" "$obj/zen-host-parse.o" \
+        "$obj/zen-host-git.o" "$obj/zen-host-std.o" "$obj/zen-host-tools.o" "$obj/tree_sitter_error.o" "$obj/parser.o" "$tree" -- "$@"
+}
+
+wait_flag=
+if [ "$rebuild" = false ] && host_ready; then build_zen "$@"; fi
+
+[ -f "$lib/include/tree_sitter/api.h" ] || fail 'set ZEN_TREE_SITTER to the Tree-sitter lib directory'
+mkdir -p "$cache"
+obj=$(mktemp -d "$cache/host.XXXXXX")
+trap 'rm -rf "$obj"' EXIT
+printf '%s\n' "$lib" > "$obj/headers"
+
+build_host() {
+    set -- -O2 -Wno-parentheses-equality -std=c11 -Isrc/host
+    "${CC:-cc}" "$@" ${ZEN_PROFILE_BUILD:+-DZEN_PROFILE_BUILD} -c src/compiler/main.c -o "$obj/zen-compiler-entry.o" &
+    pids=$!
+    for name in batch_driver mac_link_driver package_driver package_sources import_c native_driver; do
+        "${CC:-cc}" "$@" ${ZEN_PROFILE_BUILD:+-DZEN_PROFILE_BUILD} -c "src/compiler/$name.c" -o "$obj/$name.o" &
+        pids="$pids $!"
+    done
+    "${CC:-cc}" "$@" -c src/parser.c -o "$obj/parser.o" &
+    pids="$pids $!"
+    for name in file git std tools parse; do
+        "${CC:-cc}" "$@" -I"$lib/include" -c "src/host/zen_host_$name.c" -o "$obj/zen-host-$name.o" &
+        pids="$pids $!"
+    done
+    "${CC:-cc}" "$@" -I"$lib/include" -c src/host/tree_sitter_error.c -o "$obj/tree_sitter_error.o" &
+    pids="$pids $!"
+    status=0
+    for pid in $pids; do
+        wait "$pid" || status=1
+    done
+    [ "$status" = 0 ] && printf '%s\n' "${obj##*/}" > "$obj/current"
+}
+
+wait_flag=--wait-for-objects
+{ build_host >&2 && printf 1; } | build_zen "$@"
+# Other builds may still be reading the previous generation. Leave it intact.
+trap - EXIT
+mv "$obj/current" "$cache/current"

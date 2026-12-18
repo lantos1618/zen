@@ -84,9 +84,8 @@ void IrModule::Function::validate_steps(const IrModule& module, const Steps& ste
             },
             [&](const GuardReturn& guard) {
                 if (const auto* tagged = std::get_if<TaggedCondition>(&guard.condition)) {
-                    if (!tagged->second_case ||
-                        tagged_case_count(tagged->subject_type, module.variants_) != 2 ||
-                        *tagged->second_case > 1) {
+                    const auto count = tagged_case_count(tagged->subject_type, module.variants_);
+                    if (!tagged->second_case || tagged->second_case != guard_fallback(count, tagged->first_case)) {
                         fail_internal(InternalErrorCode::InvalidTaggedValue);
                     }
                     const auto payload = tagged_payload(tagged->subject_type, module.variants_, *tagged->second_case);

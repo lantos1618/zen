@@ -1,0 +1,24 @@
+// Compiler options travel with one emission, including nested @meta requests.
+Optimization* = | Off | Standard | Native
+TargetOs* = | Posix | MacOS | Linux | Web | Windows
+BuildOptions* = { optimization*: Optimization, target_os*: TargetOs, debug*: bool }
+IrOptions* = { propagate_constants*: bool, fold_constants*: bool }
+Arm64Options* = { allocate_registers*: bool, native*: bool, debug*: bool }
+
+BuildOptionsTrait*<T> = {
+    with_optimization: (self: T, level: Optimization) T,
+    with_target_os: (self: T, os: TargetOs) T,
+    ir_options: (self: T) IrOptions,
+    arm64_options: (self: T) Arm64Options
+}
+
+BuildOptions.impl(BuildOptionsTrait, {
+    with_optimization*: (self: BuildOptions, level: Optimization) BuildOptions,
+    with_target_os*: (self: BuildOptions, os: TargetOs) BuildOptions,
+    ir_options*: (self: BuildOptions) IrOptions,
+    arm64_options*: (self: BuildOptions) Arm64Options
+})
+
+compiler_build*: () BuildOptions
+package_build*: (target: Slice<u8>) BuildOptions
+build_flag*: (options: BuildOptions, token: Slice<u8>) Res<BuildOptions>

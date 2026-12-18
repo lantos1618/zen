@@ -1,0 +1,27 @@
+{Actor, spawn} = @pkg.std.actor
+{Address, Mailbox, mailbox} = @pkg.std.mailbox
+
+// A detached actor publishes its address, handles one message and replies.
+actor_main* = (actor: Actor) () {
+    !actor.parent.send_address(actor.inbox.address) ? ()
+    value = actor.inbox.receive();
+    ok = actor.kind == 3 && actor.argument == 7 && value == 41;
+    reply :: i32 = ok ? | true => 42 | false => 0;
+    actor.parent.send(reply);
+    ()
+}
+
+exchange = (replies: Mailbox) bool {
+    replies.address.send(-1) || !spawn(replies.address, 3, 7) ? false
+    worker = replies.receive_address();
+    worker.send(41) && replies.receive() == 42
+}
+
+main* = () u8 {
+    replies = mailbox();
+    !replies.valid() ? 1
+    ok = exchange(replies);
+    replies.close();
+    ok ? 0
+    1
+}

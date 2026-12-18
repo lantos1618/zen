@@ -1,6 +1,13 @@
-{SpecializationParameter, read_specialization_parameters} = generics
-{Cst, CstNodeId, Span, CstField, CstKind, CstList, cst_view, has_node} = syntax
-{TypeSyntax, read_type_syntax} = type_syntax
+{SpecializationParameter, read_specialization_parameter} = @pkg.local.sema_generics
+{Span} = @pkg.local.syntax
+{ModuleAst, AstId} = @pkg.local.ast_module
+{TypeSyntax, read_type_at} = @pkg.local.ast_types
+
+// Only omitted fields and parameters may lack an annotation.
+optional_annotation = (tree: Ptr<ModuleAst>, key: usize) TypeSyntax {
+    key == tree.len() ? TypeSyntax.Absent()
+    read_type_at(tree, key)
+}
 
 RecordFieldKind* = | Field | Variant | Invalid: Span
 RecordFieldAst* = {
@@ -8,11 +15,11 @@ RecordFieldAst* = {
     exported*: bool, writable*: bool,
 }
 RecordFieldReader* = {
-    tree: Cst,
-    cursor:: CstNodeId,
+    tree: ModuleAst,
+    cursor:: AstId,
 
     count* = (self: RecordFieldReader) usize {
-        (self.cursor.offset == 0) ? 0
+        (self.cursor.index == 0) ? 0
         reader ::= self;
         count :: usize = 1;
         while(reader.advance_field(), { count = count + 1; });
@@ -32,15 +39,27 @@ RecordFieldReader* = {
         self.cursor.advance_sibling(tree) && self.skip_methods()
     },
 
+    field_kind = (self: Ptr<RecordFieldReader>, variant: bool, valid: bool) RecordFieldKind {
+        tree = self.tree;
+        field = self.cursor.index;
+        variant ? RecordFieldKind.Variant()
+        tree.is_record_member(field) && valid && tree.value(field) == tree.len() ? RecordFieldKind.Field()
+        RecordFieldKind.Invalid(tree.span(field))
+    },
+
     read_field* = (self: Ptr<RecordFieldReader>) RecordFieldAst {
         tree = self.tree;
-        field = self.cursor;
-        tree.is_kind(field, CstKind.variant_case) ? field_ast(tree, tree.span_of(tree.child(field, CstField.name)),
-            tree.child_of(tree.child(field, CstField.payload), CstField.type), false, false, RecordFieldKind.Variant())
-        writable = tree.child_has_kind(field, CstField.mutability, CstKind.mutable_marker);
-        declared = tree.child(field, CstField.name);
-        field_ast(tree, tree.span_of(tree.child_of(declared, CstField.name)), tree.child(field, CstField.type),
-            has_node(tree.child_of(declared, CstField.export_marker)), writable, record_field_kind(tree, field, writable))
+        field = self.cursor.index;
+        variant = tree.is_variant_case(field);
+        declared = tree.name(field);
+        name = variant ? | true => declared | false => tree.name(declared);
+        annotation = variant ? | true => tree.type_key(tree.payload(field)) | false => tree.type_key(field);
+        marker = tree.mutability(field);
+        writable = !variant && tree.is_mutable_marker(marker);
+        exported = !variant && tree.exported(declared);
+        kind = self.field_kind(variant, writable || tree.is_immutable_parameter(marker));
+        RecordFieldAst(name: tree.span(name), annotation: optional_annotation(tree, annotation),
+            type_span: tree.span(annotation), exported: exported, writable: writable, kind: kind)
     },
 }
 
@@ -51,46 +70,166 @@ RecordDeclarationAst* = {
     fields*: RecordFieldReader,
 }
 
-read_record_declaration* = (tree: Ptr<Cst>, node: CstNodeId) RecordDeclarationAst {
-    first = tree.child_of(tree.child(node, CstField.value), CstField.any);
-    declared = tree.child(node, CstField.name);
-    parameter_list = tree.child_of(declared, CstField.type_parameters);
-    parameters = tree.children(parameter_list);
-    binder = tree.child_of(parameters.at(0), CstField.name);
-    RecordDeclarationAst(name: tree.span_of(tree.child_of(declared, CstField.name)), span: tree.span_at(node),
-        declarator: tree.span_of(declared), exported: has_node(tree.child_of(declared, CstField.export_marker)),
-        generic: has_node(parameter_list), parameter: tree.span_of(binder), specialization: record_specialization(parameters),
-        fields: record_fields(tree, first))
+read_record_declaration* = (tree: Ptr<ModuleAst>, node: AstId) RecordDeclarationAst {
+    declared = tree.name(node.index);
+    parameters = tree.type_parameters(declared);
+    binder = tree.name(tree.first(parameters));
+    first = tree.first(tree.value(node.index));
+    RecordDeclarationAst(name: tree.span(tree.name(declared)), span: tree.span_at(node),
+        declarator: tree.span(declared), exported: tree.exported(declared), generic: parameters != tree.len(),
+        parameter: tree.span(binder), specialization: record_specialization(tree, declared),
+        fields: record_fields(tree, tree.node_at(first)))
 }
 
-record_specialization = (parameters: Ptr<CstList>) RecordSpecialization {
-    read_specialization_parameters(parameters) ? .Some(parameter) => RecordSpecialization.Parameter(parameter)
+record_specialization = (tree: Ptr<ModuleAst>, declared: usize) RecordSpecialization {
+    read_specialization_parameter(tree, declared) ? .Some(parameter) => RecordSpecialization.Parameter(parameter)
     RecordSpecialization.Unsupported()
 }
 
-is_inline_method* = (tree: Ptr<Cst>, member: CstNodeId) bool {
-    tree.is_kind(member, CstKind.record_member) && tree.child_has_kind(member, CstField.value, CstKind.function)
+is_inline_method* = (tree: Ptr<ModuleAst>, member: AstId) bool {
+    tree.is_record_member(member.index) && tree.is_function(tree.value(member.index))
 }
 
-record_fields = (tree: Ptr<Cst>, first: Res<CstNodeId>) RecordFieldReader {
+record_fields = (tree: Ptr<ModuleAst>, first: Res<AstId>) RecordFieldReader {
     cursor = first ? | .Some(member) => member | .None => tree.root();
-    reader ::= RecordFieldReader(tree: cst_view(tree.rows), cursor: cursor);
+    reader ::= RecordFieldReader(tree: tree.view(), cursor: cursor);
     !reader.skip_methods() ? RecordFieldReader(tree: reader.tree, cursor: tree.root())
     reader
 }
 
-field_ast = (tree: Ptr<Cst>, name: Span, type_node: Res<CstNodeId>, exported: bool,
-             writable: bool, kind: RecordFieldKind) RecordFieldAst {
-    annotation = type_node ?
-        | .Some(node) => read_type_syntax(tree, node)
-        | .None => TypeSyntax.Absent();
-    RecordFieldAst(name: name, annotation: annotation, type_span: tree.span_of(type_node),
-        exported: exported, writable: writable, kind: kind)
+ParameterAst* = { name*: Span, span*: Span, immutable*: bool, annotation*: TypeSyntax, type_span*: Span }
+
+ParameterReader* = {
+    span*: Span, current:: AstId,
+
+    valid* = (self: Ptr<ParameterReader>) bool { self.current.index != 0 },
+
+    advance* = (self: MutPtr<ParameterReader>, tree: Ptr<ModuleAst>) bool {
+        self.current.advance_sibling(tree) ? true
+        self.current.replace(tree.root());
+        false
+    },
+
+    read* = (self: Ptr<ParameterReader>, tree: Ptr<ModuleAst>) ParameterAst {
+        key = self.current.index;
+        annotation = tree.type_key(key);
+        immutable = tree.is_parameter(key) && tree.is_immutable_parameter(tree.mutability(key));
+        ParameterAst(name: tree.span(tree.name(key)), span: tree.span(key), immutable: immutable,
+            annotation: optional_annotation(tree, annotation), type_span: tree.span(annotation))
+    },
 }
 
-record_field_kind = (tree: Ptr<Cst>, field: CstNodeId, writable: bool) RecordFieldKind {
-    mode_valid = writable || tree.child_has_kind(field, CstField.mutability, CstKind.immutable_parameter);
-    tree.is_kind(field, CstKind.record_member) && mode_valid && !has_node(tree.child(field, CstField.value)) ?
-        RecordFieldKind.Field()
-    RecordFieldKind.Invalid(tree.span_at(field))
+read_parameters* = (tree: Ptr<ModuleAst>, function: usize) ParameterReader {
+    parent = tree.parameters(function);
+    first = tree.node_at(tree.first(parent)) ? | .Some(item) => item | .None => tree.root();
+    ParameterReader(span: tree.span(parent), current: first)
+}
+
+CallableAst* = {
+    span*: Span, signature*: Span, spelling*: Span, body*: usize,
+    exported*: bool, native*: bool, generic*: bool, valid*: bool,
+    parameters*: ParameterReader, result*: TypeSyntax, result_span*: Span,
+}
+
+read_callable_declaration* = (tree: Ptr<ModuleAst>, declaration: usize) CallableAst {
+    nested = tree.is_function(declaration);
+    declared = tree.name(declaration);
+    value = nested ? | true => declaration | false => tree.value(declaration);
+    name = nested ? | true => declaration | false => tree.name(declared);
+    operator = tree.operator(declaration);
+    native = tree.is_immutable_parameter(operator) && tree.is_signature(value);
+    definition = tree.is_assignment(operator) && tree.is_function(value);
+    named = tree.is_declaration(declaration) || tree.is_record_member(declaration) || tree.is_impl_member(declaration);
+    plain = named && tree.type_key(declaration) == tree.len() && tree.type_parameters(declared) == tree.len();
+    result = tree.result(value);
+    CallableAst(span: tree.span(declaration), signature: tree.span(value), spelling: tree.span(name),
+        body: tree.body(value), exported: tree.exported(declared), native: native,
+        generic: tree.type_parameters(value) != tree.len(), valid: nested || (plain && (native || definition)),
+        parameters: read_parameters(tree, value), result: read_type_at(tree, result), result_span: tree.span(result))
+}
+
+ModuleItem* = | Import | Variant | Record: usize | Implementation: usize | Constants: usize | Foreign: Span
+              | Function: CallableAst | Nested: CallableAst | Invalid: Span
+
+read_module_item* = (tree: Ptr<ModuleAst>, key: usize) ModuleItem {
+    tree.parent(key) != 0 ? ModuleItem.Nested(read_callable_declaration(tree, key))
+    tree.is_import_declaration(key) ? ModuleItem.Import()
+    tree.is_impl(key) ? ModuleItem.Implementation(key)
+    tree.is_ffi(key) ? ModuleItem.Foreign(tree.span(tree.callee(key)))
+    !tree.is_declaration(key) ? ModuleItem.Invalid(tree.span(key))
+    value = tree.value(key);
+    tree.is_variant(value) ? ModuleItem.Variant()
+    tree.is_record(value) ? ModuleItem.Record(key)
+    tree.is_constant_group(value) ? ModuleItem.Constants(key)
+    ModuleItem.Function(read_callable_declaration(tree, key))
+}
+
+next_module_item* = (tree: Ptr<ModuleAst>, previous: usize) usize {
+    key ::= previous + 1;
+    while(key < tree.len(), {
+        parent = tree.parent(key);
+        (parent == 0) ? key
+        tree.is_function(key) && (tree.is_declaration_statement(parent) || tree.is_parenthesized(parent)) ? key
+        key = key + 1;
+    });
+    key
+}
+
+HeaderItem* = | Import | Export: Span | Prototype: Span | Invalid: Span
+
+read_header_item* = (tree: Ptr<ModuleAst>, key: usize) HeaderItem {
+    tree.is_import_declaration(key) ? HeaderItem.Import()
+    (!tree.is_declaration(key) || tree.type_key(key) != tree.len()) ? HeaderItem.Invalid(tree.span(key))
+    declared = tree.name(key);
+    name = tree.span(tree.name(declared));
+    value = tree.value(key);
+    operator = tree.operator(key);
+    assignment = tree.is_assignment(operator);
+    assignment && tree.is_function(value) && tree.type_parameters(value) != tree.len() ? HeaderItem.Export(name)
+    !tree.exported(declared) ? HeaderItem.Invalid(tree.span(key))
+    tree.is_signature(value) && tree.is_immutable_parameter(operator) ? HeaderItem.Prototype(name)
+    assignment && (tree.is_record(value) || tree.is_constant_group(value) || tree.is_variant(value)) ? HeaderItem.Export(name)
+    HeaderItem.Invalid(tree.span(key))
+}
+
+// Trait members and foreign namespace members share the signature syntax.
+signature_member* = (ast: Ptr<ModuleAst>, member: usize) bool {
+    declaration = ast.name(member);
+    signature = ast.type_key(member);
+    ast.is_signature(signature) && ast.is_immutable_parameter(ast.mutability(member)) &&
+        ast.value(member) == ast.len() && !ast.exported(declaration) &&
+        ast.type_parameters(declaration) == ast.len() && ast.type_parameters(signature) == ast.len()
+}
+
+duplicate_member* = (source: Slice<u8>, ast: Ptr<ModuleAst>, first: usize, name: Span) Res<Span> {
+    row ::= first;
+    while(row < ast.len(), {
+        candidate = ast.member_name(row);
+        name.same_name(source, candidate) ? Res.Some(candidate)
+        row = ast.next(row);
+    });
+    Res.None()
+}
+
+MethodGroupAst* = {
+    key*: usize, span*: Span, target*: Span, paired*: bool, exported*: bool, generic*: bool,
+    body: usize,
+
+    next* = (self: MethodGroupAst, tree: Ptr<ModuleAst>, previous: usize) usize {
+        member ::= (previous == 0) ? | true => tree.first(self.body) | false => tree.next(previous);
+        while(member < tree.len(), {
+            self.paired || is_inline_method(tree, AstId(index: member)) ? member
+            member = tree.next(member);
+        });
+        0
+    },
+}
+
+read_method_group* = (tree: Ptr<ModuleAst>, key: usize) MethodGroupAst {
+    paired = tree.is_impl(key);
+    declared = tree.name(key);
+    body = paired ? | true => tree.body(key) | false => tree.value(key);
+    target = paired ? | true => tree.target(key) | false => tree.name(declared);
+    MethodGroupAst(key: key, span: tree.span(key), target: tree.span(target), paired: paired, body: body,
+        exported: tree.exported(declared), generic: tree.type_parameters(declared) != tree.len())
 }

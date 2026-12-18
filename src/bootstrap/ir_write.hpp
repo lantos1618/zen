@@ -13,6 +13,7 @@ inline constexpr std::string_view bytes_member = "bytes";
 inline constexpr std::string_view length_member = "len";
 
 inline constexpr std::string_view list_separator = ", ";
+inline constexpr std::string_view declaration_end = "\n\n";
 inline constexpr std::string_view assignment = " = ";
 inline constexpr std::string_view else_branch = "} else {\n";
 inline constexpr std::string_view return_prefix = "return ";

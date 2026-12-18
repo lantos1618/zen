@@ -1,0 +1,197 @@
+{ImportScope} = @pkg.local.ast_target
+{TargetOs} = @pkg.local.build
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{CompileError} = @pkg.local.diagnostic
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+{Span, empty_span} = @pkg.local.syntax
+{PackageName, SourceImport, next_package_name, next_source_import} = @pkg.local.zen_host_parse
+
+ImportText = { | open = "{" | local = "} = @pkg.local." }
+
+// File names and public names live in the same arena. An export carries
+// the basename of its defining file so locals can be grouped by provider.
+PackageBinding* = { id: usize, scope: usize, name: Span, module: Span }
+PackageBindings* = { names:: DynVec<SystemAllocator>, items:: Records<PackageBinding> }
+PackageImports* = { dependencies: DynVec<SystemAllocator>, expanded: DynVec<SystemAllocator>, error*: Span }
+
+package_bindings* = () PackageBindings {
+    mem = system_allocator();
+    PackageBindings(names: dyn_vec(mem), items: records<PackageBinding>(mem))
+}
+
+release_package_bindings* = (bindings: PackageBindings) () {
+    bindings.names.release();
+    bindings.items.release()
+}
+
+release_package_imports* = (imports: PackageImports) () {
+    imports.dependencies.release();
+    imports.expanded.release()
+}
+
+bind_package_file* = (bindings: MutPtr<PackageBindings>, id: usize, scope: usize, name: Slice<u8>) bool {
+    (id == 0 || name.len() == 0) ? false
+    i :: usize = 0;
+    while(scope != ImportScope.local.as_usize() && i < bindings.items.len(), {
+        item = bindings.items.at(i);
+        item.scope == scope && item.name.matches(bindings.names.slice(), name) ? false
+        i = i + 1;
+    });
+    begin = bindings.names.len();
+    !bindings.names.append_range_into(name, 0, name.len()) ? false
+    span = Span(begin: begin, end: bindings.names.len());
+    bindings.items.push_mut(PackageBinding(id: id, scope: scope, name: span, module: span))
+}
+
+package_name = (rows: Slice<u8>, offset: usize, selections: bool) PackageName {
+    next_package_name(rows, offset, selections) ? .Some(item) => item
+    PackageName(name: empty_span(), next: rows.len())
+}
+
+bind_package_exports* = (bindings: MutPtr<PackageBindings>, id: usize, text: Slice<u8>, rows: Slice<u8>, start: usize) bool {
+    i :: usize = 0;
+    while(i < bindings.items.len() && bindings.items.at(i).id != id, { i = i + 1; });
+    (i == bindings.items.len() || bindings.items.at(i).scope != ImportScope.local.as_usize()) ? false
+    module = bindings.items.at(i).module;
+    at ::= start;
+    while(at < rows.len(), {
+        item = package_name(rows, at, false);
+        (item.name.end == 0) ? true
+        begin = bindings.names.len();
+        !bindings.names.append_range_into(text, item.name.begin, item.name.end - item.name.begin) ? false
+        name = Span(begin: begin, end: bindings.names.len());
+        !bindings.items.push_mut(PackageBinding(id: id, scope: ImportScope.root.as_usize(), name: name, module: module)) ? false
+        at = item.next;
+    });
+    true
+}
+
+Provider = { id: usize, module: Span }
+
+lookup = (bindings: Ptr<PackageBindings>, owner: usize, text: Slice<u8>, name: Span, scope: usize) Provider {
+    missing = Provider(id: 0, module: empty_span());
+    found ::= missing;
+    i :: usize = 0;
+    while(i < bindings.items.len(), {
+        item = bindings.items.at(i);
+        matches = item.scope == scope && item.id != owner && item.name.same_name_in(bindings.names.slice(), text, name);
+        (matches && found.id != 0) ? missing
+        found = matches ? | true => Provider(id: item.id, module: item.module) | false => found;
+        i = i + 1;
+    });
+    found
+}
+
+// Declared dependencies take priority over files with the same basename.
+module_provider = (bindings: Ptr<PackageBindings>, text: Slice<u8>, request: SourceImport) Provider {
+    (request.scope != ImportScope.local.as_usize()) ? lookup(bindings, 0, text, request.module, request.scope)
+    direct = lookup(bindings, 0, text, request.module, ImportScope.declared.as_usize());
+    (direct.id != 0) ? direct
+    lookup(bindings, 0, text, request.module, request.scope)
+}
+
+// A named import retains its selection cursor for lazy C header imports.
+// Aggregate @pkg.local imports use zero and group by provider below.
+Dependency = { id: usize, first: usize }
+LocalSelection = { provider: Provider, name: Span }
+Expansion = {
+    dependencies:: Records<Dependency>, selections:: Records<LocalSelection>, output:: CompilerTextBuffer,
+
+    require = (self: MutPtr<Expansion>, id: usize, first: usize) bool {
+        (id == 0) ? false
+        i :: usize = 0;
+        while(first == 0 && i < self.dependencies.len(), {
+            dep = self.dependencies.at(i);
+            (dep.first == 0 && dep.id == id) ? true
+            i = i + 1;
+        });
+        self.dependencies.push_mut(Dependency(id: id, first: first))
+    },
+
+    write_groups = (self: MutPtr<Expansion>, text: Slice<u8>, names: Slice<u8>) bool {
+        out ::= self.output.take(system_allocator());
+        i :: usize = 0;
+        while(i < self.dependencies.len(), {
+            dep = self.dependencies.at(i);
+            count :: usize = 0;
+            module ::= empty_span();
+            j :: usize = 0;
+            while(j < self.selections.len(), {
+                item = self.selections.at(j);
+                selected = dep.first == 0 && item.provider.id == dep.id;
+                out = selected ?
+                    | true => out.append_if(ImportText.open, count == 0).comma(count).append_span(text, item.name)
+                    | false => out;
+                module = selected ? | true => item.provider.module | false => module;
+                count = count + selected.as_usize();
+                j = j + 1;
+            });
+            out = count == 0 ? | true => out | false => out.append_text(ImportText.local).append_span(names, module).newline();
+            i = i + 1;
+        });
+        self.output.save(out) ? .Some(_) => false
+        true
+    },
+
+    copy = (self: MutPtr<Expansion>, text: Slice<u8>, begin: usize, end: usize) bool {
+        out = self.output.take(system_allocator()).append_range(text, begin, end - begin);
+        self.output.save(out) ? .Some(_) => false
+        true
+    },
+}
+
+File = { owner: usize, text: Slice<u8>, rows: Slice<u8> }
+Cursor = { row: usize, copied: usize }
+
+advance = (request: SourceImport, copied: usize) Cursor {
+    end = request.scope == ImportScope.root.as_usize() ? | true => request.declaration.end | false => copied;
+    Cursor(row: request.next, copied: end)
+}
+
+resolve_request = (self: MutPtr<Expansion>, bindings: Ptr<PackageBindings>, file: File,
+                   request: SourceImport, copied: usize) Span {
+    (request.invalid || !request.sibling) ? request.module
+    // The interface loader binds standard modules from its own root. Neither
+    // the local index nor packages.z can override these names.
+    (request.scope == ImportScope.standard.as_usize()) ? empty_span()
+    (request.scope == ImportScope.root.as_usize()) ? expand_local(self, bindings, file, request, copied)
+    binding = module_provider(bindings, file.text, request);
+    !self.require(binding.id, request.first) ? request.module
+    empty_span()
+}
+
+expand_local = (self: MutPtr<Expansion>, bindings: Ptr<PackageBindings>, file: File,
+                request: SourceImport, copied: usize) Span {
+    self.selections.truncate_mut(0);
+    entry ::= package_name(file.rows, request.first, true);
+    while(entry.name.end != 0, {
+        item = lookup(bindings, file.owner, file.text, entry.name, request.scope);
+        (!self.require(item.id, 0) || !self.selections.push_mut(LocalSelection(provider: item, name: entry.name))) ? entry.name
+        entry = package_name(file.rows, entry.next, true);
+    });
+    (!self.copy(file.text, copied, request.declaration.begin) || !self.write_groups(file.text, bindings.names.slice())) ? request.module
+    empty_span()
+}
+
+resolve_file_bindings = (self: MutPtr<Expansion>, bindings: Ptr<PackageBindings>, file: File, start: usize, os: TargetOs) Span {
+    cursor ::= Cursor(row: start, copied: 0);
+    while(cursor.row < file.rows.len(), {
+        next = next_source_import(file.text, file.rows, cursor.row, os);
+        error = next ? | .Some(request) => resolve_request(self, bindings, file, request, cursor.copied) | .None => empty_span();
+        (error.end != 0) ? error
+        cursor = next ?
+            | .Some(request) => advance(request, cursor.copied)
+            | .None => Cursor(row: file.rows.len(), copied: cursor.copied);
+    });
+    (cursor.copied != 0 && !self.copy(file.text, cursor.copied, file.text.len())) ? Span(begin: 0, end: file.text.len())
+    empty_span()
+}
+
+resolve_package_imports* = (bindings: Ptr<PackageBindings>, owner: usize, text: Slice<u8>, rows: Slice<u8>, start: usize, os: TargetOs) PackageImports {
+    mem = system_allocator();
+    plan ::= Expansion(dependencies: records<Dependency>(mem), selections: records<LocalSelection>(mem), output: compiler_text_buffer(mem));
+    error = resolve_file_bindings(plan, bindings, File(owner: owner, text: text, rows: rows), start, os);
+    plan.selections.release();
+    PackageImports(dependencies: plan.dependencies.into_storage(), expanded: plan.output.into_bytes(), error: error)
+}

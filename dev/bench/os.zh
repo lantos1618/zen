@@ -1,0 +1,9 @@
+// The driver owns argv and the captured bytes. Read diagnostics before
+// starting the next captured process.
+argument*: (index: usize) Slice<u8>
+monotonic_ns*: () usize
+environment*: (key: Slice<u8>, value: Slice<u8>) bool
+launch*: (command: Slice<u8>, capture: bool) bool
+diagnostics*: () Slice<u8>
+print_text*: (text: Slice<u8>) ()
+print_number*: (value: usize, width: usize) ()

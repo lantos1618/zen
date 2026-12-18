@@ -1,12 +1,22 @@
-{Allocator, AppendError, Block, DynVec, GrowFailure, Layout, dyn_vec, system_allocator, SystemAllocator} = mem
-{read_u16_be} = bytes
+{AllocatorTrait, AppendError, Allocation, Block, allocate_block, DynVec, GrowFailure, Layout, dyn_vec, system_allocator, SystemAllocator} = @pkg.std.mem
+{read_u16_be} = @pkg.std.bytes
 
-allocate_block* = (size: usize, align: usize) Res<Block> {
-    mem ::= system_allocator();
-    mem.allocate(Layout(size: size, align: align))
+test_allocate_block* = (size: usize, align: usize) Res<Block<SystemAllocator>> {
+    allocate_block<SystemAllocator>(system_allocator(), Layout(size: size, align: align))
 }
 
-release_block* = (block: Block) () {
+check_storage = (storage: MutPtr<Block<SystemAllocator>>, size: usize) bool {
+    storage.write(size, "") &&
+        !storage.write(size, "x") && !storage.write(0xffffffffffffffff, "")
+}
+
+check_block_write* = (block: MutPtr<Block<SystemAllocator>>, size: usize) bool {
+    !check_storage(block, size) ? false
+    (size == 0) ? true
+    block.write(size - 1, "!") && !block.write(size - 1, "ab")
+}
+
+release_block* = (block: Block<SystemAllocator>) () {
     block.release()
 }
 
@@ -51,7 +61,7 @@ prepare_recovery_test = (empty: DynVec<SystemAllocator>) Res<DynVec<SystemAlloca
 }
 
 check_dyn_vec* = (rejected_capacity: usize) bool {
-    empty = dyn_vec(system_allocator());
+    empty = dyn_vec<SystemAllocator>(system_allocator());
     (empty.slice().len() != 0) ? release_and_fail(empty)
     prepare_recovery_test(empty) ?
         | .Ok(vec) => check_reserve_failure(vec, rejected_capacity)
@@ -83,29 +93,43 @@ check_borrowed_append = (reserved: DynVec<SystemAllocator>, expect_failure: bool
     ok
 }
 
+check_range_into = () bool {
+    vec ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = vec.append_range_into("!ab!", 1, 2) &&
+        !vec.append_range_into("x", 2, 0) && !vec.append_range_into("x", 1, 1) &&
+        vec.append_range_into("x", 1, 0) && vec.append_range_into("!c!", 1, 1) &&
+        has_append_bytes(vec.slice(), 3);
+    vec.release();
+    ok
+}
+
 check_mutable_append* = (expect_failure: bool) bool {
-    empty = dyn_vec(system_allocator());
+    !expect_failure && !check_range_into() ? false
+    empty = dyn_vec<SystemAllocator>(system_allocator());
     empty.reserve(2) ?
         | .Ok(vec) => check_borrowed_append(vec, expect_failure)
         | .Err(failure) => release_failure(failure)
 }
 
-LimitedAllocator = { max_size: usize, allocations_left: usize }
+LimitedAllocator* = { max_size: usize, allocations_left: usize }
 
-LimitedAllocator.impl(Allocator, {
-    allocate = limited_allocate,
+LimitedAllocator.impl(AllocatorTrait, {
+    allocate* = (self: MutPtr<LimitedAllocator>, layout: Layout) Res<Allocation> {
+        max_size = self.max_size;
+        remaining = self.allocations_left;
+        (max_size < layout.size || remaining == 0) ? Res.None()
+        self.replace(LimitedAllocator(max_size: max_size, allocations_left: remaining - 1));
+        backing ::= system_allocator();
+        backing.allocate(layout)
+    },
+    free* = (self: MutPtr<LimitedAllocator>, allocation: Allocation) () {
+        backing ::= system_allocator();
+        backing.free(allocation)
+    }
 })
 
-limited_allocate = (self: MutPtr<LimitedAllocator>, layout: Layout) Res<Block> {
-    max_size = self.max_size;
-    remaining = self.allocations_left;
-    (max_size < layout.size || remaining == 0) ? Res.None()
-    self.replace(LimitedAllocator(max_size: max_size, allocations_left: remaining - 1));
-    backing ::= system_allocator();
-    backing.allocate(layout)
-}
-
-check_limited_recovery = (vec: DynVec<LimitedAllocator>) bool {
+check_limited_recovery = (failure: GrowFailure<LimitedAllocator>) bool {
+    vec = failure.recover();
     ok = vec.capacity() == 3 && has_append_bytes(vec.slice(), 3);
     vec.release();
     ok
@@ -114,7 +138,7 @@ check_limited_recovery = (vec: DynVec<LimitedAllocator>) bool {
 check_limited_push_failure = (vec: DynVec<LimitedAllocator>) bool {
     vec.push(0x64) ?
         | .Ok(grown) => release_limited_and_fail(grown)
-        | .Err(failure) => check_limited_recovery(failure.recover())
+        | .Err(failure) => check_limited_recovery(failure)
 }
 
 release_limited_and_fail = (vec: DynVec<LimitedAllocator>) bool {
@@ -139,7 +163,7 @@ check_limited_append = (initial: DynVec<LimitedAllocator>) bool {
 }
 
 check_limited_growth* = () bool {
-    vec = dyn_vec(LimitedAllocator(max_size: 3, allocations_left: 3));
+    vec = dyn_vec<LimitedAllocator>(LimitedAllocator(max_size: 3, allocations_left: 3));
     vec.push(0x61) ?
         | .Ok(grown) => check_limited_append(grown)
         | .Err(failure) => release_limited_and_fail(failure.recover())

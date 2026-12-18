@@ -141,6 +141,9 @@ private:
             return RecordLoan{record_root(id), pointer->writable};
         }
         if (!std::holds_alternative<ByteSliceType>(expr.type)) return std::nullopt;
+        if (const auto* view = std::get_if<RecordBytes>(&expr.node)) {
+            return RecordLoan{record_root(view->value), false};
+        }
         const auto* call = std::get_if<CheckedCall>(&expr.node);
         if (!call || call->arguments.count == 0) return std::nullopt;
         const auto first = fn_.arguments.at(call->arguments.begin);
@@ -229,10 +232,11 @@ private:
                         throw Diagnostic{DiagnosticCode::OverwriteLiveOwner, fn_.expressions.at(assignment.value).span};
                     }
                 },
-                [&](ReturnGuard guard) {
+                [&](const CheckedGuard& guard) {
                     expression(guard.condition, live);
                     auto returning = live;
                     if (guard.pattern) bind_owner(*guard.pattern, returning);
+                    statements(guard.body, returning);
                     check_return(guard.value, returning);
                 },
                 [&](const CheckedLoop& loop) {

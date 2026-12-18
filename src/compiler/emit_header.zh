@@ -1,0 +1,6 @@
+{SystemAllocator} = @pkg.local.mem
+{ImplSource} = @pkg.local.impls
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+
+emit_header*: (mem: SystemAllocator, local: ImplSource, authored: ImplSource) Res<Artifact, CompileError>

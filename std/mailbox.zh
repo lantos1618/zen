@@ -1,0 +1,32 @@
+// One reader owns a mailbox. Senders borrow its address until the reader closes it.
+// Messages are nonnegative i32 values. A negative receive result means the channel failed.
+Address* = { id: i32 }
+Mailbox* = { reader: i32, address*: Address }
+
+mailbox*: () Mailbox
+
+MessageSenderTrait*<T> = {
+    valid: (self: T) bool,
+    send: (self: T, value: i32) bool,
+    send_address: (self: T, address: Address) bool
+}
+
+Address.impl(MessageSenderTrait, {
+    valid*: (self: Address) bool,
+    send*: (self: Address, value: i32) bool,
+    send_address*: (self: Address, address: Address) bool
+})
+
+MessageReceiverTrait*<T> = {
+    valid: (self: T) bool,
+    receive: (self: T) i32,
+    receive_address: (self: T) Address,
+    close: (self: T) ()
+}
+
+Mailbox.impl(MessageReceiverTrait, {
+    valid*: (self: Mailbox) bool,
+    receive*: (self: Mailbox) i32,
+    receive_address*: (self: Mailbox) Address,
+    close*: (self: Mailbox) ()
+})

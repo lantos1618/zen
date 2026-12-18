@@ -1,0 +1,32 @@
+{Arena, ArenaAllocator, arena} = @pkg.std.arena
+{Block, DynVec, Layout, allocate_block, dyn_vec} = @pkg.std.mem
+
+// The harness transfers whole values. Only Zen reads or frees their storage.
+Held* = { bytes: DynVec<ArenaAllocator> }
+
+hold* = (mem: ArenaAllocator, tag: u8) Held {
+    dyn_vec<ArenaAllocator>(mem).push(tag) ?
+        | .Ok(vec) => Held(bytes: vec)
+        | .Err(failure) => Held(bytes: failure.recover())
+}
+
+verify* = (item: Held, tag: u8) bool {
+    ok = item.bytes.len() == 1 && item.bytes.slice()[0] == tag;
+    item.bytes.release();
+    ok
+}
+
+discard = (block: Block<ArenaAllocator>) bool { block.release(); true }
+
+can_allocate* = (mem: ArenaAllocator, size: usize) bool {
+    allocate_block<ArenaAllocator>(mem, Layout(size: size, align: 1)) ? .Some(block) => discard(block)
+    false
+}
+
+check_reuse* = (input: Arena, stale: ArenaAllocator, capacity: usize) bool {
+    fresh ::= input;
+    ok = !can_allocate(stale, 0) && !can_allocate(stale, 1) &&
+        can_allocate(fresh.allocator(), capacity) && fresh.reset();
+    fresh.release();
+    ok
+}

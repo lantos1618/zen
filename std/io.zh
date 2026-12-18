@@ -1,0 +1,20 @@
+{AllocatorTrait, DynVec, dyn_vec} = @pkg.std.mem
+
+// Capacity is a hint. Keep the original vector if a smaller allocation may still succeed.
+reserved_buffer* = <A: AllocatorTrait>(allocator: A, capacity: usize) DynVec<A> {
+    dyn_vec<A>(allocator).reserve(capacity) ?
+        | .Ok(buffer) => buffer
+        | .Err(error) => error.recover()
+}
+
+append_text* = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, text: Slice<u8>) bool {
+    out.append_range_into(text, 0, text.len())
+}
+
+append_bytes* = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, text: Slice<u8>, start: usize, count: usize) bool {
+    out.append_range_into(text, start, count)
+}
+
+append_usize* = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, value: usize) bool {
+    (value < 10 || out.append_usize(value / 10)) && out.append_range_into("0123456789", value % 10, 1)
+}

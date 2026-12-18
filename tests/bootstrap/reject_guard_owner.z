@@ -1,6 +1,6 @@
-{Block} = mem
+{Block, SystemAllocator} = @pkg.local.mem
 
-skip_release = (stop: bool, block: Block) () {
+skip_release = (stop: bool, block: Block<SystemAllocator>) () {
     stop ? ()
     block.release()
 }

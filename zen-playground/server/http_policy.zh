@@ -1,0 +1,10 @@
+HttpLimit* = { | header: usize = 8192 | body: usize = 131072 }
+
+// Offsets borrow the request buffer. A complete header can precede a partial body.
+Head* = {
+    status*: usize, post*: bool, path_begin*: usize, path_end*: usize,
+    body*: usize, length*: usize,
+}
+
+parse*: (bytes: Slice<u8>, port: usize) Head
+path_is*: (head: Head, bytes: Slice<u8>, path: Slice<u8>) bool

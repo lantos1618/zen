@@ -18,7 +18,6 @@ using sema_detail::named_record;
 using sema_detail::named_scalar;
 using sema_detail::native_parameter;
 using sema_detail::native_result;
-using sema_detail::pointer_syntax;
 using sema_detail::resolve_record_field_type;
 using sema_detail::resolve_trait_type;
 using sema_detail::storage_shape;
@@ -27,15 +26,20 @@ using sema_detail::record_application;
 using sema_detail::RecordNames;
 using sema_detail::TypeBindings;
 using sema_detail::TraitNames;
+using sema_detail::TraitPosition;
 
 constexpr std::string_view posix_host_name = "Posix";
 constexpr std::string_view browser_host_name = "Browser";
+constexpr std::string_view header_path_characters =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-";
+constexpr char specialization_prefix[] = "generic_";
+constexpr char scalar_argument_prefix[] = "_s";
+constexpr char record_argument_prefix[] = "_r";
 
 struct ModuleNames {
     sema_detail::FunctionNames sibling_functions;
     sema_detail::FunctionNames functions;
     RecordNames records;
-    TraitNames traits;
     sema_detail::GenericFunctionNames generics;
 };
 
@@ -68,10 +72,10 @@ auto collect_ffi_bindings(const Ast& ast) {
         const auto name = source_text(ast.source, binding.function);
         const auto declaration = bindings.find(name);
         if (declaration == bindings.end()) throw Diagnostic{DiagnosticCode::UnknownForeignDeclaration, binding.function};
-        const auto target = static_cast<std::size_t>(binding_host(ast, binding.host));
-        auto& slot = declaration->second[target];
+        const auto host = binding.host ? binding_host(ast, *binding.host) : HostTarget::Posix;
+        auto& slot = declaration->second[static_cast<std::size_t>(host)];
         if (slot) {
-            throw Diagnostic{DiagnosticCode::DuplicateForeignHostBinding, binding.host};
+            throw Diagnostic{DiagnosticCode::DuplicateForeignHostBinding, binding.host.value_or(binding.function)};
         }
         slot = &binding;
     }
@@ -86,11 +90,9 @@ std::string_view native_symbol(const Ast& ast, Span span) {
 }
 
 std::string native_header(const Ast& ast, Span span) {
-    constexpr std::string_view path_chars =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-";
     const auto literal = source_text(ast.source, span);
     const auto path = literal.substr(1, literal.size() - 2);
-    if (path.empty() || path.find_first_not_of(path_chars) != std::string_view::npos) {
+    if (path.empty() || path.find_first_not_of(header_path_characters) != std::string_view::npos) {
         throw Diagnostic{DiagnosticCode::InvalidNativeHeader, span};
     }
     return std::string(path);
@@ -106,12 +108,12 @@ struct RecordLayoutSource {
 
 std::string specialization_name(const CheckedModule& module, std::string_view name,
                                 const std::vector<GenericType>& arguments) {
-    std::string symbol = "generic_" + std::to_string(name.size()) + '_' + std::string(name);
+    std::string symbol = specialization_prefix + std::to_string(name.size()) + '_' + std::string(name);
     for (const auto& argument : arguments) {
         const auto* scalar = std::get_if<ScalarType>(&argument);
         const std::string_view part = scalar ? scalar_primitive(*scalar).name
             : std::string_view(module.records.at(std::get<RecordType>(argument).index).name);
-        symbol += (scalar ? "_s" : "_r") + std::to_string(part.size()) + '_';
+        symbol += (scalar ? scalar_argument_prefix : record_argument_prefix) + std::to_string(part.size()) + '_';
         symbol += part;
     }
     return symbol;
@@ -222,8 +224,8 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
     const auto specialize_import = [&](const GenericCall& call) {
         const auto name = source_text(ast.source, call.callee);
         const auto found = imported_generics.find(name);
-        if (found == imported_generics.end()) return;
-        const auto& generic = module.generic_functions.at(found->second);
+        if (found == imported_generics.end() || !found->second) return;
+        const auto& generic = module.generic_functions.at(*found->second);
         const auto& fn = *generic.declaration;
         if (fn.type_parameters.size() != call.generic_arguments.size()) return;
         const auto key = record_application(ast, name, call.generic_arguments, visible_records);
@@ -251,7 +253,8 @@ std::vector<RecordLayoutSource> declare_records(const std::shared_ptr<const Ast>
         for (const auto& parameter : fn.parameters) prepare(prepare, parameter.annotation);
     };
     for (const auto& function : ast.functions) {
-        for (const auto& call : function.generic_calls) {
+        for (const auto id : function.generic_calls) {
+            const auto& call = std::get<GenericCall>(function.expressions.at(id).node);
             specialize(call.callee, call.generic_arguments);
             specialize_import(call);
         }
@@ -366,49 +369,43 @@ void check_aggregate_layouts(const std::shared_ptr<const Ast>& ast, CheckedModul
     }
 }
 
-void check_traits(const Ast& ast, CheckedModule& module, const RecordNames& records,
-                  const sema_detail::FunctionNames& functions, const GenericFunctions& generics, TraitNames& traits) {
+void check_traits(const Ast& ast, CheckedModule& module, RecordNames& records,
+                  const sema_detail::FunctionNames& functions, const GenericFunctions& generics) {
     for (const auto& declaration : ast.traits) {
         const auto name = source_text(ast.source, declaration.name);
         if (is_builtin_type_name(name) || module.find_trait(name) ||
             module.find_record(name) || records.templates.count(name) || module.find_variant(name) ||
-            functions.count(name) || generics.find(name)) {
+            functions.count(name) || generics.contains(name)) {
             throw Diagnostic{DiagnosticCode::DuplicateTrait, declaration.name};
+        }
+        if (is_builtin_type_name(source_text(ast.source, declaration.receiver))) {
+            throw Diagnostic{DiagnosticCode::InvalidTraitParameter, declaration.receiver};
         }
         CheckedTrait trait{std::string(name), declaration.exported, {}};
         std::unordered_set<std::string_view> methods;
         for (const auto& method : declaration.methods) {
             const auto method_name = source_text(ast.source, method.name);
             if (!methods.insert(method_name).second) throw Diagnostic{DiagnosticCode::DuplicateTraitMethod, method.name};
-            TraitMethod checked{std::string(method_name), {}, resolve_trait_type(ast, method.result, records)};
+            if (method.parameters.empty()) throw Diagnostic{DiagnosticCode::UnsupportedTraitType, method.name};
+            TraitMethod checked{std::string(method_name), {},
+                                resolve_trait_type(ast, method.result, records, TraitPosition::Result)};
             std::unordered_set<std::string_view> parameters;
             for (const auto& param : method.parameters) {
                 if (!parameters.insert(source_text(ast.source, param.name)).second) {
                     throw Diagnostic{DiagnosticCode::DuplicateParameter, param.name};
                 }
-                const auto receiver = pointer_syntax(ast, param.annotation);
-                if (checked.parameters.empty() && receiver &&
-                    std::holds_alternative<SelfType>(ast.type_syntax.at(receiver->target.index).node)) {
-                    checked.parameters.push_back(SelfPtrType{receiver->writable});
-                } else if (receiver && !receiver->writable) {
-                    const auto target = named_record(ast, receiver->target, records);
-                    if (!target) {
-                        throw Diagnostic{DiagnosticCode::InvalidSharedReceiver, ast.type_syntax.at(receiver->target.index).span};
-                    }
-                    checked.parameters.push_back(ValueType{RecordPtr{*target, false}});
-                } else {
-                    checked.parameters.push_back(resolve_trait_type(ast, param.annotation, records));
-                }
+                const auto position = checked.parameters.empty() ? TraitPosition::Receiver : TraitPosition::Parameter;
+                checked.parameters.push_back(resolve_trait_type(ast, param.annotation, records, position));
             }
             trait.methods.push_back(std::move(checked));
         }
-        traits.emplace(name, module.traits.size());
+        records.traits.emplace(name, module.traits.size());
         module.traits.push_back(std::move(trait));
     }
 }
 
 sema_detail::MethodNames check_implementations(const Ast& ast, CheckedModule& module,
-                                               const RecordNames& records, const TraitNames& traits,
+                                               const RecordNames& records,
                                                const sema_detail::FunctionNames& functions) {
     sema_detail::MethodNames methods;
     for (const auto& impl : ast.implementations) {
@@ -420,22 +417,27 @@ sema_detail::MethodNames check_implementations(const Ast& ast, CheckedModule& mo
         const CheckedTrait* contract = nullptr;
         std::optional<std::size_t> trait_index;
         if (impl.trait) {
-            const auto trait = traits.find(source_text(ast.source, *impl.trait));
-            if (trait == traits.end()) throw Diagnostic{DiagnosticCode::UnknownTrait, *impl.trait};
+            const auto trait = records.traits.find(source_text(ast.source, *impl.trait));
+            if (trait == records.traits.end()) throw Diagnostic{DiagnosticCode::UnknownTrait, *impl.trait};
             trait_index = trait->second;
             contract = &module.traits.at(*trait_index);
-        } else if (!local) {
-            throw Diagnostic{DiagnosticCode::InvalidImplTarget, impl.target};
         }
         const auto first_method = record.methods.size();
         const auto matches_type = [&](const TraitType& expected, const ValueType& actual) {
             const auto* concrete = std::get_if<ValueType>(&expected);
             if (concrete) return *concrete == actual;
-            if (const auto* ptr = std::get_if<SelfPtrType>(&expected)) {
+            if (const auto* ptr = std::get_if<ReceiverPtr>(&expected)) {
                 return actual == ValueType{RecordPtr{*receiver, ptr->writable}};
             }
-            if (const auto* result = std::get_if<SelfResultType>(&expected)) {
-                return actual == ValueType{ResultType{*receiver, result->error}};
+            if (std::holds_alternative<OptionalReceiver>(expected)) {
+                return actual == ValueType{OptionalType{*receiver}};
+            }
+            if (const auto* result = std::get_if<TraitResult>(&expected)) {
+                const auto bind = [&](const TraitResult::Payload& payload) -> AggregateType {
+                    if (const auto* type = std::get_if<AggregateType>(&payload)) return *type;
+                    return *receiver;
+                };
+                return actual == ValueType{ResultType{bind(result->ok), bind(result->error)}};
             }
             return actual == ValueType{*receiver};
         };
@@ -444,12 +446,17 @@ sema_detail::MethodNames check_implementations(const Ast& ast, CheckedModule& mo
         for (const auto& binding : impl.methods) {
             const auto name = source_text(ast.source, binding.method);
             const auto* alias = std::get_if<Span>(&binding.target);
+            if (!local && !contract && alias) throw Diagnostic{DiagnosticCode::InvalidImplTarget, impl.target};
             const auto target_span = alias ? *alias : binding.method;
             const auto symbol = alias ? source_text(ast.source, *alias)
                                       : ast.functions.at(std::get<std::size_t>(binding.target)).symbol(ast.source);
             const auto function = functions.find(symbol);
             if (function == functions.end()) throw Diagnostic{DiagnosticCode::UnknownFunction, target_span};
             const auto& target = module.functions.at(function->second.index);
+            if (!alias && !ast.interface_source && target.exported &&
+                (!local || !record.exported || (contract && !contract->exported))) {
+                throw Diagnostic{DiagnosticCode::HeaderMismatch, binding.method};
+            }
             if (contract) {
                 const auto& requirements = contract->methods;
                 const auto method = std::find_if(requirements.begin(), requirements.end(),
@@ -556,6 +563,9 @@ ModuleNames collect_imports(const Ast& ast, const CheckedModule& module, const s
                 continue;
             }
             if (const auto index = find_exported(module.generic_functions, begin.generic_functions, end.generic_functions, name)) {
+                if (!module.generic_functions[*index].scope->generics.at(name)) {
+                    throw Diagnostic{DiagnosticCode::DuplicateImportedName, selection};
+                }
                 names.generics.emplace(name, *index);
                 continue;
             }
@@ -566,7 +576,7 @@ ModuleNames collect_imports(const Ast& ast, const CheckedModule& module, const s
             }
             if (const auto trait = module.find_trait(name); trait &&
                 begin.traits <= *trait && *trait < end.traits && module.traits[*trait].exported) {
-                names.traits.emplace(name, *trait);
+                names.records.traits.emplace(name, *trait);
                 continue;
             }
             if (const auto variant = module.find_variant(name); variant &&
@@ -604,7 +614,7 @@ void check_constant_groups(const Ast& ast, CheckedModule& module, ModuleNames& n
     for (const auto& declaration : ast.constant_groups) {
         const auto name = source_text(ast.source, declaration.name);
         if (is_builtin_type_name(name) || names.records.contains(name) || names.functions.count(name) ||
-            names.traits.count(name) || names.generics.count(name)) {
+            names.records.traits.count(name) || names.generics.count(name)) {
             throw Diagnostic{DiagnosticCode::DuplicateConstantGroup, declaration.name};
         }
         CheckedConstantGroup group{std::string(name), declaration.exported, {}};
@@ -620,7 +630,7 @@ void check_variants(const Ast& ast, CheckedModule& module, ModuleNames& names) {
     module.variants.reserve(module.variants.size() + ast.variants.size());
     for (const auto& variant : ast.variants) {
         const auto name = source_text(ast.source, variant.name);
-        if (is_builtin_type_name(name) || names.records.contains(name) || names.traits.count(name) ||
+        if (is_builtin_type_name(name) || names.records.contains(name) || names.records.traits.count(name) ||
             module.find_variant(name)) {
             throw Diagnostic{DiagnosticCode::DuplicateVariantType, variant.name};
         }
@@ -663,9 +673,10 @@ std::vector<const Function*> collect_function_signatures(const Ast& ast, Checked
         if (names.records.contains(name)) {
             throw Diagnostic{DiagnosticCode::DuplicateRecord, fn.name};
         }
-        if (names.traits.count(name)) throw Diagnostic{DiagnosticCode::DuplicateTrait, fn.name};
+        if (names.records.traits.count(name)) throw Diagnostic{DiagnosticCode::DuplicateTrait, fn.name};
         if (module.find_variant(name)) throw Diagnostic{DiagnosticCode::DuplicateVariantType, fn.name};
-        if (names.sibling_functions.count(name) || names.functions.count(name) || generics.find(name)) {
+        if (names.sibling_functions.count(name) || names.functions.count(name) ||
+            (fn.type_parameters.empty() && generics.contains(name))) {
             throw Diagnostic{DiagnosticCode::DuplicateFunction, fn.name};
         }
         if (!fn.return_annotation) {
@@ -694,8 +705,8 @@ std::uint32_t check_native_bindings(const Ast& ast, CheckedModule& module, HostT
     const auto host_index = static_cast<std::size_t>(host);
     for (const auto& native : ast.natives) {
         const auto name = source_text(ast.source, native.name);
-        if (is_builtin_type_name(name) || names.records.contains(name) || names.traits.count(name) ||
-            module.find_variant(name) || names.functions.count(name) || generics.find(name)) {
+        if (is_builtin_type_name(name) || names.records.contains(name) || names.records.traits.count(name) ||
+            module.find_variant(name) || names.functions.count(name) || generics.contains(name)) {
             throw Diagnostic{DiagnosticCode::DuplicateNativeBinding, native.name};
         }
         const auto* selected = bindings.at(name).at(host_index);
@@ -711,20 +722,22 @@ std::uint32_t check_native_bindings(const Ast& ast, CheckedModule& module, HostT
                                 std::string(symbol), {}, native_result(ast, native.result)};
         function.parameters.reserve(native.parameters.size());
         std::unordered_set<std::string_view> parameters;
+        std::size_t borrowed = 0;
+        const bool returns_slice = std::holds_alternative<ByteSliceType>(function.result_type);
+        bool valid_slice = true;
         for (const auto& parameter : native.parameters) {
             if (!parameters.insert(source_text(ast.source, parameter.name)).second) {
                 throw Diagnostic{DiagnosticCode::DuplicateParameter, parameter.name};
             }
-            function.parameters.push_back(native_parameter(ast, parameter.annotation));
-        }
-        if (std::holds_alternative<ByteSliceType>(function.result_type)) {
-            const auto borrowed = std::count_if(function.parameters.begin(), function.parameters.end(),
-                [](const auto& type) { return std::holds_alternative<NativeReadPointer>(type); });
-            const auto scalars = std::count_if(function.parameters.begin(), function.parameters.end(),
-                [](const auto& type) { return native_scalar_type(type).has_value(); });
-            if (borrowed != 1 || borrowed + scalars != static_cast<std::ptrdiff_t>(function.parameters.size())) {
-                throw Diagnostic{DiagnosticCode::InvalidNativeSliceSignature, binding->symbol};
+            const auto type = native_parameter(ast, parameter.annotation);
+            if (returns_slice) {
+                if (std::holds_alternative<NativeReadPointer>(type)) ++borrowed;
+                else valid_slice &= native_scalar_type(type).has_value();
             }
+            function.parameters.push_back(type);
+        }
+        if (returns_slice && (!valid_slice || borrowed != 1)) {
+            throw Diagnostic{DiagnosticCode::InvalidNativeSliceSignature, binding->symbol};
         }
         module.natives.push_back(std::move(function));
     }
@@ -790,7 +803,8 @@ bool needs_tag_validation(const std::vector<RecordDefinition>& records, const Va
 
 std::size_t tagged_case_count(const ValueType& type, const std::vector<VariantDefinition>& variants) {
     if (const auto* variant = std::get_if<VariantType>(&type)) return variants.at(variant->index).cases.size();
-    return std::holds_alternative<OptionalType>(type) || std::holds_alternative<ResultType>(type) ? 2 : 0;
+    return std::holds_alternative<OptionalType>(type) || std::holds_alternative<ResultType>(type)
+        ? binary_case_count : 0;
 }
 
 std::optional<ValueType> tagged_payload(const ValueType& type,
@@ -801,7 +815,7 @@ std::optional<ValueType> tagged_payload(const ValueType& type,
     if (const auto* result = std::get_if<ResultType>(&type)) {
         return aggregate_value_type(case_index == result_case_index(ResultCase::Ok) ? result->ok : result->error);
     }
-    if (case_index == 0) {
+    if (case_index == optional_case_index(OptionalCase::Some)) {
         if (const auto* optional = std::get_if<OptionalType>(&type)) return optional_payload_type(*optional);
     }
     return std::nullopt;
@@ -829,11 +843,11 @@ std::variant<CheckedModule, Diagnostic> check(const std::shared_ptr<const Ast>& 
     GenericFunctions generics(source, module, names.records, std::move(names.generics));
 
     const auto functions = collect_function_signatures(ast, module, names, generics);
-    check_traits(ast, module, names.records, names.functions, generics, names.traits);
-    const auto methods = check_implementations(ast, module, names.records, names.traits, names.functions);
-    check_record_bounds(ast, module, names.traits);
+    check_traits(ast, module, names.records, names.functions, generics);
+    const auto methods = check_implementations(ast, module, names.records, names.functions);
+    check_record_bounds(ast, module, names.records.traits);
     const auto first_native = check_native_bindings(ast, module, host, names, generics);
-    generics.capture_scope(names.functions, methods, names.traits);
+    generics.capture_scope(names.functions, methods);
 
     check_function_bodies(ast, module, names, methods, first_native, generics, functions);
     return module;

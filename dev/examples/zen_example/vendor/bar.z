@@ -1,0 +1,20 @@
+put: (byte: u8) usize
+ffi.bind(put, c.symbol("stdio.h", "putchar"))
+
+write_byte = (byte: u8) bool { put(byte) == byte.as_usize() }
+
+draw_bar* = (label: Slice<u8>, count: usize) bool {
+    i :: usize = 0;
+    while(i < label.len(), {
+        !write_byte(label[i]) ? false
+        i = i + 1;
+    });
+    mark = "#";
+    i = 0;
+    while(i < count, {
+        !write_byte(mark[0]) ? false
+        i = i + 1;
+    });
+    newline = "\n";
+    write_byte(newline[0])
+}

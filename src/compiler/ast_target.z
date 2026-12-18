@@ -1,0 +1,250 @@
+{TargetOs} = @pkg.local.build
+{Span, empty_span} = @pkg.local.syntax
+{CstField, CstKind, CstLayout, child, next_child, field_span, span_at, is_kind, after_subtree} = @pkg.local.cst_snapshot
+
+// Discovery and AST construction evaluate the same source expression. Only
+// the selected row reaches the loader, the dependency walk or runtime IR.
+Builtin = { | target = "target" | module = "Module" | os = "os" }
+ImportScope* = {
+    | declared: u8 = 0
+    | local: u8 = 1
+    | remote: u8 = 2
+    | root: u8 = 3
+    | standard: u8 = 4
+}
+TargetPattern = {
+    | fallback = "_"
+    | macos = "MacOS"
+    | linux = "Linux"
+    | posix = "Posix"
+    | web = "Web"
+    | windows = "Windows"
+}
+
+Arm = { | mac: usize = 1 | linux: usize = 2 | posix: usize = 4 | web: usize = 8
+        | windows: usize = 16 | fallback: usize = 32 }
+
+import_scope* = (kind: u8) u8 {
+    (kind == CstKind.local_path) ? ImportScope.local
+    (kind == CstKind.remote_path) ? ImportScope.remote
+    (kind == CstKind.std_path) ? ImportScope.standard
+    (kind == CstKind.local_root) ? ImportScope.root
+    ImportScope.declared
+}
+
+builtin_import* = (rows: Slice<u8>, row: usize) bool {
+    rows.is_kind(rows.child(row, CstField.module), CstKind.builtin_path)
+}
+
+Scope = { start: usize, end: usize, target: bool, modules: bool, functions: usize, valid: bool }
+
+invalid_scope = () Scope { Scope(start: 0, end: 0, target: false, modules: false, functions: 0, valid: false) }
+
+module_function = (text: Slice<u8>, rows: Slice<u8>, row: usize) bool {
+    !rows.is_kind(row, CstKind.declaration) ? false
+    fn = rows.child(row, CstField.value);
+    rows.is_kind(fn, CstKind.function) && rows.field_span(fn, CstField.result).matches(text, Builtin.module)
+}
+
+function_body = (rows: Slice<u8>, row: usize) usize {
+    name = rows.child(row, CstField.name);
+    fn = rows.child(row, CstField.value);
+    body = rows.child(fn, CstField.body);
+    value = rows.child(body, CstField.value);
+    (!rows.is_kind(rows.child(row, CstField.operator), CstKind.assignment) ||
+        rows.child(name, CstField.export_marker) != rows.len() ||
+        rows.child(name, CstField.type_parameters) != rows.len() ||
+        rows.child(fn, CstField.type_parameters) != rows.len() ||
+        rows.child(rows.child(fn, CstField.parameters), CstField.any) != rows.len() ||
+        rows.child(body, CstField.any) != value) ? rows.len()
+    value
+}
+
+// A combined interface catalog has several independent module scopes.
+scope_at = (text: Slice<u8>, rows: Slice<u8>, use: usize) Scope {
+    start ::= CstLayout.row_width;
+    end ::= start;
+    binding ::= rows.len();
+    duplicate ::= false;
+    functions :: usize = 0;
+    while(end < rows.len() && (!rows.is_kind(end, CstKind.interface_boundary) || !(use < end)), {
+        boundary = rows.is_kind(end, CstKind.interface_boundary);
+        start = boundary ? | true => rows.after_subtree(end) | false => start;
+        binds = rows.is_kind(end, CstKind.import_declaration) && builtin_import(rows, end);
+        duplicate = !boundary && (duplicate || (binds && binding != rows.len()));
+        binding = boundary ? | true => rows.len() | false => binding;
+        binding = binds ? | true => end | false => binding;
+        functions = boundary ? | true => 0 | false => functions + module_function(text, rows, end).as_usize();
+        end = rows.after_subtree(end);
+    });
+    (duplicate || binding == rows.len()) ? invalid_scope()
+    target ::= false;
+    modules ::= false;
+    entry ::= rows.child(binding, CstField.name);
+    while(entry < rows.len(), {
+        name = rows.span_at(entry);
+        is_target = name.matches(text, Builtin.target);
+        is_module = name.matches(text, Builtin.module);
+        (!(is_target || is_module) || (target && is_target) || (modules && is_module)) ? invalid_scope()
+        target = target || is_target;
+        modules = modules || is_module;
+        entry = rows.next_child(binding, rows.after_subtree(entry), CstField.name);
+    });
+    Scope(start: start, end: end, target: target, modules: modules, functions: functions, valid: true)
+}
+
+binding_name = (rows: Slice<u8>, row: usize) Span {
+    kind = rows[row];
+    (kind == CstKind.let_statement) ? rows.field_span(row, CstField.target)
+    (kind == CstKind.destructure_pattern) ? rows.field_span(row, CstField.binder)
+    (kind == CstKind.parameter || kind == CstKind.declaration_name || kind == CstKind.deferred_statement) ?
+        rows.field_span(row, CstField.name)
+    empty_span()
+}
+
+// Never fold a local variable's field as the builtin target.
+valid_builtin* = (text: Slice<u8>, rows: Slice<u8>, use: usize) bool {
+    scope = scope_at(text, rows, use);
+    !scope.valid ? false
+    row ::= scope.start;
+    while(row < scope.end, {
+        importing = rows.is_kind(row, CstKind.import_declaration);
+        name = binding_name(rows, row);
+        ((scope.target && name.matches(text, Builtin.target)) ||
+         (scope.modules && name.matches(text, Builtin.module))) ? false
+        (scope.modules && module_function(text, rows, row) && !module_expression(rows, function_body(rows, row))) ? false
+        (importing && row != use && shadows_import(text, rows, row, scope)) ? false
+        row = importing ? | true => rows.after_subtree(row) | false => row + CstLayout.row_width;
+    });
+    true
+}
+
+shadows_import = (text: Slice<u8>, rows: Slice<u8>, row: usize, scope: Scope) bool {
+    item ::= rows.child(row, CstField.name);
+    while(item < rows.len(), {
+        name = rows.field_span(item, CstField.name);
+        ((scope.target && name.matches(text, Builtin.target)) ||
+         (scope.modules && name.matches(text, Builtin.module))) ? true
+        item = rows.next_child(row, rows.after_subtree(item), CstField.name);
+    });
+    false
+}
+
+comptime_function* = (text: Slice<u8>, rows: Slice<u8>, row: usize) bool {
+    module_function(text, rows, row) && scope_at(text, rows, row).modules
+}
+
+case_name* = (text: Slice<u8>, rows: Slice<u8>, row: usize) Span {
+    !rows.is_kind(row, CstKind.path_pattern) ? empty_span()
+    span = rows.span_at(row);
+    name = rows.child(row, CstField.any);
+    span.begin < span.end && text[span.begin] == 0x2e && rows.is_kind(name, CstKind.identifier) &&
+        rows.next_child(row, rows.after_subtree(name), CstField.any) == rows.len() ? rows.span_at(name)
+    empty_span()
+}
+
+arm_bit = (text: Slice<u8>, rows: Slice<u8>, pattern: usize) usize {
+    rows.span_at(pattern).matches(text, TargetPattern.fallback) ? Arm.fallback
+    tag = case_name(text, rows, pattern);
+    tag.matches(text, TargetPattern.macos) ? Arm.mac
+    tag.matches(text, TargetPattern.linux) ? Arm.linux
+    tag.matches(text, TargetPattern.posix) ? Arm.posix
+    tag.matches(text, TargetPattern.web) ? Arm.web
+    tag.matches(text, TargetPattern.windows) ? Arm.windows
+    0
+}
+
+arm_for_os = (os: TargetOs) usize {
+    os ? | .MacOS => Arm.mac | .Linux => Arm.linux | .Posix => Arm.posix | .Web => Arm.web | .Windows => Arm.windows
+}
+
+target_subject = (text: Slice<u8>, rows: Slice<u8>, row: usize) bool {
+    subject = rows.child(row, CstField.subject);
+    rows.is_kind(subject, CstKind.member) &&
+        rows.field_span(subject, CstField.object).matches(text, Builtin.target) &&
+        rows.field_span(subject, CstField.property).matches(text, Builtin.os)
+}
+
+ungroup = (rows: Slice<u8>, start: usize) usize {
+    row ::= start;
+    while(rows.is_kind(row, CstKind.parenthesized), { row = rows.child(row, CstField.any); });
+    row
+}
+
+module_path = (rows: Slice<u8>, row: usize) bool {
+    rows.is_kind(row, CstKind.local_path) || rows.is_kind(row, CstKind.remote_path) || rows.is_kind(row, CstKind.std_path)
+}
+
+// Check syntax in every arm without following calls or resolving providers.
+module_expression = (rows: Slice<u8>, start: usize) bool {
+    row = ungroup(rows, start);
+    (module_path(rows, row) || rows.is_kind(row, CstKind.call)) ? true
+    !rows.is_kind(row, CstKind.match_expression) ? false
+    branch ::= rows.child(row, CstField.arm);
+    while(branch < rows.len(), {
+        arm = rows.child(branch, CstField.any);
+        !module_expression(rows, rows.child(arm, CstField.value)) ? false
+        branch = rows.next_child(row, rows.after_subtree(branch), CstField.arm);
+    });
+    true
+}
+
+select_arm = (text: Slice<u8>, rows: Slice<u8>, row: usize, os: TargetOs) usize {
+    wanted = arm_for_os(os);
+    branch ::= rows.child(row, CstField.arm);
+    selected ::= rows.len();
+    seen :: usize = 0;
+    while(branch < rows.len(), {
+        arm = rows.child(branch, CstField.any);
+        bit = arm_bit(text, rows, rows.child(arm, CstField.pattern));
+        value = rows.child(arm, CstField.value);
+        (bit == 0 || (seen & bit) != 0 || (seen & Arm.fallback) != 0 || value == rows.len()) ? rows.len()
+        seen = seen | bit;
+        take = bit == wanted || (bit == Arm.fallback && selected == rows.len());
+        selected = take ? | true => value | false => selected;
+        branch = rows.next_child(row, rows.after_subtree(branch), CstField.arm);
+    });
+    selected
+}
+
+target_value* = (text: Slice<u8>, rows: Slice<u8>, row: usize, os: TargetOs) usize {
+    !target_subject(text, rows, row) || !scope_at(text, rows, row).target ? row
+    select_arm(text, rows, row, os)
+}
+
+called_body = (text: Slice<u8>, rows: Slice<u8>, call: usize, scope: Scope) usize {
+    name = rows.child(call, CstField.callee);
+    (!scope.modules || !rows.is_kind(name, CstKind.identifier) ||
+        rows.child(call, CstField.type_arguments) != rows.len() ||
+        rows.child(rows.child(call, CstField.arguments), CstField.any) != rows.len()) ? rows.len()
+    row ::= scope.start;
+    found ::= rows.len();
+    while(row < scope.end, {
+        matches = module_function(text, rows, row) &&
+            rows.span_at(name).same_name(text, rows.field_span(rows.child(row, CstField.name), CstField.name));
+        (matches && found != rows.len()) ? rows.len()
+        found = matches ? | true => function_body(rows, row) | false => found;
+        row = rows.after_subtree(row);
+    });
+    found
+}
+
+// All calls tail-select a module. Visiting more functions than the scope
+// contains proves a cycle and bounds evaluation without growing the stack.
+module_value* = (text: Slice<u8>, rows: Slice<u8>, start: usize, os: TargetOs) usize {
+    (module_path(rows, start) || rows.is_kind(start, CstKind.local_root)) ? start
+    scope = scope_at(text, rows, start);
+    (!scope.valid || !module_expression(rows, start)) ? rows.len()
+    remaining ::= scope.functions;
+    row ::= ungroup(rows, start);
+    while(row < rows.len(), {
+        module_path(rows, row) ? row
+        call = rows.is_kind(row, CstKind.call);
+        call && remaining == 0 ? rows.len()
+        !call && !(scope.target && rows.is_kind(row, CstKind.match_expression) && target_subject(text, rows, row)) ? rows.len()
+        next = call ? | true => called_body(text, rows, row, scope) | false => select_arm(text, rows, row, os);
+        remaining = remaining - call.as_usize();
+        row = ungroup(rows, next);
+    });
+    rows.len()
+}

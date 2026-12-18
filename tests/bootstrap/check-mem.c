@@ -6,10 +6,19 @@ extern _Bool zen_check_dyn_vec(size_t rejected_capacity);
 extern _Bool zen_check_mutable_append(_Bool expect_failure);
 extern _Bool zen_check_limited_growth(void);
 
-struct zen_record_Block { uint8_t *field_address; size_t field_size; };
-struct zen_res_record_Block { _Bool present; struct zen_record_Block value; };
-extern struct zen_res_record_Block zen_allocate_block(size_t size, size_t align);
-extern void zen_release_block(struct zen_record_Block block);
+struct zen_record_Allocation { uint8_t *field_address; size_t field_size; };
+struct zen_record_SystemAllocator { size_t field_min_alignment; };
+typedef struct zen_record_generic_5_Block_r15_SystemAllocator {
+    struct zen_record_Allocation field_storage;
+    struct zen_record_SystemAllocator field_allocator;
+} SystemBlock;
+typedef struct zen_res_record_generic_5_Block_r15_SystemAllocator {
+    _Bool present;
+    SystemBlock value;
+} OptionalBlock;
+extern OptionalBlock zen_test_allocate_block(size_t size, size_t align);
+extern _Bool zen_check_block_write(SystemBlock *block, size_t size);
+extern void zen_release_block(SystemBlock block);
 
 struct zen_slice_u8 { const uint8_t *bytes; size_t len; };
 extern _Bool zen_is_valid_utf8(struct zen_slice_u8 bytes);
@@ -39,20 +48,21 @@ static _Bool check_utf8(void) {
 static _Bool check_aligned_block(void) {
     const size_t size = 128;
     const size_t alignment = 64;
-    struct zen_res_record_Block result = zen_allocate_block(size, alignment);
+    OptionalBlock result = zen_test_allocate_block(size, alignment);
     if (!result.present) return 0;
-    const _Bool aligned = (uintptr_t)result.value.field_address % alignment == 0;
-    result.value.field_address[0] = 1;
-    result.value.field_address[size - 1] = 2;
+    const struct zen_record_Allocation *storage = &result.value.field_storage;
+    const _Bool aligned = storage->field_address && (uintptr_t)storage->field_address % alignment == 0;
+    const _Bool written = aligned && storage->field_size == size &&
+        zen_check_block_write(&result.value, size) && storage->field_address[size - 1] == '!';
     zen_release_block(result.value);
 
-    const struct zen_res_record_Block invalid = zen_allocate_block(size, 3);
+    const OptionalBlock invalid = zen_test_allocate_block(size, 3);
     if (invalid.present) zen_release_block(invalid.value);
-    const struct zen_res_record_Block empty = zen_allocate_block(0, alignment);
+    OptionalBlock empty = zen_test_allocate_block(0, alignment);
     if (!empty.present) return 0;
-    const _Bool has_no_storage = empty.value.field_address == NULL;
+    const _Bool has_no_storage = empty.value.field_storage.field_address == NULL && zen_check_block_write(&empty.value, 0);
     zen_release_block(empty.value);
-    return aligned && !invalid.present && has_no_storage;
+    return written && !invalid.present && has_no_storage;
 }
 
 int main(void) {

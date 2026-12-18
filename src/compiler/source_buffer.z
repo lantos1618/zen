@@ -1,0 +1,37 @@
+{Block, DynVec, GrowFailure, Layout, SystemAllocator, allocate_block, dyn_vec} = @pkg.local.mem
+
+// Source text and the concatenated interface text share the CST's u32 limit.
+SourceLimit = { | bytes: usize = 0xffffffff }
+
+SourceBuffer* = {
+    bytes:: DynVec<SystemAllocator>,
+    snapshot: Block<SystemAllocator>,
+
+    extend* = (self: MutPtr<SourceBuffer>, chunk: Slice<u8>) bool {
+        (SourceLimit.bytes - self.bytes.len() < chunk.len()) ? false
+        original = self.bytes.replace(self.bytes.empty_like());
+        self.finish(original.append_owned(chunk))
+    },
+
+    finish = (self: MutPtr<SourceBuffer>, result: Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>) bool {
+        result ?
+            | .Ok(bytes) => self.restore(bytes, true)
+            | .Err(failure) => self.restore(failure.recover(), false)
+    },
+
+    restore = (self: MutPtr<SourceBuffer>, bytes: DynVec<SystemAllocator>, success: bool) bool {
+        self.bytes.replace(bytes).release();
+        success
+    },
+
+    release* = (self: SourceBuffer) () {
+        self.snapshot.release();
+        self.bytes.release()
+    },
+}
+
+source_buffer* = (mem: SystemAllocator, capacity: usize) Res<SourceBuffer> {
+    allocate_block<SystemAllocator>(mem, Layout(size: capacity, align: 1)) ? .Some(snapshot) =>
+        Res.Some(SourceBuffer(bytes: dyn_vec(mem), snapshot: snapshot))
+    Res.None()
+}

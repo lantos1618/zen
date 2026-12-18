@@ -4,6 +4,29 @@
 
 namespace zen::sema_detail {
 
+static bool names_parameter(const Ast& ast, TypeSyntaxId id, const TypeParameter& parameter) {
+    const auto& type = ast.type_syntax.at(id.index);
+    return std::holds_alternative<NamedType>(type.node) &&
+           source_text(ast.source, type.span) == source_text(ast.source, parameter.name);
+}
+
+static const AppliedType* record_pattern(const Ast& ast, TypeSyntaxId annotation) {
+    if (const auto pointer = pointer_syntax(ast, annotation)) annotation = pointer->target;
+    return std::get_if<AppliedType>(&ast.type_syntax.at(annotation.index).node);
+}
+
+static std::optional<std::size_t> receiver_template(const Ast& ast, const Function& fn, const RecordNames& records) {
+    if (fn.parameters.empty()) return std::nullopt;
+    const auto* pattern = record_pattern(ast, fn.parameters.front().annotation);
+    if (!pattern || pattern->arguments.size() != fn.type_parameters.size()) return std::nullopt;
+    const auto record = records.templates.find(source_text(ast.source, pattern->name));
+    if (record == records.templates.end()) return std::nullopt;
+    for (std::size_t i = 0; i < pattern->arguments.size(); ++i) {
+        if (!names_parameter(ast, pattern->arguments[i], fn.type_parameters[i])) return std::nullopt;
+    }
+    return record->second;
+}
+
 void GenericFunctions::declare(std::string_view name, const Function& function) {
     std::unordered_set<std::string_view> parameters;
     for (const auto& parameter : function.type_parameters) {
@@ -11,15 +34,33 @@ void GenericFunctions::declare(std::string_view name, const Function& function) 
             throw Diagnostic{DiagnosticCode::DuplicateTypeParameter, parameter.name};
         }
     }
-    declarations_.emplace(name, module_.generic_functions.size());
+    const auto [entry, inserted] = declarations_.emplace(name, module_.generic_functions.size());
+    if (!inserted) {
+        const Diagnostic duplicate{DiagnosticCode::DuplicateFunction, function.name};
+        if (entry->second && *entry->second < first_local_) throw duplicate;
+        const auto local_receiver = [&](const Function& fn) {
+            const auto receiver = receiver_template(*source_, fn, records_);
+            if (!fn.interface_definition || !receiver || *receiver < module_.first_local_template ||
+                module_.templates.at(*receiver).declaration->type_parameters.size() != fn.type_parameters.size()) {
+                throw duplicate;
+            }
+            return *receiver;
+        };
+        const auto receiver = local_receiver(function);
+        for (auto index = first_local_; index < module_.generic_functions.size(); ++index) {
+            const auto& previous = *module_.generic_functions[index].declaration;
+            if (previous.symbol(source_->source) == name && local_receiver(previous) == receiver) throw duplicate;
+        }
+        entry->second.reset();
+    }
     module_.generic_functions.push_back({source_, &function, {}});
 }
 
-void GenericFunctions::capture_scope(const FunctionNames& functions, const MethodNames& methods,
-                                     const TraitNames& traits) {
+void GenericFunctions::capture_scope(const FunctionNames& functions, const MethodNames& methods) {
     if (first_local_ == module_.generic_functions.size()) return;
+    const auto& traits = records_.traits;
     const auto scope = std::make_shared<const GenericFunctionScope>(GenericFunctionScope{
-        declarations_, functions, methods, records_, traits, module_.first_local_record, module_.records.size()});
+        declarations_, functions, methods, records_, module_.first_local_record, module_.records.size()});
     for (auto index = first_local_; index < module_.generic_functions.size(); ++index) {
         auto& definition = module_.generic_functions[index];
         definition.scope = scope;
@@ -70,17 +111,32 @@ FunctionId GenericFunctions::infer(std::size_t index, const std::vector<std::opt
     std::vector<GenericType> types;
     for (const auto& parameter : function.type_parameters) {
         std::optional<GenericType> inferred;
+        const auto bind = [&](GenericType type) {
+            if (inferred && *inferred != type) throw Diagnostic{DiagnosticCode::ExpectedGenericArguments, use};
+            inferred = type;
+        };
         for (std::size_t i = 0; i < arguments.size(); ++i) {
-            const auto& annotation = ast.type_syntax.at(function.parameters[i].annotation.index);
-            if (!arguments[i] || !std::holds_alternative<NamedType>(annotation.node) ||
-                source_text(ast.source, annotation.span) != source_text(ast.source, parameter.name)) continue;
-            std::optional<GenericType> actual;
-            if (const auto* scalar = std::get_if<ScalarType>(&*arguments[i])) actual = *scalar;
-            if (const auto* record = std::get_if<RecordType>(&*arguments[i])) actual = *record;
-            if (!actual || (inferred && *inferred != *actual)) {
-                throw Diagnostic{DiagnosticCode::ExpectedGenericArguments, use};
+            if (!arguments[i]) continue;
+            const auto annotation = function.parameters[i].annotation;
+            const auto* record = std::get_if<RecordType>(&*arguments[i]);
+            if (names_parameter(ast, annotation, parameter)) {
+                if (record) bind(*record);
+                else if (const auto* scalar = std::get_if<ScalarType>(&*arguments[i])) bind(*scalar);
+                else throw Diagnostic{DiagnosticCode::ExpectedGenericArguments, use};
+                continue;
             }
-            inferred = actual;
+            if (const auto* pointer = std::get_if<RecordPtr>(&*arguments[i])) record = &pointer->record;
+            if (!record) continue;
+            const auto& instance = module_.records.at(record->index).instance;
+            if (!instance) continue;
+            const auto* pattern = record_pattern(ast, annotation);
+            if (!pattern || pattern->arguments.size() != instance->arguments.size()) continue;
+            const auto& templates = definition.scope->records.templates;
+            const auto found = templates.find(source_text(ast.source, pattern->name));
+            if (found == templates.end() || found->second != instance->declaration) continue;
+            for (std::size_t j = 0; j < pattern->arguments.size(); ++j) {
+                if (names_parameter(ast, pattern->arguments[j], parameter)) bind(instance->arguments[j]);
+            }
         }
         if (!inferred) throw Diagnostic{DiagnosticCode::ExpectedGenericArguments, use};
         types.push_back(*inferred);
@@ -108,44 +164,38 @@ void GenericFunctions::check_instances(const FunctionNames& functions, const Met
     }
 }
 
-std::optional<FunctionId> GenericFunctions::specialize_method(std::string_view name, RecordType receiver,
-                                                               Span use, const GenericFunctionScope* scope) {
+std::optional<std::size_t> GenericFunctions::find_method(std::string_view name, RecordType receiver,
+                                                        const GenericFunctionScope* scope) const {
     const auto& instance = module_.records.at(receiver.index).instance;
-    if (!instance) return std::nullopt;
     const auto matches_receiver = [&](std::size_t index) {
         const auto& definition = module_.generic_functions.at(index);
         const auto& fn = *definition.declaration;
-        if (fn.parameters.empty() || fn.type_parameters.size() != instance->arguments.size()) return false;
-
+        if (fn.parameters.empty()) return false;
         const auto& ast = *definition.source;
+        if (instance) {
+            return fn.type_parameters.size() == instance->arguments.size() &&
+                   receiver_template(ast, fn, definition.scope->records) == instance->declaration;
+        }
+        const auto& owner = *definition.scope;
+        if (receiver.index < owner.first_record || receiver.index >= owner.end_record) return false;
         auto self = fn.parameters.front().annotation;
         if (const auto pointer = pointer_syntax(ast, self)) self = pointer->target;
-        const auto* pattern = std::get_if<AppliedType>(&ast.type_syntax.at(self.index).node);
-        if (!pattern || pattern->arguments.size() != fn.type_parameters.size()) return false;
-        const auto& types = definition.scope->records.templates;
-        const auto record = types.find(source_text(ast.source, pattern->name));
-        if (record == types.end() || record->second != instance->declaration) return false;
-        for (std::size_t i = 0; i < pattern->arguments.size(); ++i) {
-            const auto& argument = ast.type_syntax.at(pattern->arguments[i].index);
-            if (!std::holds_alternative<NamedType>(argument.node) ||
-                source_text(ast.source, argument.span) != source_text(ast.source, fn.type_parameters[i].name)) {
-                return false;
-            }
+        for (const auto& parameter : fn.type_parameters) {
+            if (names_parameter(ast, self, parameter)) return false;
         }
-        return true;
+        return named_record(ast, self, owner.records) == receiver;
     };
 
-    const auto& owner = module_.templates.at(instance->declaration).source;
     for (std::size_t index = 0; index < module_.generic_functions.size(); ++index) {
         const auto& candidate = module_.generic_functions[index];
-        if (candidate.source == owner && candidate.declaration->exported && candidate.declaration->interface_definition &&
-            source_text(owner->source, candidate.declaration->name) == name && matches_receiver(index)) {
-            return instantiate(index, instance->arguments, use);
+        if (instance && candidate.source != module_.templates.at(instance->declaration).source) continue;
+        const bool local = scope ? candidate.scope.get() == scope : candidate.source == source_;
+        if ((local || candidate.declaration->exported) && candidate.declaration->interface_definition &&
+            source_text(candidate.source->source, candidate.declaration->name) == name && matches_receiver(index)) {
+            return index;
         }
     }
-    if (const auto selected = find(name, scope); selected && matches_receiver(*selected)) {
-        return instantiate(*selected, instance->arguments, use);
-    }
+    if (const auto selected = find(name, scope); selected && matches_receiver(*selected)) return selected;
     return std::nullopt;
 }
 

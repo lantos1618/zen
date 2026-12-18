@@ -1,0 +1,25 @@
+{HttpStatus, http_reason, HttpField, HttpRequest, HttpParse, parse_http} = @pkg.std.http
+
+// PUT, a remote host and plain text are legal outside the playground.
+// Only the first payload byte has arrived.
+check = (bytes: Slice<u8>) bool {
+    parse_http(bytes, 256) ?
+        | .Complete(head) =>
+            head.method.equals(bytes, "PUT") && head.path.equals(bytes, "/notes") &&
+            head.host.equals(bytes, "example.org") && head.content_type.media_is(bytes, "text/plain") &&
+            head.has_length && head.length == 3 && head.body + 1 == bytes.len()
+        | _ => false
+}
+
+incomplete = (head: HttpParse) bool { head ? | .Incomplete => true | _ => false }
+limited = (head: HttpParse) bool { head ? | .HeaderTooLarge => true | _ => false }
+
+main* = () u8 {
+    bytes = "PUT /notes?page=2 HTTP/1.1\r\nHost: example.org\r\nContent-Type: Text/Plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nx";
+    http_reason(HttpStatus.ok).len() != 2 || http_reason(HttpStatus.none).len() != 0 ? 5
+    !check(bytes) ? 1
+    !incomplete(parse_http("GET / HTTP/1.0\r\n", 64)) ? 2
+    !limited(parse_http(bytes, 16)) ? 3
+    duplicate = "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n";
+    parse_http(duplicate, 128) ? | .Malformed => 0 | _ => 4
+}

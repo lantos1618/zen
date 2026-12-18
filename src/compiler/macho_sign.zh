@@ -1,0 +1,9 @@
+{MachBytes} = @pkg.local.macho_bytes
+{SystemAllocator} = @pkg.local.mem
+
+// The command and __LINKEDIT sizes must be fixed before hashing page zero.
+MacSignature* = { offset*: usize, size*: usize, pages: usize }
+MachPage* = { | size: usize = 16384 | exponent: usize = 14 }
+mac_signature*: (end: usize) MacSignature
+sign_image*: (out: MutPtr<MachBytes>, mem: SystemAllocator, signature: MacSignature, text_size: usize,
+              header: Slice<u8>, body: Slice<u8>, streams: Slice<u8>) bool

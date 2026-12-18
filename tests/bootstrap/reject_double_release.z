@@ -1,6 +1,6 @@
-{Block} = mem
+{Block, SystemAllocator} = @pkg.local.mem
 
-double_release = (block: Block) () {
+double_release = (block: Block<SystemAllocator>) () {
     block.release();
     block.release()
 }

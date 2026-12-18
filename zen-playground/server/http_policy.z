@@ -1,0 +1,50 @@
+{HttpStatus, HttpField, HttpRequest, HttpParse, parse_http} = @pkg.std.http
+
+stop = (status: usize) Head {
+    Head(status: status, post: false, path_begin: 0, path_end: 0, body: 0, length: 0)
+}
+
+path_is = (head: Head, bytes: Slice<u8>, path: Slice<u8>) bool {
+    field = HttpField(begin: head.path_begin, end: head.path_end);
+    head.status == HttpStatus.ok && field.equals(bytes, path)
+}
+
+local = (bytes: Slice<u8>, host: HttpField, origin: HttpField, port: usize) bool {
+    colon ::= host.begin;
+    while(colon < host.end && bytes[colon] != ':', { colon = colon + 1; });
+    name = HttpField(begin: host.begin, end: colon);
+    !(name.equals(bytes, "127.0.0.1") || name.equals(bytes, "localhost")) ? false
+    service = HttpField(begin: colon + 1, end: host.end);
+    !(service.begin < service.end) || bytes[service.begin] == '0' || !service.number_is(bytes, port) ? false
+    origin.begin == 0 ? true
+    scheme = "http://";
+    prefix = HttpField(begin: origin.begin, end: origin.begin + scheme.len());
+    prefix.end + (host.end - host.begin) != origin.end || !prefix.equals(bytes, scheme) ? false
+    i :: usize = 0;
+    while(prefix.end + i < origin.end, {
+        bytes[prefix.end + i] != bytes[host.begin + i] ? false
+        i = i + 1;
+    });
+    true
+}
+
+check = (bytes: Slice<u8>, port: usize, request: HttpRequest) Head {
+    post = request.method.equals(bytes, "POST");
+    !post && !request.method.equals(bytes, "GET") ? stop(HttpStatus.method_not_allowed)
+    !local(bytes, request.host, request.origin, port) ? stop(HttpStatus.forbidden)
+    post && !request.content_type.media_is(bytes, "application/json") ? stop(HttpStatus.unsupported_media_type)
+    (post && !request.has_length) || (!post && request.length != 0) ? stop(HttpStatus.bad_request)
+    HttpLimit.body < request.length ? stop(HttpStatus.payload_too_large)
+    Head(status: HttpStatus.ok, post: post, path_begin: request.path.begin, path_end: request.path.end,
+         body: request.body, length: request.length)
+}
+
+parse = (bytes: Slice<u8>, port: usize) Head {
+    parse_http(bytes, HttpLimit.header) ?
+        | .Incomplete => stop(HttpStatus.none)
+        | .HeaderTooLarge => stop(HttpStatus.request_header_fields_too_large)
+        | .BadMethod => stop(HttpStatus.method_not_allowed)
+        | .DuplicateAuthority => stop(HttpStatus.forbidden)
+        | .Malformed => stop(HttpStatus.bad_request)
+        | .Complete(request) => check(bytes, port, request)
+}

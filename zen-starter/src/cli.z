@@ -1,7 +1,7 @@
-{ticket, triage_ticket} = starter
+{ticket, triage_ticket} = @pkg.local.starter
 
 write_slice: (fd: usize, bytes: Slice<u8>) bool
-ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
 
 main = () u8 {
     action = triage_ticket(ticket(false, true));

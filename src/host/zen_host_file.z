@@ -1,0 +1,29 @@
+{Span, empty_span} = @pkg.local.syntax
+
+write_slice: (fd: usize, bytes: Slice<u8>) bool
+ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+PathSuffix = { | header = ".zh" | source = ".z" | separator: u8 = 0x2f }
+
+write_output* = (fd: usize, bytes: Slice<u8>) bool { write_slice(fd, bytes) }
+
+has_suffix = (path: Slice<u8>, suffix: Slice<u8>) bool {
+    end = path.len();
+    !(end < suffix.len()) && Span(begin: end - suffix.len(), end: end).matches(path, suffix)
+}
+
+// A path without the implementation suffix has no adjacent header candidate.
+source_stem* = (path: Slice<u8>) usize {
+    path.has_suffix(PathSuffix.source) ? path.len() - PathSuffix.source.len()
+    path.len()
+}
+
+header_suffix* = () Slice<u8> { PathSuffix.header }
+
+interface_name* = (path: Slice<u8>) Span {
+    !path.has_suffix(PathSuffix.header) ? empty_span()
+    end = path.len() - PathSuffix.header.len();
+    start ::= end;
+    while(start != 0 && path[start - 1] != PathSuffix.separator, { start = start - 1; });
+    Span(begin: start, end: end)
+}

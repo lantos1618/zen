@@ -1,11 +1,6 @@
-{append_range} = mem
-
-append_growing_range = (bytes: DynVec<SystemAllocator>, source: Slice<u8>,
-                        begin: usize, count: usize) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
-    bytes.append_range(source, begin, count)
-}
-
-append_growing_bytes = (bytes: DynVec<SystemAllocator>,
-                        source: Slice<u8>) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
-    append_growing_range(bytes, source, 0, source.len())
+write_record_bytes = (bytes: DynVec<SystemAllocator>, index: usize,
+                      source: Slice<u8>) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
+    offset = index * source.len();
+    (offset == bytes.len()) ? bytes.append_owned(source)
+    bytes.overwrite(offset, source)
 }

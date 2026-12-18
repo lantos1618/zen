@@ -1,8 +1,8 @@
 read_file: (fd: usize, buffer: MutSlice<u8>) usize
-ffi.bind(read_file, .Posix, c.symbol("zen_host_file.h", "zen_host_read_file"))
+ffi.bind(read_file, c.symbol("zen_host_file.h", "zen_host_read_file"))
 
 parse_bytes: (source: Slice<u8>, length: usize) u8
-ffi.bind(parse_bytes, .Posix, c.symbol("zen_host_parse.h", "zen_host_parse_bytes"))
+ffi.bind(parse_bytes, c.symbol("zen_host_parse.h", "zen_host_parse_bytes"))
 
 parse_file* = (fd: usize) Res<bool> {
     source ::= Vec<u8, 64>(

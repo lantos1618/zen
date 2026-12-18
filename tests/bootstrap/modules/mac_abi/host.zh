@@ -1,0 +1,12 @@
+Pack* = { a*: u8, b*: u8, c*: u8 }
+Tiny* = { n*: u8 }
+Wide* = { a*: u16, b*: u16, c*: u16, d*: u16, e*: u16 }
+Large* = { x*: usize, y*: usize, z*: usize }
+
+inspect_stack*: (a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize,
+                 x: u8, w: u16, y: u8, p: Pack, k: u8, t: Tiny, q: Wide, l: u8, r: Large, tail: u8) usize
+
+Pair* = { x*: f64, y*: f64 }
+Triple* = { pair*: Pair, z*: f64 }
+Floats* = { a*: f32, b*: f32, c*: f32 }
+permute*: (a: Triple, b: Triple, c: Triple) Triple

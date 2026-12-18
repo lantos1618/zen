@@ -1,7 +1,8 @@
-{CheckedBody} = checked_body
-{CompileError} = diagnostic
-{ImplSource} = impls
-{SignatureTable, CheckedSignature} = signature_table
+{BodyData} = @pkg.local.sema_checked_body
+{CompileError} = @pkg.local.diagnostic
+{BodySource} = @pkg.local.ast_body
+{Span} = @pkg.local.syntax
+{SignatureTable, CheckedSignature} = @pkg.local.signature_table
 
-check_body*: (input: ImplSource, signatures: Ptr<SignatureTable>,
-              signature: CheckedSignature, body: usize) Res<CheckedBody, CompileError>
+check_body*: (input: BodySource, signatures: Ptr<SignatureTable>,
+              signature: CheckedSignature, root: usize, binder: Span) Res<BodyData, CompileError>

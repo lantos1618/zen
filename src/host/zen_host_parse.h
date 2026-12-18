@@ -15,11 +15,12 @@ enum {
 };
 
 enum {
-    ZEN_CST_ROW_BYTES = 12,
+    ZEN_CST_ROW_BYTES = 14,
     ZEN_CST_FIELD_OFFSET = 1,
     ZEN_CST_PARENT_OFFSET = 2,
     ZEN_CST_BEGIN_OFFSET = 4,
     ZEN_CST_END_OFFSET = 8,
+    ZEN_CST_DESCENDANTS_OFFSET = 12,
     ZEN_CST_MAX_BYTES = (UINT16_MAX + 1) * ZEN_CST_ROW_BYTES,
     /* The driver adds this row between independently parsed interfaces. */
     ZEN_CST_INTERFACE_BOUNDARY = 60,
@@ -42,16 +43,14 @@ struct zen_cst_result {
     uint32_t error_end;
 };
 
+/* Copy preorder CST rows. Each row carries a kind and field code, a little-endian
+ * u16 parent row index, two little-endian u32 source offsets, and
+ * a little-endian u16 count of all descendants (zero for a leaf). Extras and
+ * anonymous tokens with no field are skipped except the mutable binding marker.
+ * The result reports bytes written on success or the source span for invalid syntax.
+ */
 struct zen_cst_result zen_host_snapshot_cst_checked(const uint8_t *bytes, size_t capacity, size_t length,
                                                     uint8_t *output, size_t output_capacity);
-
-/* Copy preorder CST rows. Each row carries a kind and field code, a little-endian
- * u16 parent row index, and two little-endian u32 source offsets. Extras and
- * anonymous tokens with no field are skipped except the mutable binding marker.
- * Return bytes written, or zero on failure.
- */
-size_t zen_host_snapshot_cst(const uint8_t *bytes, size_t capacity, size_t length,
-                             uint8_t *output, size_t output_capacity);
 
 #ifdef __cplusplus
 }

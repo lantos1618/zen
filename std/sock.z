@@ -1,0 +1,114 @@
+{SocketConstants, sock_constants} = @pkg.std.sock_native
+{close_fd} = @pkg.std.os
+
+SocketLimits = {
+    | last_port: usize = 65535
+    | timeout_seconds: i32 = 6
+    | default_protocol: i32 = 0
+    | drain_wait_ms: i32 = 1
+    | drain_reads: usize = 32
+    | chunk: usize = 8192
+}
+
+socket: (family: i32, kind: i32, protocol: i32) i32
+listen: (fd: i32, backlog: i32) i32
+shutdown_fd: (fd: i32, how: i32) i32
+ffi.bind(socket, c.symbol("sys/socket.h", "socket"))
+ffi.bind(listen, c.symbol("sys/socket.h", "listen"))
+ffi.bind(shutdown_fd, c.symbol("sys/socket.h", "shutdown"))
+
+release_receive: () ()
+close_on_exec: (fd: i32) bool
+bind_loopback: (fd: i32, port: usize) bool
+bound_port: (fd: i32) usize
+accept_client: (fd: i32) i32
+set_timeout: (fd: i32, seconds: i32) bool
+readable: (fd: i32, timeout_ms: i32) bool
+send_range: (fd: i32, text: Slice<u8>, start: usize, length: usize) usize
+ffi.bind(release_receive, c.symbol("sock.h", "sock_release_receive"))
+ffi.bind(close_on_exec, c.symbol("sock.h", "sock_close_on_exec"))
+ffi.bind(bind_loopback, c.symbol("sock.h", "sock_bind_loopback"))
+ffi.bind(bound_port, c.symbol("sock.h", "sock_bound_port"))
+ffi.bind(accept_client, c.symbol("sock.h", "sock_accept"))
+ffi.bind(set_timeout, c.symbol("sock.h", "sock_timeout"))
+ffi.bind(readable, c.symbol("sock.h", "sock_readable"))
+ffi.bind(send_range, c.symbol("sock.h", "sock_send_range"))
+
+release_receive_unchecked = () () { release_receive() }
+
+adopt = (fd: i32) Socket {
+    (fd < 0 || close_on_exec(fd)) ? Socket(fd: fd)
+    close_fd(fd);
+    Socket(fd: -1)
+}
+
+domain = (constants: SocketConstants, family: AddressFamily) i32 {
+    family ? | .IPv4 => constants.ipv4 | .IPv6 => constants.ipv6
+}
+flags = (constants: SocketConstants, kind: SocketKind) i32 {
+    kind ? | .Stream => constants.stream | .Datagram => constants.datagram
+}
+direction = (constants: SocketConstants, mode: Shutdown) i32 {
+    mode ? | .Read => constants.read | .Write => constants.write | .Both => constants.both
+}
+
+open_socket = (family: AddressFamily, kind: SocketKind) Socket {
+    constants = sock_constants();
+    adopt(socket(domain(constants, family), flags(constants, kind), SocketLimits.default_protocol))
+}
+
+listen_local = (port: usize, backlog: i32) Socket {
+    SocketLimits.last_port < port ? Socket(fd: -1)
+    listener = open_socket(AddressFamily.IPv4(), SocketKind.Stream());
+    listener.fd < 0 ? listener
+    bind_loopback(listener.fd, port) && listen(listener.fd, backlog) == 0 ? listener
+    listener.close();
+    Socket(fd: -1)
+}
+
+Socket.impl(SocketTrait, {
+    port = (self: Socket) usize { bound_port(self.fd) },
+    accept = (self: Socket) Socket {
+        client = adopt(accept_client(self.fd));
+        (client.fd < 0 || set_timeout(client.fd, SocketLimits.timeout_seconds)) ? client
+        client.close();
+        Socket(fd: -1)
+    },
+
+    write = (self: Socket, text: Slice<u8>) bool { self.write_range(text, 0, text.len()) },
+    write_range = (self: Socket, text: Slice<u8>, start: usize, length: usize) bool {
+        (text.len() < start || text.len() - start < length) ? false
+        sent :: usize = 0;
+        while(sent < length, {
+            count = send_range(self.fd, text, start + sent, length - sent);
+            count == 0 ? false
+            sent = sent + count;
+        });
+        true
+    },
+
+    shutdown = (self: Socket, mode: Shutdown) bool {
+        shutdown_fd(self.fd, direction(sock_constants(), mode)) == 0
+    },
+
+    // Send FIN first. A peer may still be sending a rejected request.
+    finish = (self: Socket) () {
+        !self.shutdown(Shutdown.Write()) ? self.close()
+        drain(self.fd);
+        self.close()
+    },
+
+    close = (self: Socket) () { close_fd(self.fd); () }
+})
+
+drain = (fd: i32) () {
+    // Allow bytes in flight to arrive. Bound the number of waits even if the
+    // peer keeps sending one byte at a time.
+    reads :: usize = 0;
+    while(reads < SocketLimits.drain_reads && readable(fd, SocketLimits.drain_wait_ms), {
+        sock_receive(fd, SocketLimits.chunk, false).len() == 0 ? ()
+        release_receive();
+        reads = reads + 1;
+    });
+    ()
+}

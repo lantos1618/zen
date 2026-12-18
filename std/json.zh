@@ -1,0 +1,114 @@
+{append_text} = @pkg.std.io
+{is_valid_utf8} = @pkg.std.bytes
+{DynVec, AllocatorTrait} = @pkg.std.mem
+
+// This cursor reads JSON strings and punctuation from a borrowed byte range.
+// The caller handles structure, numbers and literals. Stop after a failed string().
+JsonPosition* = { index: usize }
+JsonReader* = {
+    data: Slice<u8>, pos:: JsonPosition, end: usize,
+}
+
+// None means the requested input range is invalid. The cursor allocates nothing.
+json_reader*: (data: Slice<u8>, begin: usize, count: usize) Res<JsonReader>
+
+JsonReaderTrait*<T> = {
+    next: (self: MutPtr<T>) u8,
+    skip_space: (self: MutPtr<T>) (),
+    take: (self: MutPtr<T>, c: u8) bool,
+    escaped_codepoint: (self: MutPtr<T>) Res<usize>,
+    done: (self: MutPtr<T>) bool
+}
+
+JsonReader.impl(JsonReaderTrait, {
+    // next returns zero at end of input. done skips trailing whitespace.
+    next*: (self: MutPtr<JsonReader>) u8,
+    skip_space*: (self: MutPtr<JsonReader>) (),
+    // Consume one punctuation byte after optional whitespace.
+    take*: (self: MutPtr<JsonReader>, c: u8) bool,
+    // Consume the bytes after a backslash, including a UTF-16 pair if present.
+    escaped_codepoint*: (self: MutPtr<JsonReader>) Res<usize>,
+    done*: (self: MutPtr<JsonReader>) bool
+})
+
+json_low_byte*: (value: usize) u8
+json_plain_end*: (text: Slice<u8>, begin: usize, end: usize) usize
+
+restore_byte = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, next: DynVec<A>, ok: bool) bool {
+    out.replace(next).release();
+    ok
+}
+
+byte = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, value: usize) bool {
+    out.take_buffer().push(json_low_byte(value)) ?
+        | .Ok(next) => out.restore_byte(next, true)
+        | .Err(failure) => out.restore_byte(failure.recover(), false)
+}
+
+tail = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, value: usize) bool { out.byte(0x80 | (value & 63)) }
+
+utf8 = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, code: usize) bool {
+    code < 0x80 ? out.byte(code)
+    high = code / 64;
+    code < 0x800 ? out.byte(0xc0 | high) && out.tail(code)
+    code < 0x10000 ? out.byte(0xe0 | (high / 64)) && out.tail(high) && out.tail(code)
+    out.byte(0xf0 | (high / 4096)) && out.tail(high / 64) && out.tail(high) && out.tail(code)
+}
+
+decode_escape = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, reader: MutPtr<JsonReader>) bool {
+    reader.escaped_codepoint() ? .Some(code) => out.utf8(code)
+    false
+}
+
+decode = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, reader: MutPtr<JsonReader>) bool {
+    while(reader.pos.index < reader.end, {
+        begin = reader.pos.index;
+        end = json_plain_end(reader.data, begin, reader.end);
+        reader.pos.replace(JsonPosition(index: end));
+        !out.append_range_into(reader.data, begin, end - begin) ? false
+        c = reader.next();
+        c == '"' ? true
+        c != '\\' ? false
+        !out.decode_escape(reader) ? false
+    });
+    false
+}
+
+// After the opening quote, clear and reuse the caller's buffer. Success
+// guarantees valid UTF-8. The caller retains the buffer even on failure.
+string* = <A: AllocatorTrait>(self: MutPtr<JsonReader>, out: MutPtr<DynVec<A>>) bool {
+    !self.take('"') ? false
+    buffer ::= out.take_buffer().truncate_bytes(0);
+    ok = buffer.decode(self) && is_valid_utf8(buffer.slice());
+    out.replace(buffer).release();
+    ok
+}
+
+digit = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, n: usize) bool {
+    out.append_range_into("0123456789abcdef", n, 1)
+}
+
+escape_byte = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, c: u8) bool {
+    c == '"' ? out.append_text("\\\"")
+    c == '\\' ? out.append_text("\\\\")
+    c == '\n' ? out.append_text("\\n")
+    c == '\r' ? out.append_text("\\r")
+    c == '\t' ? out.append_text("\\t")
+    out.append_text("\\u00") && out.digit(c.as_usize() / 16) && out.digit(c.as_usize() % 16)
+}
+
+// Append one JSON string. Input must be UTF-8. The caller retains the output
+// buffer, which may contain a partial string if allocation fails.
+quoted* = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, text: Slice<u8>) bool {
+    quote = "\"";
+    !out.append_text(quote) ? false
+    i :: usize = 0;
+    while(i < text.len(), {
+        start = i;
+        i = json_plain_end(text, start, text.len());
+        !out.append_range_into(text, start, i - start) ? false
+        i < text.len() && !out.escape_byte(text[i]) ? false
+        i = i + 1;
+    });
+    out.append_text(quote)
+}

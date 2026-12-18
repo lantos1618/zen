@@ -1,0 +1,965 @@
+{Span, empty_span, parse_literal, ascii_letter, ascii_digit} = @pkg.local.syntax
+{TypeCode, TypeId} = @pkg.local.primitives
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{CBinding} = @pkg.local.signature_table
+{Records, records} = @pkg.local.storage
+{DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
+
+Clang = {
+    | quote: u8 = 0x27
+    | newline: u8 = 10
+    | function = "FunctionDecl"
+    | field = "FieldDecl"
+    | record = "RecordDecl"
+    | definition = "definition"
+    | tag = "struct"
+    | union = "union"
+    | enum_tag = "enum"
+    | constant = "const"
+    | const_slot = "*const"
+    | string = "const char *"
+    | probe = "__zen_import_"
+    | callback = "(*)("
+}
+
+CType = {
+    | unit = "void"
+    | character = "char"
+    | boolean = "bool"
+    | byte = "unsigned char"
+    | signed_byte = "signed char"
+    | short = "short"
+    | unsigned_short = "unsigned short"
+    | integer = "int"
+    | unsigned_int = "unsigned int"
+    | long = "long"
+    | unsigned_long = "unsigned long"
+    | long_long = "long long"
+    | unsigned_long_long = "unsigned long long"
+}
+
+Binding = {
+    | marker = "!"
+    | max_size: usize = 65536
+    | zero = "zero"
+    | zero_decl = "_zero*: () "
+    | zero_body = "_zero = () "
+    | open = " { "
+    | part = "part"
+    | zero_value = ": 0"
+    | under = "_"
+    | from = "_from_"
+    | setter = "from_"
+    | array = "_Array"
+    | nested = "_Record"
+    | param = "(arg0: "
+    | forward = "(arg0)"
+    | bind = "ffi.bind("
+    | adapter = ", ."
+    | cell = "C_"
+    | pointer = "C_Ptr_"
+    | const_pointer = "C_ConstPtr_"
+    | record = "* = { "
+    | record_end = " }\n"
+    | read = "Ptr<"
+    | write = "MutPtr<"
+    | close_type = ">"
+    | string = "Slice<u8>"
+    | arg = "arg"
+    | native = "native_"
+    | public = "*: "
+    | start = "ffi.bind(native_"
+    | symbol = ", c.symbol(\""
+    | separator = "\", \""
+    | end = "\"))\n\n"
+    | body = " { native_"
+    | close = " }\n\n"
+    | unit = "()"
+}
+
+// Use the compiler's scalar table for fixed-width typedefs, floats and bool.
+// The driver checks the host data model before using C's integer spellings.
+scalar_code = (source: Slice<u8>, name: Span) usize {
+    id ::= TypeCode.byte;
+    while(id < TypeCode.slice, {
+        name.matches(source, TypeId(index: id).scalar_c_type()) ? id
+        id = id + 1;
+    });
+    name.matches(source, CType.boolean) ? TypeCode.bool
+    name.matches(source, CType.byte) ? TypeCode.byte
+    name.matches(source, CType.signed_byte) ? TypeCode.i8
+    name.matches(source, CType.short) ? TypeCode.i16
+    name.matches(source, CType.unsigned_short) ? TypeCode.word
+    name.matches(source, CType.integer) ? TypeCode.i32
+    name.matches(source, CType.unsigned_int) ? TypeCode.u32
+    name.matches(source, CType.long) ? TypeCode.isize
+    name.matches(source, CType.unsigned_long) ? TypeCode.usize
+    name.matches(source, CType.long_long) ? TypeCode.i64
+    name.matches(source, CType.unsigned_long_long) ? TypeCode.u64
+    0
+}
+
+until = (source: Slice<u8>, start: usize, end: usize, delimiter: u8) usize {
+    at ::= start;
+    while(at < end && source[at] != delimiter, { at = at + 1; });
+    at
+}
+
+word_before = (text: Slice<u8>, stop: usize) Span {
+    end ::= stop;
+    while(end != 0 && text[end - 1] == ' ', { end = end - 1; });
+    begin ::= end;
+    while(begin != 0 && text[begin - 1] != ' ' && text[begin - 1] != Clang.newline, { begin = begin - 1; });
+    Span(begin: begin, end: end)
+}
+
+first_word = (text: Slice<u8>, span: Span) Span {
+    Span(begin: span.begin, end: until(text, span.begin, span.end, ' '))
+}
+
+identifier = (text: Slice<u8>, name: Span) bool {
+    at ::= name.begin;
+    while(at < name.end, {
+        c = text[at];
+        !(ascii_letter(c) || c == '_' || (at != name.begin && ascii_digit(c))) ? false
+        at = at + 1;
+    });
+    name.begin < name.end
+}
+
+// Each row retains both spellings. Prefer the declared type for size_t and
+// fixed-width integers, and the canonical spelling for SDK typedefs.
+Kind = {
+    | function: u8 = 1
+    | alias: u8 = 2
+    | field: u8 = 3
+    | record: u8 = 4
+    | union: u8 = 5
+    | forward: u8 = 6
+    | layout: u8 = 7
+}
+Decl = { kind: u8, depth: usize, name: Span, spelling: Span, canonical: Span }
+
+read_decl = (text: Slice<u8>, start: usize, end: usize) Decl {
+    at ::= start;
+    while(at < end && text[at] == '+', { at = at + 1; });
+    depth = at - start;
+    tag = first_word(text, Span(begin: at, end: end));
+    tag.matches(text, Clang.record) ? read_record(text, end, depth)
+    tag.matches(text, Clang.union) ? read_layout(text, tag.end + 1, end)
+    data = tag.matches(text, Clang.field) ? | true => Kind.field | false => Kind.alias;
+    kind = tag.matches(text, Clang.function) ? | true => Kind.function | false => data;
+    quote = until(text, start, end, Clang.quote);
+    name = word_before(text, quote);
+    begin = quote + 1;
+    close = until(text, begin, end, Clang.quote);
+    spelling = close < end ? | true => Span(begin: begin, end: close) | false => empty_span();
+    dual = close + 2 < end && text[close + 1] == ':' && text[close + 2] == Clang.quote;
+    canonical = dual ?
+        | true => Span(begin: close + 3, end: until(text, close + 3, end, Clang.quote))
+        | false => spelling;
+    Decl(kind: kind, depth: depth, name: name, spelling: spelling, canonical: canonical)
+}
+
+read_layout = (text: Slice<u8>, start: usize, end: usize) Decl {
+    name = first_word(text, Span(begin: start, end: end));
+    size = until(text, name.end, end, '=') + 1;
+    align = until(text, size, end, '=') + 1;
+    width = Span(begin: size, end: until(text, size, end, ','));
+    alignment = Span(begin: align, end: until(text, align, end, ']'));
+    Decl(kind: Kind.layout, depth: 0, name: name, spelling: width, canonical: alignment)
+}
+
+read_record = (text: Slice<u8>, end: usize, depth: usize) Decl {
+    last = word_before(text, end);
+    defined = last.matches(text, Clang.definition);
+    word = defined ? | true => word_before(text, last.begin) | false => last;
+    unnamed = word.matches(text, Clang.tag) || word.matches(text, Clang.union);
+    name = unnamed ? | true => empty_span() | false => word;
+    tag = unnamed ? | true => word | false => word_before(text, word.begin);
+    data = tag.matches(text, Clang.union) ? | true => Kind.union | false => Kind.record;
+    kind = defined ? | true => data | false => Kind.forward;
+    Decl(kind: kind, depth: depth, name: name, spelling: tag, canonical: tag)
+}
+
+load = (rows: MutPtr<Records<Decl>>, text: Slice<u8>) bool {
+    at :: usize = 0;
+    while(at < text.len(), {
+        end = until(text, at, text.len(), Clang.newline);
+        !rows.push_mut(read_decl(text, at, end)) ? false
+        at = end + 1;
+    });
+    true
+}
+
+is_defined = (row: Decl) bool { row.kind == Kind.record || row.kind == Kind.union }
+is_field = (row: Decl) bool { row.kind == Kind.field }
+is_function = (row: Decl) bool { row.kind == Kind.function }
+is_alias = (row: Decl) bool { row.kind == Kind.alias }
+is_forward = (row: Decl) bool { row.kind == Kind.forward }
+is_union = (row: Decl) bool { row.kind == Kind.union }
+
+matches_probe = (text: Slice<u8>, name: Span, selected: Slice<u8>, key: Span) bool {
+    split = name.begin + Clang.probe.len();
+    split < name.end && Span(begin: name.begin, end: split).matches(text, Clang.probe) &&
+        Span(begin: split, end: name.end).same_name_in(text, selected, key)
+}
+
+locate = (rows: Ptr<Records<Decl>>, text: Slice<u8>, selected: Slice<u8>, key: Span, function: bool) usize {
+    i ::= rows.len();
+    while(i != 0, {
+        i = i - 1;
+        row = rows.at(i);
+        eligible = function ? | true => is_function(row) | false => is_alias(row);
+        eligible && (row.name.same_name_in(text, selected, key) || (function && matches_probe(text, row.name, selected, key))) ? i
+    });
+    rows.len()
+}
+
+// A typedef can name an anonymous struct. Clang places the typedef directly
+// after its record fields. Named tags may be defined after the typedef.
+record_index = (rows: Ptr<Records<Decl>>, text: Slice<u8>, name: Span, alias: usize) usize {
+    i ::= rows.len();
+    after ::= i;
+    forward ::= i;
+    while(i != 0, {
+        i = i - 1;
+        row = rows.at(i);
+        tagged = row.name.same_name(text, name);
+        anonymous = alias < rows.len() && after == alias && row.depth == 0 && row.name.end == 0;
+        (tagged || anonymous) && is_defined(row) ? i
+        forward = tagged && is_forward(row) ? | true => i | false => forward;
+        after = row.depth != 0 ? | true => after | false => i;
+    });
+    forward
+}
+
+// Cells hold one borrowed scalar. Handles remain distinct nominal values and
+// never claim ownership of opaque pointers returned by the library.
+Record = { name: Span, row: usize, cell: usize, tag: usize }
+// T ** borrows a handle to T. Concrete records keep their value type, and
+// const T * has a distinct handle so its qualifier survives the C ABI check.
+Pointer = {
+    | callback: usize = 2
+    | name: usize = 3
+    | tag: usize = 4
+    | const_name: usize = 5
+    | const_tag: usize = 6
+    // Plain C char is distinct from both signed char and unsigned char.
+    | plain_char: usize = 255
+}
+
+is_indirect = (item: Record) bool { !(item.tag < Pointer.name) }
+is_const_pointer = (item: Record) bool { !(item.tag < Pointer.const_name) }
+
+pointer_record = (item: Record, constant: bool) Record {
+    base = constant ? | true => Pointer.const_name | false => Pointer.name;
+    Record(name: item.name, row: item.row, cell: item.cell, tag: base + item.tag)
+}
+
+Required = {
+    types:: Records<Record>,
+    add = (self: MutPtr<Required>, text: Slice<u8>, item: Record) bool {
+        i :: usize = 0;
+        while(i < self.types.len(), {
+            prev = self.types.at(i);
+            same = is_indirect(item) == is_indirect(prev) && is_const_pointer(item) == is_const_pointer(prev);
+            same && item.cell != 0 && item.cell == prev.cell ? true
+            same && item.cell == 0 && prev.cell == 0 && item.name.same_name(text, prev.name) ?
+                item.row == prev.row
+            i = i + 1;
+        });
+        self.types.push_mut(item)
+    },
+
+    // Different spellings, such as int and int32_t, can yield one signature.
+    add_callback = (self: MutPtr<Required>, rows: Ptr<Records<Decl>>, text: Slice<u8>, spelling: Span,
+                    names: Slice<u8>, key: Span) bool {
+        i :: usize = 0;
+        while(i < self.types.len(), {
+            prev = self.types.at(i);
+            prev.tag == Pointer.callback && matches_callback(rows, text, prev.name, names, key) ? true
+            i = i + 1;
+        });
+        self.types.push_mut(Record(name: spelling, row: 0, cell: 0, tag: Pointer.callback))
+    },
+}
+
+cell_name = (out: CompilerTextBuffer, code: usize) CompilerTextBuffer {
+    out.append_text(Binding.cell).append_text(TypeId(index: code).scalar_name())
+}
+
+pointee_name = (out: CompilerTextBuffer, text: Slice<u8>, item: Record, native: bool) CompilerTextBuffer {
+    item.cell == 0 ? out.append_span(text, item.name)
+    item.cell == TypeCode.unit ? out.append_text(CType.unit)
+    item.cell == Pointer.plain_char ? out.append_text(CType.character)
+    scalar = TypeId(index: item.cell);
+    out.append_choice(native, scalar.scalar_c_type(), scalar.scalar_name())
+}
+
+record_name = (out: CompilerTextBuffer, text: Slice<u8>, item: Record) CompilerTextBuffer {
+    is_indirect(item) ? pointee_name(out.append_choice(is_const_pointer(item), Binding.const_pointer, Binding.pointer), text, item, false)
+    item.cell != 0 ? cell_name(out, item.cell)
+    out.append_span(text, item.name)
+}
+
+borrow = (out: CompilerTextBuffer, text: Slice<u8>, item: Record, shared: bool) CompilerTextBuffer {
+    start = out.append_choice(shared, Binding.read, Binding.write);
+    record_name(start, text, item).append_text(Binding.close_type)
+}
+
+scalar = (text: Slice<u8>, row: Decl) usize {
+    code = scalar_code(text, row.spelling);
+    code != 0 ? code
+    scalar_code(text, row.canonical)
+}
+
+// Clang spells a complete function pointer as R (*)(A, B). Unspecified,
+// variadic and nested callback signatures require a different ABI.
+is_callback = (text: Slice<u8>, spelling: Span) bool {
+    start = until(text, spelling.begin, spelling.end, '(');
+    args = start + Clang.callback.len();
+    !(spelling.begin < start && args + 1 < spelling.end && text[spelling.end - 1] == ')') ? false
+    !Span(begin: start, end: args).matches(text, Clang.callback) ? false
+    until(text, args, spelling.end, '.') == spelling.end && until(text, args, spelling.end, '(') == spelling.end
+}
+
+callback_scalar = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>, spelling: Span) CompilerTextBuffer {
+    spelling.matches(text, CType.unit) ? out.append_text(CType.unit)
+    direct = scalar_code(text, spelling);
+    alias = direct == 0 ? | true => locate(rows, text, text, spelling, false) | false => rows.len();
+    code = alias == rows.len() ? | true => direct | false => scalar(text, rows.at(alias));
+    code == 0 ? out.fail()
+    out.append_text(TypeId(index: code).scalar_name())
+}
+
+// An inline pointer lacks a typedef. Its stable name includes the result
+// and every parameter so two signatures cannot share a Zen handle.
+callback_name = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>, spelling: Span) CompilerTextBuffer {
+    start = until(text, spelling.begin, spelling.end, '(');
+    result = Span(begin: spelling.begin, end: start - 1);
+    name ::= callback_scalar(out.append_text(CBinding.inline_callback), rows, text, result);
+    at ::= start + Clang.callback.len();
+    end = spelling.end - 1;
+    while(at < end && !name.failed, {
+        next = until(text, at, end, ',');
+        name = callback_scalar(name.append_text(Binding.under), rows, text, Span(begin: at, end: next));
+        at = next + 1;
+        while(at < end && text[at] == ' ', { at = at + 1; });
+    });
+    name
+}
+
+matches_callback = (rows: Ptr<Records<Decl>>, text: Slice<u8>, spelling: Span, names: Slice<u8>, key: Span) bool {
+    name = callback_name(compiler_text_buffer(system_allocator()), rows, text, spelling);
+    valid = !name.failed;
+    bytes = name.into_bytes();
+    matches = valid && key.matches(names, bytes.slice());
+    bytes.release();
+    matches
+}
+
+inline_callback = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>,
+                   required: MutPtr<Required>, spelling: Span) CompilerTextBuffer {
+    name = callback_name(compiler_text_buffer(system_allocator()), rows, text, spelling);
+    valid = !name.failed;
+    bytes = name.into_bytes();
+    result = inline_handle(out, rows, text, required, spelling, bytes.slice(), valid);
+    bytes.release();
+    result
+}
+
+inline_handle = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>, required: MutPtr<Required>,
+                 spelling: Span, key: Slice<u8>, valid: bool) CompilerTextBuffer {
+    (!valid || !required.add_callback(rows, text, spelling, key, Span(begin: 0, end: key.len()))) ? out.fail()
+    out.uses(Imported.adapter).append_text(key)
+}
+
+TypeUse = { result: bool, pointer: bool, shared: bool, indirect: bool, readonly: bool }
+Imported = { | adapter: usize = 1 }
+
+write_type = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>,
+              required: MutPtr<Required>, spelling: Span, result: bool) CompilerTextBuffer {
+    !(spelling.begin < spelling.end) ? out.fail()
+    result && spelling.matches(text, CType.unit) ? out.append_text(Binding.unit)
+    !result && spelling.matches(text, Clang.string) ? out.uses(Imported.adapter).append_text(Binding.string)
+    !result && is_callback(text, spelling) ? inline_callback(out, rows, text, required, spelling)
+    pointer = text[spelling.end - 1] == '*';
+    shared = first_word(text, spelling).matches(text, Clang.constant);
+    begin = spelling.begin + shared.as_usize() * (Clang.constant.len() + 1);
+    end ::= spelling.end - pointer.as_usize();
+    while(begin < end && text[end - 1] == ' ', { end = end - 1; });
+    !(begin < end) ? out.fail()
+    readonly = pointer && begin + Clang.const_slot.len() < end &&
+        Span(begin: end - Clang.const_slot.len(), end: end).matches(text, Clang.const_slot);
+    indirect = pointer && (readonly || text[end - 1] == '*');
+    indirect && result ? out.fail()
+    width = readonly ? | true => Clang.const_slot.len() | false => indirect.as_usize();
+    end = end - width;
+    while(begin < end && text[end - 1] == ' ', { end = end - 1; });
+    (!(begin < end) || text[end - 1] == '*') ? out.fail()
+    name = Span(begin: begin, end: end);
+    direct = scalar_code(text, name);
+    alias = direct == 0 ? | true => locate(rows, text, text, name, false) | false => rows.len();
+    code = alias < rows.len() ? | true => scalar(text, rows.at(alias)) | false => direct;
+    code != 0 && !pointer ? out.append_text(TypeId(index: code).scalar_name())
+    usage = TypeUse(result: result, pointer: pointer, shared: shared, indirect: indirect, readonly: readonly);
+    typed = out.uses(Imported.adapter);
+    !pointer && alias < rows.len() && is_callback(text, rows.at(alias).canonical) ?
+        add_field_record(typed, text, required, Record(name: name, row: alias, cell: 0, tag: 0))
+    indirect && name.matches(text, CType.unit) ? write_cell(typed, required, text, TypeCode.unit, usage)
+    indirect && name.matches(text, CType.character) ? write_cell(typed, required, text, Pointer.plain_char, usage)
+    code != 0 ? write_cell(typed, required, text, code, usage)
+    lookup_record(rows, text, name, alias) ? .Some(item) => write_record_value(typed, rows.at(item.row), text, required, item, usage)
+    typed.fail()
+}
+
+write_cell = (out: CompilerTextBuffer, required: MutPtr<Required>, text: Slice<u8>, code: usize,
+              usage: TypeUse) CompilerTextBuffer {
+    usage.result ? out.fail()
+    item = Record(name: empty_span(), row: 0, cell: code, tag: 0);
+    usage.indirect ? write_slot(out, required, text, item, usage)
+    !required.add(text, item) ? out.fail()
+    borrow(out, text, item, usage.shared)
+}
+
+write_slot = (out: CompilerTextBuffer, required: MutPtr<Required>, text: Slice<u8>, item: Record, usage: TypeUse) CompilerTextBuffer {
+    handle = pointer_record(item, usage.shared);
+    !required.add(text, handle) ? out.fail()
+    borrow(out, text, handle, usage.readonly)
+}
+
+lookup_record = (rows: Ptr<Records<Decl>>, text: Slice<u8>, name: Span, alias: usize) Res<Record> {
+    tag = alias == rows.len();
+    actual = tag ? | true => name | false => rows.at(alias).spelling;
+    prefix = first_word(text, actual);
+    !(prefix.matches(text, Clang.tag) || prefix.matches(text, Clang.union)) ? Res.None()
+    key = Span(begin: prefix.end + 1, end: actual.end);
+    !identifier(text, key) ? Res.None()
+    index = record_index(rows, text, key, alias);
+    index == rows.len() ? Res.None()
+    id = tag ? | true => key | false => name;
+    Res.Some(Record(name: id, row: index, cell: 0, tag: tag.as_usize()))
+}
+
+write_record_value = (out: CompilerTextBuffer, row: Decl, text: Slice<u8>, required: MutPtr<Required>,
+                      item: Record, usage: TypeUse) CompilerTextBuffer {
+    opaque = is_forward(row);
+    usage.indirect && (!opaque || usage.shared) ? write_slot(out, required, text, item, usage)
+    (opaque && (!usage.pointer || usage.shared)) ? out.fail()
+    (!opaque && usage.pointer && usage.result) ? out.fail()
+    !required.add(text, item) ? out.fail()
+    usage.indirect ? borrow(out, text, item, usage.readonly)
+    (!usage.pointer || opaque) ? record_name(out, text, item)
+    borrow(out, text, item, usage.shared)
+}
+
+// Function-pointer parameters can contain their own comma-separated lists.
+next_parameter = (text: Slice<u8>, start: usize, end: usize) usize {
+    depth :: usize = 0;
+    at ::= start;
+    while(at < end, {
+        c = text[at];
+        (depth == 0 && c == ',') ? at
+        // A nested result declarator can close before the final parenthesis.
+        // It is unsupported, but scanning other functions must remain safe.
+        (depth == 0 && c == ')') ? end
+        depth = depth + (c == '(').as_usize() - (c == ')').as_usize();
+        at = at + 1;
+    });
+    at
+}
+
+// A pointer result is spelled "T *(...)" with no space before the opening
+// parenthesis. Reject unspecified parameter lists.
+Prototype = {
+    text: Slice<u8>, signature: Span, open: usize, end: usize,
+
+    format = (self: Prototype, rows: Ptr<Records<Decl>>, required: MutPtr<Required>, typed: bool) CompilerTextBuffer {
+        text = self.text;
+        args ::= compiler_text_buffer(system_allocator()).open_paren();
+        (self.open == self.signature.begin || !(self.open + 1 < self.end) || text[self.end] != ')') ? args.fail()
+        at ::= self.open + 1;
+        index :: usize = 0;
+        at = Span(begin: at, end: self.end).matches(text, CType.unit) ? | true => self.end | false => at;
+        while(at < self.end, {
+            next = next_parameter(text, at, self.end);
+            args = args.comma(index).append_number(Binding.arg, index);
+            args = typed ?
+                | true => write_type(args.colon_space(), rows, text, required, Span(begin: at, end: next), false)
+                | false => args;
+            args.failed ? args
+            index = index + 1;
+            at = next + 1;
+            while(at < self.end && text[at] == ' ', { at = at + 1; });
+        });
+        !typed ? args.close_paren()
+        stop = self.open - (text[self.open - 1] == ' ').as_usize();
+        result = Span(begin: self.signature.begin, end: stop);
+        write_type(args.close_paren().space(), rows, text, required, result, true)
+    },
+}
+
+Request = { header: Slice<u8>, names: Slice<u8>, text: Slice<u8>, public: bool }
+
+function_text = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, required: MutPtr<Required>,
+                 name: Span, decl: Decl) CompilerTextBuffer {
+    sig = decl.canonical;
+    (sig.end == 0) ? out.fail()
+    proto = Prototype(text: req.text, signature: sig, open: until(req.text, sig.begin, sig.end, '('), end: sig.end - 1);
+    typed = proto.format(rows, required, true);
+    typed.failed ? out.append_writer(typed)
+    req.public ? out.append_span(req.names, name).append_text(Binding.public).append_writer(typed).newline()
+    imported = typed.requirements != 0;
+    signature = typed.into_bytes();
+    body = wrapper(out, req, name, imported, signature.slice());
+    signature.release();
+    body.append_writer(proto.format(rows, required, false)).append_text(Binding.close)
+}
+
+wrapper = (out: CompilerTextBuffer, req: Request, name: Span, imported: bool, spelling: Slice<u8>) CompilerTextBuffer {
+    native = out.append_text(Binding.native).append_span(req.names, name).colon_space().append_text(spelling).newline();
+    binding = native.append_text(Binding.start).append_span(req.names, name)
+        .append_if(Binding.adapter, imported).append_if(CBinding.function, imported).append_text(Binding.symbol)
+        .append_text(req.header).append_text(Binding.separator).append_span(req.names, name).append_text(Binding.end);
+    binding.append_span(req.names, name).assignment().append_text(spelling)
+        .append_text(Binding.body).append_span(req.names, name)
+}
+
+adapter_name = (rows: Ptr<Records<Decl>>, item: Record) Slice<u8> {
+    item.tag == Pointer.name ? CBinding.opaque
+    item.tag == Pointer.tag ? CBinding.opaque_tag
+    item.tag == Pointer.const_name ? CBinding.const_opaque
+    item.tag == Pointer.const_tag ? CBinding.const_opaque_tag
+    item.cell != 0 ? CBinding.cell
+    row = rows.at(item.row);
+    (item.tag == Pointer.callback || is_alias(row)) ? CBinding.callback_type
+    is_union(row) && item.tag != 0 ? CBinding.union_tag
+    is_union(row) ? CBinding.union
+    is_forward(row) && item.tag != 0 ? CBinding.opaque_tag
+    is_forward(row) ? CBinding.opaque
+    item.tag != 0 ? CBinding.tag
+    CBinding.record
+}
+
+binding_name = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record) CompilerTextBuffer {
+    item.tag == Pointer.callback ? callback_name(out, rows, req.text, item.name)
+    record_name(out, req.text, item)
+}
+
+bind_type = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record) CompilerTextBuffer {
+    prefix = binding_name(out.append_text(Binding.bind), req, rows, item).append_text(Binding.adapter)
+        .append_text(adapter_name(rows, item)).append_text(Binding.symbol).append_text(req.header)
+        .append_text(Binding.separator);
+    is_indirect(item) ? pointee_name(prefix, req.text, item, true).append_text(Binding.end)
+    binding_name(prefix, req, rows, item).append_text(Binding.end)
+}
+
+// A union owns one aligned block. Each accessor transfers its selected
+// member through a typed C local, never through an aliased Zen pointer.
+layout_index = (rows: Ptr<Records<Decl>>, text: Slice<u8>, item: Record) usize {
+    name = rows.at(item.row).name;
+    anonymous :: usize = 0;
+    i :: usize = 0;
+    while(name.end == 0 && i < item.row, {
+        row = rows.at(i);
+        anonymous = anonymous + (is_union(row) && row.depth == 0 && row.name.end == 0).as_usize();
+        i = i + 1;
+    });
+    i = 0;
+    while(i < rows.len() && rows.at(i).kind == Kind.layout, {
+        layout = rows.at(i);
+        layout.name.same_name(text, name) ? i
+        unnamed = name.end == 0 && text[layout.name.begin] == '(';
+        unnamed && anonymous == 0 ? i
+        anonymous = anonymous - unnamed.as_usize();
+        i = i + 1;
+    });
+    rows.len()
+}
+
+number = (text: Slice<u8>, digits: Span) usize {
+    parse_literal(text, digits, Binding.max_size) ? .Some(n) => n
+    0
+}
+
+word_type = (align: usize) usize {
+    align == 1 ? TypeCode.byte
+    align == 2 ? TypeCode.word
+    align == 4 ? TypeCode.u32
+    align == 8 ? TypeCode.u64
+    0
+}
+
+sequence = (out: CompilerTextBuffer, count: usize, code: usize, init: bool) CompilerTextBuffer {
+    fields ::= out;
+    i :: usize = 0;
+    while(i < count, {
+        name = fields.comma(i).append_number(Binding.part, i);
+        fields = init ? | true => name.append_text(Binding.zero_value)
+            | false => name.append_text(Binding.public).append_text(TypeId(index: code).scalar_name());
+        i = i + 1;
+    });
+    fields
+}
+
+union_storage = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record) CompilerTextBuffer {
+    index = layout_index(rows, req.text, item);
+    index == rows.len() ? out.fail()
+    layout = rows.at(index);
+    size = number(req.text, layout.spelling);
+    align = number(req.text, layout.canonical);
+    code = word_type(align);
+    (code == 0 || size == 0 || size % align != 0) ? out.fail()
+    count = size / align;
+    name = item.name;
+    req.public ? (sequence(out.append_span(req.text, name).append_text(Binding.record), count, code, false)
+        .append_text(Binding.record_end).append_span(req.text, name).append_text(Binding.zero_decl)
+        .append_span(req.text, name).newline())
+    start = bind_type(out, req, rows, item).append_span(req.text, name).append_text(Binding.zero_body)
+        .append_span(req.text, name).append_text(Binding.open).append_span(req.text, name).open_paren();
+    sequence(start, count, code, true).close_paren().append_text(Binding.close)
+}
+
+array_name = (out: CompilerTextBuffer, text: Slice<u8>, name: Span, field: Span) CompilerTextBuffer {
+    out.append_span(text, name).append_text(Binding.under).append_span(text, field).append_text(Binding.array)
+}
+
+is_array = (text: Slice<u8>, field: Decl) bool {
+    field.spelling.end != 0 && text[field.spelling.end - 1] == ']'
+}
+
+array_decl = (out: CompilerTextBuffer, text: Slice<u8>, rows: Ptr<Records<Decl>>, name: Span, field: Decl) CompilerTextBuffer {
+    ty = field.spelling;
+    open = until(text, ty.begin, ty.end, '[');
+    !(open + 1 < ty.end) ? out.fail()
+    count = number(text, Span(begin: open + 1, end: ty.end - 1));
+    element = Span(begin: ty.begin, end: open);
+    alias = locate(rows, text, text, element, false);
+    direct = element.matches(text, CType.character) ? | true => TypeCode.byte | false => scalar_code(text, element);
+    code = alias == rows.len() ? | true => direct | false => scalar(text, rows.at(alias));
+    (code == 0 || count == 0) ? out.fail()
+    start = array_name(out, text, name, field.name).append_text(Binding.record);
+    sequence(start, count, code, false).append_text(Binding.record_end)
+}
+
+add_field_record = (out: CompilerTextBuffer, text: Slice<u8>, required: MutPtr<Required>, item: Record) CompilerTextBuffer {
+    !required.add(text, item) ? out.fail()
+    record_name(out, text, item)
+}
+
+field_type = (out: CompilerTextBuffer, text: Slice<u8>, rows: Ptr<Records<Decl>>, required: MutPtr<Required>,
+              name: Span, field: Decl) CompilerTextBuffer {
+    ty = field.spelling;
+    (ty.end == 0 || !identifier(text, field.name)) ? out.fail()
+    is_array(text, field) ? array_name(out, text, name, field.name)
+    code = scalar(text, field);
+    code != 0 ? out.append_text(TypeId(index: code).scalar_name())
+    ty.matches(text, CType.character) ? out.append_text(TypeId(index: TypeCode.byte).scalar_name())
+    first_word(text, field.canonical).matches(text, Clang.enum_tag) ? out.append_text(TypeId(index: TypeCode.i32).scalar_name())
+    text[ty.end - 1] == '*' ? out.append_text(TypeId(index: TypeCode.usize).scalar_name())
+    alias = locate(rows, text, text, ty, false);
+    alias < rows.len() && first_word(text, rows.at(alias).spelling).matches(text, Clang.enum_tag) ?
+        out.append_text(TypeId(index: TypeCode.i32).scalar_name())
+    lookup_record(rows, text, ty, alias) ? .Some(item) => add_field_record(out, text, required, item)
+    out.fail()
+}
+
+member_fn = (out: CompilerTextBuffer, req: Request, name: Span, field: Span,
+             ty: Slice<u8>, write: bool) CompilerTextBuffer {
+    param = compiler_text_buffer(system_allocator()).append_text(Binding.param);
+    signature = write ?
+        | true => param.append_text(ty).close_paren().space().append_span(req.text, name)
+        | false => param.append_span(req.text, name).close_paren().space().append_text(ty);
+    member = Member(name: name, field: field, write: write);
+    req.public ? member.label(out, req.text).append_text(Binding.public).append_writer(signature).newline()
+    sig = signature.into_bytes();
+    body = member.body(out, req, sig.slice());
+    sig.release();
+    body
+}
+
+Member = {
+    name: Span, field: Span, write: bool,
+
+    label = (self: Member, out: CompilerTextBuffer, text: Slice<u8>) CompilerTextBuffer {
+        out.append_span(text, self.name).append_choice(self.write, Binding.from, Binding.under).append_span(text, self.field)
+    },
+
+    body = (self: Member, out: CompilerTextBuffer, req: Request, sig: Slice<u8>) CompilerTextBuffer {
+        native = self.label(out.append_text(Binding.native), req.text).colon_space().append_text(sig).newline();
+        binding = self.label(native.append_text(Binding.start), req.text).append_text(Binding.adapter)
+            .append_choice(self.write, CBinding.write, CBinding.read).append_text(Binding.symbol)
+            .append_text(req.header).append_text(Binding.separator).append_span(req.text, self.field).append_text(Binding.end);
+        wrapper = self.label(binding, req.text).assignment().append_text(sig).append_text(Binding.body);
+        self.label(wrapper, req.text).append_text(Binding.forward).append_text(Binding.close)
+    },
+}
+
+member_pair = (out: CompilerTextBuffer, req: Request, name: Span, field: Span, ty: CompilerTextBuffer) CompilerTextBuffer {
+    bytes = ty.into_bytes();
+    read = member_fn(out, req, name, field, bytes.slice(), false);
+    write = member_fn(read, req, name, field, bytes.slice(), true);
+    bytes.release();
+    write
+}
+
+struct_binding = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record,
+                  fields: CompilerTextBuffer) CompilerTextBuffer {
+    fields.release();
+    rows.at(item.row).name.end == 0 && rows.at(item.row).depth != 0 ? out
+    bind_type(out, req, rows, item)
+}
+
+// An inline record definition precedes its FieldDecl. A named tag can
+// be reused normally. Anonymous structs borrow their enclosing field name.
+field_index = (rows: Ptr<Records<Decl>>, index: usize, depth: usize) usize {
+    i ::= index;
+    while(i < rows.len() && rows.at(i).depth == depth && is_defined(rows.at(i)), {
+        i = i + 1;
+        while(i < rows.len() && depth < rows.at(i).depth, { i = i + 1; });
+    });
+    i
+}
+
+nested_name = (out: CompilerTextBuffer, text: Slice<u8>, owner: Span, field: Span) CompilerTextBuffer {
+    owner.end == 0 ? out.append_span(text, field)
+    out.append_span(text, owner).append_text(Binding.under).append_span(text, field).append_text(Binding.nested)
+}
+
+aggregate = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>,
+             required: MutPtr<Required>, item: Record, owner: Span) CompilerTextBuffer {
+    text = req.text;
+    union = is_union(rows.at(item.row));
+    types ::= union ? | true => union_storage(out, req, rows, item) | false => out;
+    types.failed ? types
+    depth = rows.at(item.row).depth + 1;
+    i ::= item.row + 1;
+    count :: usize = 0;
+    fields ::= compiler_text_buffer(system_allocator());
+    while(i < rows.len() && rows.at(i).depth == depth, {
+        index = field_index(rows, i, depth);
+        (index == rows.len() || rows.at(index).depth != depth || !is_field(rows.at(index))) ? types.append_writer(fields).fail()
+        field = rows.at(index);
+        nested = index != i && rows.at(i).name.end == 0;
+        nested && (is_union(rows.at(i)) || !identifier(text, field.name)) ? types.append_writer(fields).fail()
+        child = Record(name: field.name, row: i, cell: 0, tag: 0);
+        types = nested ? | true => aggregate(types, req, rows, required, child, item.name) | false => types;
+        types = req.public && is_array(text, field) ?
+            | true => array_decl(types, text, rows, item.name, field) | false => types;
+        buffer = compiler_text_buffer(system_allocator());
+        ty = nested ? | true => nested_name(buffer, text, item.name, field.name)
+            | false => field_type(buffer, text, rows, required, item.name, field);
+        (types.failed || ty.failed) ? types.append_writer(fields).append_writer(ty).fail()
+        fields = union ? | true => member_pair(fields, req, item.name, field.name, ty)
+            | false => fields.comma(count).append_span(text, field.name).append_text(Binding.public).append_writer(ty);
+        i = index + 1;
+        count = count + 1;
+    });
+    count == 0 ? types.append_writer(fields).fail()
+    union ? types.append_writer(fields)
+    !req.public ? struct_binding(types, req, rows, item, fields)
+    nested_name(types, text, owner, item.name).append_text(Binding.record).append_writer(fields).append_text(Binding.record_end)
+}
+
+record_text = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record,
+               required: MutPtr<Required>) CompilerTextBuffer {
+    (item.tag < Pointer.callback && item.cell == 0 && is_defined(rows.at(item.row))) ? aggregate(out, req, rows, required, item, empty_span())
+    text = req.text;
+    !req.public ? bind_type(out, req, rows, item)
+    fields ::= binding_name(out, req, rows, item).append_text(Binding.record);
+    is_indirect(item) ? address_field(fields)
+    item.cell != 0 ? (fields.append_text(CBinding.value).append_text(Binding.public)
+        .append_text(TypeId(index: item.cell).scalar_name()).append_text(Binding.record_end))
+    (item.tag == Pointer.callback || is_alias(rows.at(item.row))) ?
+        (fields.append_text(CBinding.address).colon_space().append_text(TypeId(index: TypeCode.usize).scalar_name())
+            .append_text(Binding.record_end))
+    address_field(fields)
+}
+
+address_field = (fields: CompilerTextBuffer) CompilerTextBuffer {
+    fields.append_text(CBinding.address).append_text(Binding.public)
+        .append_text(TypeId(index: TypeCode.usize).scalar_name()).append_text(Binding.record_end)
+}
+
+// Explicit type selections work even if a consumer only constructs a value.
+// A scalar cell has a stable name across independent module imports.
+select_type = (req: Request, rows: Ptr<Records<Decl>>, key: Span, required: MutPtr<Required>) bool {
+    starts_with(req.names, key, CBinding.inline_callback) ? select_callback(req, rows, key, required)
+    starts_with(req.names, key, Binding.pointer) ?
+        select_named_type(req, rows, Span(begin: key.begin + Binding.pointer.len(), end: key.end), required, Pointer.name)
+    starts_with(req.names, key, Binding.const_pointer) ?
+        select_named_type(req, rows, Span(begin: key.begin + Binding.const_pointer.len(), end: key.end), required, Pointer.const_name)
+    select_named_type(req, rows, key, required, 0)
+}
+
+// NativeLibrary selections include generated names. Only accept a callback
+// that occurs in an actual C declaration, regardless of selection order.
+select_callback = (req: Request, rows: Ptr<Records<Decl>>, key: Span, required: MutPtr<Required>) bool {
+    text = req.text;
+    i :: usize = 0;
+    while(i < rows.len(), {
+        row = rows.at(i);
+        sig = row.canonical;
+        at = until(text, sig.begin, sig.end, '(') + 1;
+        is_function(row) && at < sig.end && callback_parameter(req, rows, key, at, sig.end - 1, required) ? true
+        i = i + 1;
+    });
+    false
+}
+
+callback_parameter = (req: Request, rows: Ptr<Records<Decl>>, key: Span, start: usize, end: usize, required: MutPtr<Required>) bool {
+    at ::= start;
+    while(at < end, {
+        next = next_parameter(req.text, at, end);
+        param = Span(begin: at, end: next);
+        is_callback(req.text, param) && matches_callback(rows, req.text, param, req.names, key) ?
+            required.add_callback(rows, req.text, param, req.names, key)
+        at = next + 1;
+        while(at < end && req.text[at] == ' ', { at = at + 1; });
+    });
+    false
+}
+
+starts_with = (text: Slice<u8>, key: Span, prefix: Slice<u8>) bool {
+    split = key.begin + prefix.len();
+    split < key.end && Span(begin: key.begin, end: split).matches(text, prefix)
+}
+
+cell_code = (text: Slice<u8>, name: Span, pointer: bool) usize {
+    pointer && name.matches(text, CType.unit) ? TypeCode.unit
+    pointer && name.matches(text, CType.character) ? Pointer.plain_char
+    code ::= TypeCode.byte;
+    while(code < TypeCode.slice, {
+        name.matches(text, TypeId(index: code).scalar_name()) ? code
+        code = code + 1;
+    });
+    0
+}
+
+select_named_type = (req: Request, rows: Ptr<Records<Decl>>, key: Span, required: MutPtr<Required>, tag: usize) bool {
+    cell = tag == 0 && starts_with(req.names, key, Binding.cell);
+    name = cell ? | true => Span(begin: key.begin + Binding.cell.len(), end: key.end) | false => key;
+    code = cell || tag != 0 ? | true => cell_code(req.names, name, tag != 0) | false => 0;
+    code != 0 ? required.add(req.text, Record(name: empty_span(), row: 0, cell: code, tag: tag))
+    alias = locate(rows, req.text, req.names, key, false);
+    alias == rows.len() ? select_tag(req, rows, key, required, tag)
+    tag == 0 && is_callback(req.text, rows.at(alias).canonical) ?
+        required.add(req.text, Record(name: rows.at(alias).name, row: alias, cell: 0, tag: 0))
+    lookup_record(rows, req.text, rows.at(alias).name, alias) ? .Some(item) =>
+        required.add(req.text, Record(name: item.name, row: item.row, cell: 0, tag: tag))
+    false
+}
+
+select_tag = (req: Request, rows: Ptr<Records<Decl>>, key: Span, required: MutPtr<Required>, tag: usize) bool {
+    i ::= rows.len();
+    while(i != 0, {
+        i = i - 1;
+        row = rows.at(i);
+        (is_defined(row) || is_forward(row)) && (row.spelling.matches(req.text, Clang.tag) || is_union(row)) &&
+            row.name.same_name_in(req.text, req.names, key) ?
+            required.add(req.text, Record(name: row.name, row: i, cell: 0, tag: tag + 1))
+    });
+    false
+}
+
+// A build may request a generated constructor, accessor or nested type
+// by name without selecting a native function.
+select_member = (req: Request, rows: Ptr<Records<Decl>>, key: Span, required: MutPtr<Required>) bool {
+    cut ::= key.end;
+    while(key.begin < cut, {
+        cut = cut - 1;
+        req.names[cut] == '_' && member_of(req, rows, Span(begin: key.begin, end: cut),
+            Span(begin: cut + 1, end: key.end), required) ? true
+    });
+    false
+}
+
+member_of = (req: Request, rows: Ptr<Records<Decl>>, key: Span, suffix: Span, required: MutPtr<Required>) bool {
+    alias = locate(rows, req.text, req.names, key, false);
+    alias < rows.len() ? alias_member(req, rows, alias, suffix, required)
+    i :: usize = 0;
+    while(i < rows.len(), {
+        row = rows.at(i);
+        is_defined(row) && row.name.same_name_in(req.text, req.names, key) ?
+            check_member(req, rows, Record(name: row.name, row: i, cell: 0, tag: 1), suffix, required)
+        i = i + 1;
+    });
+    false
+}
+
+alias_member = (req: Request, rows: Ptr<Records<Decl>>, alias: usize, suffix: Span, required: MutPtr<Required>) bool {
+    lookup_record(rows, req.text, rows.at(alias).name, alias) ? .Some(item) =>
+        check_member(req, rows, item, suffix, required)
+    false
+}
+
+check_member = (req: Request, rows: Ptr<Records<Decl>>, item: Record, suffix: Span, required: MutPtr<Required>) bool {
+    union = is_union(rows.at(item.row));
+    union && suffix.matches(req.names, Binding.zero) ? required.add(req.text, item)
+    prefix = starts_with(req.names, suffix, Binding.setter);
+    key = Span(begin: suffix.begin + prefix.as_usize() * Binding.setter.len(), end: suffix.end);
+    depth = rows.at(item.row).depth + 1;
+    start ::= item.row + 1;
+    i ::= field_index(rows, start, depth);
+    while(i < rows.len() && rows.at(i).depth == depth && is_field(rows.at(i)), {
+        field = rows.at(i);
+        get = field.name.same_name_in(req.text, req.names, suffix);
+        put = prefix && field.name.same_name_in(req.text, req.names, key);
+        union && (get || put) ? required.add(req.text, item)
+        is_array(req.text, field) && named_field(req, field.name, suffix, Binding.array) ? required.add(req.text, item)
+        i != start && rows.at(start).name.end == 0 && named_field(req, field.name, suffix, Binding.nested) ?
+            required.add(req.text, item)
+        start = i + 1;
+        i = field_index(rows, start, depth);
+    });
+    false
+}
+
+named_field = (req: Request, name: Span, key: Span, suffix: Slice<u8>) bool {
+    cut = key.begin + (name.end - name.begin);
+    cut < key.end && Span(begin: key.begin, end: cut).same_name_in(req.names, req.text, name) &&
+        Span(begin: cut, end: key.end).matches(req.names, suffix)
+}
+
+failure = (out: CompilerTextBuffer, required: Required, text: Slice<u8>, symbol: Span) CompilerTextBuffer {
+    out.release();
+    required.types.release();
+    compiler_text_buffer(system_allocator()).append_text(Binding.marker).append_span(text, symbol)
+}
+
+render = (req: Request, rows: Ptr<Records<Decl>>) CompilerTextBuffer {
+    mem = system_allocator();
+    required ::= Required(types: records<Record>(mem));
+    functions ::= compiler_text_buffer(mem);
+    at :: usize = 0;
+    while(at < req.names.len(), {
+        end = until(req.names, at, req.names.len(), Clang.newline);
+        key = Span(begin: at, end: end);
+        index = locate(rows, req.text, req.names, key, true);
+        index == rows.len() && !select_type(req, rows, key, required) && !select_member(req, rows, key, required) ? failure(functions, required, req.names, key)
+        functions = index == rows.len() ? | true => functions
+            | false => function_text(functions, req, rows, required, key, rows.at(index));
+        functions.failed ? failure(functions, required, req.names, key)
+        at = end + 1;
+    });
+    types ::= compiler_text_buffer(mem);
+    i :: usize = 0;
+    while(i < required.types.len(), {
+        item = required.types.at(i);
+        types = record_text(types, req, rows, item, required);
+        types.failed ? failure(types.append_writer(functions), required, req.text, item.name)
+        i = i + 1;
+    });
+    required.types.release();
+    types.append_writer(functions)
+}
+
+c_import_text* = (header: Slice<u8>, names: Slice<u8>, source: Slice<u8>, public: bool) DynVec<SystemAllocator> {
+    rows ::= records<Decl>(system_allocator());
+    output = load(rows, source) ?
+        | true => render(Request(header: header, names: names, text: source, public: public), rows)
+        | false => compiler_text_buffer(system_allocator());
+    rows.release();
+    output.into_bytes()
+}

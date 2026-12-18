@@ -1,0 +1,373 @@
+{TargetOs} = @pkg.local.build
+{case_name, target_value} = @pkg.local.ast_target
+{SystemAllocator} = @pkg.local.mem
+{BinaryOp} = @pkg.local.primitives
+{Records, records} = @pkg.local.storage
+{Span, empty_span} = @pkg.local.syntax
+{CstField, CstKind, CstLayout, after_subtree, child, field_span, is_kind, next_child, span_at} = @pkg.local.cst_snapshot
+
+// All bodies in a compilation share a postorder arena. Child and sibling IDs are one-based
+// indices into this arena, with zero denoting absence. Nested functions have
+// separate roots, identified by their body spans within the source file.
+AstList* = { span*: Span, first*: usize, last*: usize, count*: usize }
+// The suffix preserves existing private symbol names independently of AST
+// numbering. It is never used to look up a node.
+BlockAst* = { first*: usize, tail*: usize, symbol_suffix*: usize }
+LocalAst* = { name*: Span, annotation*: Span, value*: usize, mutable*: usize }
+NestedAst* = { name*: Span, body*: usize }
+LoopAst* = { condition*: usize, block*: usize }
+GuardAst* = { condition*: usize, value*: usize, pattern*: Span, tag*: Span, binder*: Span }
+MatchAst* = { subject*: usize, arms*: AstList }
+PatternAst* = { span*: Span, tag*: Span, binder*: Span, name*: Span }
+ArmAst* = { pattern*: PatternAst, value*: usize }
+CallAst* = { callee*: usize, arguments*: AstList, types*: AstList }
+MemberAst* = { receiver*: usize, name*: Span }
+NamedAst* = { name*: Span, value*: usize }
+IndexAst* = { receiver*: usize, index*: usize }
+ArrayAst* = { first*: usize, element*: Span, length*: Span }
+TryAst* = { operand*: usize, has_error*: usize }
+InfixOperator* = { op*: BinaryOp }
+Operator* = | Infix: InfixOperator | Shift | And | Or | Invalid
+BinaryAst* = { left*: usize, right*: usize, op*: Operator, operator_span*: Span }
+
+BodyNode* =
+    | Block: BlockAst | Local: LocalAst | Deferred: LocalAst | Nested: NestedAst
+    | Loop: LoopAst | Guard: GuardAst | Evaluate: usize | Match: MatchAst | Arm: ArmAst
+    | Identifier | Number | Character | Text | Boolean | Unit | Scope | Function: usize
+    | Group: usize | Negate: usize | Not: usize | Move: usize | Try: TryAst | Binary: BinaryAst
+    | Member: MemberAst | Named: NamedAst | Index: IndexAst | Array: ArrayAst | Call: CallAst
+    | Meta: usize | MetaType: Span | InvalidOperator: Span | Unsupported
+
+BodyEntry* = { span*: Span, node*: BodyNode, next*: usize }
+BodySource* = {
+    text*: Slice<u8>, nodes: Slice<u8>,
+
+    node* = (self: BodySource, id: usize) BodyNode {
+        (id == 0) ? BodyNode.Unsupported()
+        record_at<BodyEntry>(self.nodes, id - 1).node
+    },
+    span_at* = (self: BodySource, id: usize) Span {
+        (id == 0) ? empty_span()
+        record_at<BodyEntry>(self.nodes, id - 1).span
+    },
+    next* = (self: BodySource, id: usize) usize {
+        (id == 0) ? 0
+        record_at<BodyEntry>(self.nodes, id - 1).next
+    },
+    block* = (self: BodySource, id: usize) BlockAst {
+        self.node(id) ? | .Block(block) => block | _ => BlockAst(first: 0, tail: 0, symbol_suffix: 0)
+    },
+    matched* = (self: BodySource, id: usize) Res<MatchAst> {
+        self.node(id) ? | .Match(matched) => Res.Some(matched) | _ => Res.None()
+    },
+    arm* = (self: BodySource, id: usize) ArmAst {
+        self.node(id) ?
+            | .Arm(arm) => arm
+            | _ => ArmAst(pattern: PatternAst(span: empty_span(), tag: empty_span(), binder: empty_span(), name: empty_span()), value: 0)
+    },
+    expression* = (self: BodySource, id: usize) usize {
+        self.node(id) ? | .Group(value) => value | _ => id
+    },
+    identifier* = (self: BodySource, id: usize) bool {
+        self.node(id) ? | .Identifier => true | _ => false
+    },
+    numeric* = (self: BodySource, id: usize) bool {
+        self.node(id) ? | .Number => true | _ => false
+    },
+    character* = (self: BodySource, id: usize) bool {
+        self.node(id) ? | .Character => true | _ => false
+    },
+    attempted* = (self: BodySource, id: usize) bool {
+        self.node(id) ? | .Try(_) => true | _ => false
+    },
+    borrowable* = (self: BodySource, id: usize) bool {
+        self.node(self.expression(id)) ?
+            | .Identifier => true
+            | .Member(member) => self.borrowable(member.receiver)
+            | _ => false
+    },
+    arguments* = (self: BodySource, id: usize) AstList {
+        self.node(id) ? | .Call(call) => call.arguments | _ => empty_list()
+    },
+    type_arguments* = (self: BodySource, id: usize) AstList {
+        self.node(id) ? | .Call(call) => call.types | _ => empty_list()
+    },
+    callee_span* = (self: BodySource, id: usize) Span {
+        self.node(id) ? | .Call(call) => self.span_at(call.callee) | _ => empty_span()
+    },
+}
+
+body_source* = (text: Slice<u8>, bytes: Slice<u8>) BodySource { BodySource(text: text, nodes: bytes) }
+
+empty_list = () AstList { AstList(span: empty_span(), first: 0, last: 0, count: 0) }
+
+BuildStatus = { failed: bool }
+ParsedSequence = { list: AstList, tail: usize }
+
+BodyReader = {
+    os: TargetOs, text: Slice<u8>, rows: Slice<u8>,
+    nodes:: Records<BodyEntry>, status:: BuildStatus,
+
+    fail = (self: MutPtr<BodyReader>) usize { self.status.replace(BuildStatus(failed: true)); 0 },
+
+    append = (self: MutPtr<BodyReader>, row: usize, node: BodyNode) usize {
+        entry = BodyEntry(span: self.rows.span_at(row), node: node, next: 0);
+        !self.nodes.push_mut(entry) ? self.fail()
+        self.nodes.len()
+    },
+
+    connect = (self: MutPtr<BodyReader>, previous: usize, id: usize) bool {
+        (previous == 0) ? true
+        entry = self.nodes.at(previous - 1);
+        self.nodes.set_mut(previous - 1, BodyEntry(span: entry.span, node: entry.node, next: id))
+    },
+
+    // Walk only direct children. Remember the optional block tail here so
+    // block construction does not search the same children a second time.
+    sequence = (self: MutPtr<BodyReader>, parent: usize, field: u8) ParsedSequence {
+        rows = self.rows;
+        end = rows.after_subtree(parent);
+        first :: usize = 0;
+        last :: usize = 0;
+        count :: usize = 0;
+        tail :: usize = 0;
+        row ::= rows.child(parent, field);
+        while(row < end && !self.status.failed, {
+            id = (field == CstField.arm) ? | true => self.arm(rows.child(row, CstField.any)) | false => self.read(row);
+            !self.connect(last, id) ? self.failed_list()
+            first = (count == 0) ? | true => id | false => first;
+            last = id;
+            count = count + 1;
+            tail = (rows[row + CstLayout.row_field_offset] == CstField.value) ? | true => id | false => tail;
+            next = rows.after_subtree(row);
+            row = (field == CstField.any) ? | true => next | false => rows.next_child(parent, next, field);
+        });
+        list = AstList(span: rows.span_at(parent), first: first, last: last, count: count);
+        ParsedSequence(list: list, tail: tail)
+    },
+
+    failed_list = (self: MutPtr<BodyReader>) ParsedSequence {
+        self.fail();
+        ParsedSequence(list: empty_list(), tail: 0)
+    },
+
+    read = (self: MutPtr<BodyReader>, row: usize) usize {
+        rows = self.rows;
+        (self.status.failed || row == rows.len()) ? 0
+        rows.is_kind(row, CstKind.match_expression) ? self.read_match(row)
+        node = self.decode(row, rows[row]);
+        self.append(row, node)
+    },
+
+    decode = (self: MutPtr<BodyReader>, row: usize, kind: u8) BodyNode {
+        rows = self.rows;
+        (kind == CstKind.identifier) ? BodyNode.Identifier()
+        (kind == CstKind.number) ? BodyNode.Number()
+        (kind == CstKind.char_literal) ? BodyNode.Character()
+        (kind == CstKind.string) ? BodyNode.Text()
+        (kind == CstKind.boolean) ? BodyNode.Boolean()
+        (kind == CstKind.unit) ? BodyNode.Unit()
+        (kind == CstKind.scope_expression) ? BodyNode.Scope()
+        (kind == CstKind.function) ? BodyNode.Function(rows.field_span(row, CstField.body).begin)
+        (kind == CstKind.binary) ? self.binary(row)
+        (kind == CstKind.call) ? self.call(row)
+        (kind == CstKind.member) ? self.member(row)
+        (kind == CstKind.parenthesized) ? BodyNode.Group(self.read(unwrapped(rows, row)))
+        (kind == CstKind.meta_expression) ? BodyNode.Meta(self.read(rows.child(row, CstField.argument)))
+        (kind == CstKind.typed_meta_argument) ? BodyNode.MetaType(rows.field_span(row, CstField.type))
+        (kind == CstKind.consume_expression) ? BodyNode.Move(self.read(rows.child(row, CstField.value)))
+        (kind == CstKind.unary) && rows.is_kind(rows.child(row, CstField.operator), CstKind.logical_not) ?
+            BodyNode.Not(self.read(rows.child(row, CstField.operand)))
+        (kind == CstKind.unary) && rows.is_kind(rows.child(row, CstField.operator), CstKind.subtract) ?
+            BodyNode.Negate(self.read(rows.child(row, CstField.operand)))
+        (kind == CstKind.unary) ? BodyNode.InvalidOperator(rows.field_span(row, CstField.operator))
+        (kind == CstKind.try_expression) ? self.attempt(row)
+        (kind == CstKind.named_argument) ? self.named(row)
+        (kind == CstKind.index) ? self.indexed(row)
+        (kind == CstKind.array_literal || kind == CstKind.fixed_array_expression) ? self.array(row, kind == CstKind.fixed_array_expression)
+        // Statements share the same postorder arena as expressions.
+        (kind == CstKind.block) ? self.block(row)
+        (kind == CstKind.return_guard) ? self.guard(row)
+        (kind == CstKind.while_statement) ? self.loop(row)
+        (kind == CstKind.declaration_statement) ? nested_function(rows, row)
+        (kind == CstKind.let_statement) ? self.local(row)
+        (kind == CstKind.deferred_statement) ? deferred(rows, row)
+        (kind == CstKind.expression_statement) ? BodyNode.Evaluate(self.read(rows.child(row, CstField.any)))
+        BodyNode.Unsupported()
+    },
+
+    block = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        entries = self.sequence(row, CstField.any);
+        BodyNode.Block(BlockAst(first: entries.list.first, tail: entries.tail, symbol_suffix: row))
+    },
+
+    local = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        name = rows.child(row, CstField.target);
+        !rows.is_kind(name, CstKind.identifier) ? BodyNode.Unsupported()
+        op = rows.child(row, CstField.operator);
+        marker = rows.next_child(row, name + CstLayout.row_width, CstField.any);
+        mutable = rows.is_kind(op, CstKind.mutable_assignment) || rows.is_kind(marker, CstKind.mutable_marker);
+        !mutable && (marker != op || !rows.is_kind(op, CstKind.assignment)) ? BodyNode.Unsupported()
+        value = self.read(rows.child(row, CstField.value));
+        BodyNode.Local(LocalAst(name: rows.span_at(name), annotation: rows.field_span(row, CstField.type), value: value, mutable: mutable.as_usize()))
+    },
+
+    loop = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        condition = self.read(rows.child(row, CstField.condition));
+        block = self.read(rows.child(row, CstField.body));
+        BodyNode.Loop(LoopAst(condition: condition, block: block))
+    },
+
+    guard = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        pattern = rows.child(row, CstField.pattern);
+        binder = rows.child(pattern, CstField.binder);
+        name = rows.is_kind(binder, CstKind.identifier) ? | true => rows.span_at(binder) | false => empty_span();
+        condition = self.read(rows.child(row, CstField.condition));
+        value = self.read(rows.child(row, CstField.value));
+        BodyNode.Guard(GuardAst(condition: condition, value: value, pattern: rows.span_at(pattern),
+            tag: rows.field_span(pattern, CstField.name), binder: name))
+    },
+
+    read_match = (self: MutPtr<BodyReader>, row: usize) usize {
+        value = target_value(self.text, self.rows, row, self.os);
+        (value == self.rows.len()) ? self.append(row, BodyNode.Unsupported())
+        (value != row) ? self.read(value)
+        node = self.match_value(row);
+        self.append(row, node)
+    },
+
+    match_value = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        subject = self.read(self.rows.child(row, CstField.subject));
+        arms = self.sequence(row, CstField.arm).list;
+        BodyNode.Match(MatchAst(subject: subject, arms: arms))
+    },
+
+    arm = (self: MutPtr<BodyReader>, row: usize) usize {
+        rows = self.rows;
+        pattern = read_pattern(self.text, rows, rows.child(row, CstField.pattern));
+        value = self.read(rows.child(row, CstField.value));
+        self.append(row, BodyNode.Arm(ArmAst(pattern: pattern, value: value)))
+    },
+
+    binary = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        op = rows.child(row, CstField.operator);
+        left = self.read(rows.child(row, CstField.left));
+        right = self.read(rows.child(row, CstField.right));
+        BodyNode.Binary(BinaryAst(left: left, right: right, op: operator(rows, op), operator_span: rows.span_at(op)))
+    },
+
+    call = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        callee = self.read(rows.child(row, CstField.callee));
+        types = self.sequence(rows.child(row, CstField.type_arguments), CstField.any).list;
+        args = self.sequence(rows.child(row, CstField.arguments), CstField.any).list;
+        BodyNode.Call(CallAst(callee: callee, arguments: args, types: types))
+    },
+
+    member = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        receiver = self.read(rows.child(row, CstField.object));
+        BodyNode.Member(MemberAst(receiver: receiver, name: rows.field_span(row, CstField.property)))
+    },
+
+    named = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        value = self.read(rows.child(row, CstField.value));
+        BodyNode.Named(NamedAst(name: rows.field_span(row, CstField.name), value: value))
+    },
+
+    indexed = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        value = self.read(rows.child(row, CstField.array));
+        index = self.read(rows.child(row, CstField.index));
+        BodyNode.Index(IndexAst(receiver: value, index: index))
+    },
+
+    attempt = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+        rows = self.rows;
+        operand = self.read(rows.child(row, CstField.operand));
+        BodyNode.Try(TryAst(operand: operand, has_error: (rows.child(row, CstField.error) != rows.len()).as_usize()))
+    },
+
+    array = (self: MutPtr<BodyReader>, row: usize, fixed: bool) BodyNode {
+        rows = self.rows;
+        container = fixed ? | true => rows.child(row, CstField.arguments) | false => row;
+        values = self.sequence(container, CstField.any).list;
+        annotation = rows.child(row, CstField.type);
+        BodyNode.Array(ArrayAst(first: values.first, element: rows.field_span(annotation, CstField.element),
+            length: rows.field_span(annotation, CstField.length)))
+    },
+}
+
+unwrapped = (rows: Slice<u8>, row: usize) usize {
+    value ::= row;
+    while(rows.is_kind(value, CstKind.parenthesized), { value = rows.child(value, CstField.any); });
+    value
+}
+
+nested_function = (rows: Slice<u8>, row: usize) BodyNode {
+    declaration = rows.child(row, CstField.name);
+    name = rows.field_span(declaration, CstField.name);
+    function = rows.child(row, CstField.value);
+    valid = rows.is_kind(rows.child(row, CstField.operator), CstKind.assignment) &&
+        rows.child(declaration, CstField.export_marker) == rows.len() &&
+        rows.child(declaration, CstField.type_parameters) == rows.len() && rows.is_kind(function, CstKind.function);
+    body :: usize = valid ? | true => rows.field_span(function, CstField.body).begin | false => 0;
+    BodyNode.Nested(NestedAst(name: name, body: body))
+}
+
+deferred = (rows: Slice<u8>, row: usize) BodyNode {
+    mutable = rows.is_kind(rows.child(row, CstField.marker), CstKind.mutable_marker);
+    BodyNode.Deferred(LocalAst(name: rows.field_span(row, CstField.name), annotation: rows.field_span(row, CstField.type),
+        value: 0, mutable: mutable.as_usize()))
+}
+
+infix = (op: BinaryOp) Operator { Operator.Infix(InfixOperator(op: op)) }
+
+operator = (rows: Slice<u8>, row: usize) Operator {
+    !(row < rows.len()) ? Operator.Invalid()
+    kind = rows[row];
+    (kind == CstKind.equality) ? infix(BinaryOp.Equal())
+    (kind == CstKind.not_equal) ? infix(BinaryOp.NotEqual())
+    (kind == CstKind.less) ? infix(BinaryOp.LessThan())
+    (kind == CstKind.bit_and) ? infix(BinaryOp.BitAnd())
+    (kind == CstKind.bit_or) ? infix(BinaryOp.BitOr())
+    (kind == CstKind.add) ? infix(BinaryOp.Add())
+    (kind == CstKind.subtract) ? infix(BinaryOp.Subtract())
+    (kind == CstKind.multiply) ? infix(BinaryOp.Multiply())
+    (kind == CstKind.remainder) ? infix(BinaryOp.Remainder())
+    (kind == CstKind.divide) ? infix(BinaryOp.Divide())
+    (kind == CstKind.shift_left) ? Operator.Shift()
+    (kind == CstKind.logical_and) ? Operator.And()
+    (kind == CstKind.logical_or) ? Operator.Or()
+    Operator.Invalid()
+}
+
+read_pattern = (text: Slice<u8>, rows: Slice<u8>, row: usize) PatternAst {
+    destructured = rows.is_kind(row, CstKind.destructure_pattern);
+    path = destructured ? | true => rows.child(row, CstField.name) | false => row;
+    binder = rows.child(row, CstField.binder);
+    span = rows.span_at(binder);
+    child_name = rows.child(binder, CstField.any);
+    name = rows.span_at(child_name);
+    valid = rows.is_kind(child_name, CstKind.identifier) && span.begin == name.begin && span.end == name.end;
+    binding = valid ? | true => name | false => empty_span();
+    PatternAst(span: rows.span_at(row), tag: case_name(text, rows, path), binder: span, name: binding)
+}
+
+// Append one body, returning its root. On failure the caller still owns the
+// arena, including any partial nodes, and can release the whole module.
+append_body_ast* = (arena: MutPtr<Records<BodyEntry>>, text: Slice<u8>, rows: Slice<u8>,
+                    body: usize, mem: SystemAllocator, os: TargetOs) usize {
+    reader ::= BodyReader(os: os, text: text, rows: rows, nodes: arena.replace(records<BodyEntry>(mem)),
+        status: BuildStatus(failed: false));
+    root = reader.read(body);
+    failed = reader.status.failed;
+    arena.replace(reader.nodes).release();
+    failed ? 0
+    root
+}

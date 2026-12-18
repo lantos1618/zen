@@ -68,10 +68,6 @@ struct VariantType {
 
 using AggregateType = std::variant<RecordType, VariantType>;
 
-constexpr std::uint32_t result_case_index(ResultCase tag) {
-    return static_cast<std::uint32_t>(tag);
-}
-
 struct ResultType {
     AggregateType ok;
     AggregateType error;
@@ -83,9 +79,14 @@ struct ResultType {
 using ValueType = std::variant<ScalarType, VecType, ByteSliceType, OptionalType, ResultType, RecordType,
                                VariantType, OwnedBytePtr, RecordPtr, UnitType>;
 
-struct SelfPtrType { bool writable; };
-struct SelfResultType { AggregateType error; };
-using TraitType = std::variant<SelfType, SelfPtrType, SelfResultType, ValueType>;
+struct ReceiverPtr { bool writable; };
+struct OptionalReceiver {};
+struct TraitResult {
+    using Payload = std::variant<TypeParameterRef, AggregateType>;
+    Payload ok;
+    Payload error;
+};
+using TraitType = std::variant<TypeParameterRef, ReceiverPtr, OptionalReceiver, TraitResult, ValueType>;
 
 struct TraitMethod {
     std::string name;
@@ -139,6 +140,13 @@ struct RecordDefinition {
 
 [[nodiscard]] bool needs_tag_validation(const std::vector<RecordDefinition>& records, const ValueType& type);
 
+inline constexpr std::size_t binary_case_count = 2;
+
+constexpr std::optional<std::uint32_t> guard_fallback(std::size_t count, std::uint32_t matched) {
+    if (count != binary_case_count || matched >= count) return std::nullopt;
+    return 1 - matched;
+}
+
 struct VariantCase { std::string name; std::optional<ValueType> payload; };
 struct VariantDefinition {
     std::string name;
@@ -147,7 +155,7 @@ struct VariantDefinition {
     StorageShape storage{};
 
     [[nodiscard]] std::optional<std::uint32_t> compact_payload() const {
-        if (cases.size() != 2 || cases[0].payload.has_value() == cases[1].payload.has_value()) {
+        if (cases.size() != binary_case_count || cases[0].payload.has_value() == cases[1].payload.has_value()) {
             return std::nullopt;
         }
         return cases[0].payload ? 0u : 1u;
@@ -269,9 +277,15 @@ struct CheckedExpr {
 struct CheckedLet { ExprId value; };
 struct CheckedAssignment { MutableLocalRef local; ExprId value; ValueType type; bool initializes; };
 struct CheckedStmt;
+struct CheckedGuard {
+    ExprId condition;
+    ExprId value;
+    std::optional<TaggedArm> pattern;
+    std::vector<CheckedStmt> body;
+};
 struct CheckedLoop { ExprId condition; std::vector<CheckedStmt> body; };
 struct CheckedStmt {
-    std::variant<ExprId, CheckedLet, CheckedAssignment, ReturnGuard, CheckedLoop> node;
+    std::variant<ExprId, CheckedLet, CheckedAssignment, CheckedGuard, CheckedLoop> node;
 };
 
 struct CheckedFunction {

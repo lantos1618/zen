@@ -1,0 +1,34 @@
+// The bootstrap and this native build use the same ordered module list.
+// Only the generated registry paths are virtual. The batch keeps them in memory.
+zen = NativeExecutable(
+    root: "..",
+    modules: "../src/compiler/modules",
+    interfaces: "../src/compiler",
+    sources: ["../src/compiler/sha256_macos.z"],
+    registry: [
+        "../src/registry/imports.z",
+        "../src/compiler/outputs.zh",
+        "../src/compiler/registry.z"
+    ],
+    native_sources: [
+        "../src/compiler/main.c",
+        "../src/compiler/batch_driver.c",
+        "../src/compiler/mac_link_driver.c",
+        "../src/compiler/package_driver.c",
+        "../src/compiler/package_sources.c",
+        "../src/compiler/import_c.c",
+        "../src/compiler/native_driver.c",
+        "../src/host/zen_host_file.c",
+        "../src/host/zen_host_parse.c",
+        "../src/host/zen_host_git.c",
+        "../src/host/zen_host_std.c",
+        "../src/host/zen_host_tools.c",
+        "../src/host/tree_sitter_error.c",
+        "../src/parser.c"
+    ],
+    include_dirs: [
+        "../src/host",
+        "../build/mac-arm64/tree-sitter-0.27.2/lib/include"
+    ],
+    objects: ["../build/mac-arm64/tree-sitter.o"]
+)

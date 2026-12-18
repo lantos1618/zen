@@ -1,0 +1,10 @@
+{target, Module} = @pkg.builtin
+{println} = stdout_provider()
+
+stdout_provider = () Module {
+    target.os ?
+        | .Web => @pkg.local.stdout_web
+        | _ => @pkg.local.stdout_stdio
+}
+
+greet* = () bool { println("Hello, Zen!") }

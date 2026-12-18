@@ -1,30 +1,39 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-const host = fs.readFileSync('src/host/zen_host_parse.cpp', 'utf8');
+const host = fs.readFileSync('src/host/zen_host_parse.c', 'utf8');
 const header = fs.readFileSync('src/host/zen_host_parse.h', 'utf8');
-const compiler = fs.readFileSync('src/compiler/syntax.z', 'utf8');
-const byteCompiler = fs.readFileSync('experiments/ir-to-c/compile_u8_binary.z', 'utf8');
+const compiler = fs.readFileSync('src/compiler/cst_snapshot.z', 'utf8');
 
-function zenConstants(source, group) {
-  const body = source.match(new RegExp('^' + group + '\\*? = \\{([\\s\\S]*?)^\\}', 'm'))[1];
-  return Object.fromEntries(Array.from(body.matchAll(/\|\s+(\w+):\s+\w+\s*=\s*(\d+)/g),
-    ([, name, value]) => [name, Number(value)]));
+// The loader handles the wire protocol before and after compilation. Inside
+// the compiler, only the AST builders may depend on the snapshot interface.
+const readers = new Set(['cst_snapshot.z', 'ast_module.z', 'ast_body.z', 'ast_target.z']);
+for (const file of fs.readdirSync('src/compiler')) {
+  if (readers.has(file) || !/\.zh?$/.test(file)) continue;
+  const source = fs.readFileSync('src/compiler/' + file, 'utf8').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(source, /}\s*=\s*@pkg\.local\.cst_snapshot\b|\bCst\w*\b|\.cst\b/,
+    file + ' must consume the AST through the public readers');
 }
 
-function hostTags(table) {
-  const body = host.split('WireTag ' + table + '[] = {')[1].split('};')[0];
-  return Object.fromEntries(Array.from(body.matchAll(/\{(\d+),\s*(?:"([^"]+)"|(\w+))\}/g),
-    ([, value, spelling, constant]) => [spelling ?? constant, Number(value)]));
+function constantGroup(group) {
+  return compiler.match(new RegExp('^' + group + '\\*? = \\{([^}]*)\\}', 'm'))[1];
+}
+
+function zenConstants(group) {
+  const body = constantGroup(group);
+  return Object.fromEntries(Array.from(body.matchAll(/\|\s+(\w+):\s+\w+\s*=\s*(\d+)/g),
+    ([, name, value]) => [name, Number(value)]));
 }
 
 function hostConstant(name) {
   return Number(header.match(new RegExp(name + ' = (\\d+)'))[1]);
 }
 
+const grammarNames = new Map(Array.from(constantGroup('GrammarName').matchAll(/\|\s+(\w+)\s*=\s*"([^"]+)"/g),
+  ([, name, spelling]) => [name, spelling]));
 const kindSpellings = {
   binary: 'binary_expression', parenthesized: 'parenthesized_expression', number: 'number_literal',
-  bit_and: '&', assignment: '=', immutable_parameter: ':', return_guard: 'return_guard_statement',
+  mutable_marker: '::', bit_and: '&', assignment: '=', immutable_parameter: ':', return_guard: 'return_guard_statement',
   boolean: 'boolean_literal', call: 'call_expression', equality: '==', member: 'member_expression',
   bit_or: '|', shift_left: '<<', mutable_assignment: '::=', less: '<', signature: 'function_signature',
   record: 'struct_body', ffi: 'ffi_binding', string: 'string_literal', record_member: 'member_declaration',
@@ -42,25 +51,33 @@ const layout = {
   row_field_offset: hostConstant('ZEN_CST_FIELD_OFFSET'),
   row_parent_offset: hostConstant('ZEN_CST_PARENT_OFFSET'),
   row_span_offset: begin,
+  row_descendants_offset: hostConstant('ZEN_CST_DESCENDANTS_OFFSET'),
   source_offset_width: offsetWidth,
   span_width: offsetWidth * 2,
 };
 
-function checkTags(group, expected, spellings) {
-  const values = zenConstants(compiler, group);
-  const bySpelling = Object.fromEntries(Object.entries(values).map(([name, value]) => [spellings[name] ?? name, value]));
-  assert.deepEqual(bySpelling, expected, group);
-}
-
-assert.deepEqual(zenConstants(compiler, 'CstLayout'), layout);
-checkTags('CstKind', { ...hostTags('kinds'), interface_boundary: hostConstant('ZEN_CST_INTERFACE_BOUNDARY') }, kindSpellings);
-checkTags('CstField', { ...hostTags('fields'), any: 0 }, fieldSpellings);
-
-for (const group of ['CstKind', 'CstField', 'CstLayout']) {
-  const values = zenConstants(compiler, group);
-  for (const [name, value] of Object.entries(zenConstants(byteCompiler, group))) {
-    assert.equal(value, values[name], 'byte compiler ' + group + '.' + name);
+function checkTags(group, spellings, special) {
+  const values = zenConstants(group);
+  const names = Object.keys(values);
+  assert.equal(new Set(Object.values(values)).size, names.length, group + ' repeated code');
+  for (const [name, code] of Object.entries(special)) {
+    assert.equal(values[name], code, name);
+    delete values[name];
   }
+  const expected = Object.fromEntries(Object.keys(values).map(name => [spellings[name] ?? name, name]));
+  const rule = new RegExp('spelling\\(name, GrammarName\\.(\\w+)\\) \\? ' + group + '\\.(\\w+)', 'g');
+  const rows = Array.from(compiler.matchAll(rule), ([, key, name]) => [grammarNames.get(key), name]);
+  assert.equal(rows.length, Object.keys(values).length, group + ' coverage');
+  assert.deepEqual(Object.fromEntries(rows), expected, group);
+  for (const code of Object.values(values)) assert.ok(0 < code && code < 255, group + ' reserved tag');
 }
 
-console.log('Host, compiler, and byte probe agree on CST row encodings.');
+assert.deepEqual(zenConstants('CstLayout'), layout);
+assert.equal(zenConstants('CstTag').unknown, 255);
+assert.doesNotMatch(host, /\bWireTag\b/);
+assert.match(host, /ts_language_symbol_name, zen_cst_kind_tag/);
+assert.match(host, /ts_language_field_name_for_id, zen_cst_field_tag/);
+checkTags('CstKind', kindSpellings, { interface_boundary: hostConstant('ZEN_CST_INTERFACE_BOUNDARY') });
+checkTags('CstField', fieldSpellings, { any: 0 });
+
+console.log('Zen covers all CST spellings and matches the host row layout.');

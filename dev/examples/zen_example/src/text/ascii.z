@@ -1,0 +1,5 @@
+Ascii = { | tab: u8 = 9 | carriage_return: u8 = 13 | space: u8 = 32 }
+
+is_space* = (byte: u8) bool {
+    byte == Ascii.space || (!(byte < Ascii.tab) && !(Ascii.carriage_return < byte))
+}

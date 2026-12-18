@@ -27,6 +27,10 @@ constexpr std::string_view copy_header = "#include <string.h>\n";
 constexpr std::string_view include_header = "#include \"";
 constexpr std::string_view import_check = "_Static_assert(_Generic(&";
 constexpr std::string_view function_pointer = " (*)(";
+constexpr std::string_view opaque_pointer = "void*";
+constexpr std::string_view alternative_signature = "): 1, ";
+constexpr std::string_view byte_io_signature = "): 1, int (*)(int";
+constexpr std::string_view digest_signature = "): 1, uint8_t* (*)(const void*, uint32_t, uint8_t*";
 constexpr std::string_view import_check_end = "): 1, default: 0), \"Zen C import signature mismatch\");\n";
 constexpr std::string_view internal_prefix = "static inline";
 constexpr std::string_view specialization_prefix = "zeninst_";
@@ -94,6 +98,16 @@ constexpr std::string_view size_width_assert = "_Static_assert(sizeof(size_t) * 
 constexpr std::string_view size_width_message = ", \"Zen usize target width mismatch\");\n\n";
 constexpr std::string_view isize_width_assert = "_Static_assert(sizeof(ptrdiff_t) * CHAR_BIT == ";
 constexpr std::string_view isize_width_message = ", \"Zen isize target width mismatch\");\n\n";
+constexpr std::string_view equal = " == ";
+constexpr std::string_view is_zero = " == 0";
+constexpr std::string_view negate_open = "-(";
+constexpr std::string_view pointer_member = "->";
+constexpr std::string_view value_member = ".";
+constexpr std::string_view less_than = " < ";
+constexpr std::string_view divide = " / ";
+constexpr std::string_view multiply = " * ";
+constexpr std::string_view set_present = " = 1";
+constexpr std::string_view include_end = "\"\n";
 constexpr std::string_view float_profile = R"c(#include <float.h>
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Zen floats require strict floating-point compilation"
@@ -117,6 +131,25 @@ _Static_assert(FLT_EVAL_METHOD == 0 && FLT_RADIX == 2 &&
 bool is_nullable_owner(const ValueType& type) {
     const auto* optional = std::get_if<OptionalType>(&type);
     return optional && std::holds_alternative<OwnedBytePtr>(optional->payload);
+}
+
+enum class NativeAbi { Exact, OpaqueStorage, ByteIO, Digest32 };
+
+bool owns_bytes(const NativeParameter& parameter) {
+    const auto* value = std::get_if<NativeValueType>(&parameter);
+    return value && std::holds_alternative<OwnedBytePtr>(*value);
+}
+
+NativeAbi native_abi(const NativeFunction& native) {
+    const auto& args = native.parameters;
+    const auto* scalar = std::get_if<ScalarType>(&native.result_type);
+    if (scalar && *scalar == ScalarType::USize && args.size() == 1 &&
+        native_scalar_type(args.front()) == ScalarType::U8) return NativeAbi::ByteIO;
+    const bool owner = is_nullable_owner(native.result_type);
+    if (owner && args.size() == 2 && std::holds_alternative<ByteSliceType>(args.front()) &&
+        owns_bytes(args.back())) return NativeAbi::Digest32;
+    if (owner || std::any_of(args.begin(), args.end(), owns_bytes)) return NativeAbi::OpaqueStorage;
+    return NativeAbi::Exact;
 }
 
 std::ostream& write_vec_type(std::ostream& out, VecType vec) {
@@ -310,15 +343,17 @@ void CEmitter::write_condition(FunctionOutput& body, const IrModule& module,
     const auto& subject = tagged ? tagged->subject : std::get<IrModule::Value>(condition);
     body.write_value(IrWriter::write_indent(out, indent) << c_text::if_prefix, subject);
     if (tagged && std::holds_alternative<ResultType>(tagged->subject_type)) {
-        out << '.' << c_text::present_member << " == " << result_status(static_cast<ResultCase>(tagged->first_case));
+        out << '.' << c_text::present_member << c_text::equal
+            << result_status(static_cast<ResultCase>(tagged->first_case));
     } else if (tagged) {
         const auto* variant = std::get_if<VariantType>(&tagged->subject_type);
-        const auto present = variant ? module.variants_.at(variant->index).compact_payload() : std::optional{0u};
+        const auto present = variant ? module.variants_.at(variant->index).compact_payload()
+                                     : std::optional{optional_case_index(OptionalCase::Some)};
         if (present) {
             if (!is_nullable_owner(tagged->subject_type)) out << '.' << c_text::present_member;
-            if (tagged->first_case != *present) out << " == 0";
+            if (tagged->first_case != *present) out << c_text::is_zero;
         } else {
-            out << '.' << c_text::tag_member << " == " << tagged->first_case;
+            out << '.' << c_text::tag_member << c_text::equal << tagged->first_case;
         }
     }
     out << c_text::then_open;
@@ -407,7 +442,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
                 checked(BinaryOp::Subtract, IrModule::Constant{std::get<ScalarType>(instruction.type), 0},
                         negate.operand);
             } else {
-                initialize([&] { body.write_value(out << "-(", negate.operand) << ')'; });
+                initialize([&] { body.write_value(out << c_text::negate_open, negate.operand) << ')'; });
             }
             return true;
         },
@@ -473,8 +508,9 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
             const auto& definition = module.records_.at(field.type.index);
             initialize([&] {
                 if (std::holds_alternative<RecordPtr>(instruction.type)) out << '&';
-                body.write_value(out, field.receiver) << (field.indirect ? "->" : ".") << c_text::record_field_prefix
-                                                 << definition.fields.at(field.index).name;
+                body.write_value(out, field.receiver)
+                    << (field.indirect ? c_text::pointer_member : c_text::value_member)
+                    << c_text::record_field_prefix << definition.fields.at(field.index).name;
             });
             return true;
         },
@@ -561,8 +597,8 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
             declare();
             out << (optional ? c_text::zero_initializer : c_text::statement_end);
             body.write_value(IrWriter::write_indent(out, indent) << c_text::if_prefix, read.index)
-                << (optional ? " < " : c_text::bounds_operator);
-            body.write_value(out, read.bytes) << '.' << writer_text::length_member << " / ";
+                << (optional ? c_text::less_than : c_text::bounds_operator);
+            body.write_value(out, read.bytes) << '.' << writer_text::length_member << c_text::divide;
             write_item(out << c_text::sizeof_prefix);
             if (optional) out << c_text::then_open;
             else out << c_text::condition_end << c_text::abort_statement;
@@ -570,7 +606,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
             IrWriter::write_indent(out, inner) << c_text::copy_call << '&';
             write_item(out) << writer_text::list_separator;
             body.write_value(out, read.bytes) << '.' << writer_text::bytes_member << c_text::pointer_offset;
-            body.write_value(out, read.index) << " * ";
+            body.write_value(out, read.index) << c_text::multiply;
             write_item(out << c_text::sizeof_prefix) << writer_text::list_separator;
             write_item(out << c_text::sizeof_prefix) << ')' << c_text::statement_end;
             const auto check_tags = [&](const auto& self, const ValueType& type, const std::string& item,
@@ -592,7 +628,8 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
                     if (!payload || !needs_tag_validation(module.records_, *payload)) continue;
                     const auto slot = item + '.' + std::string(c_text::payload_member) + '.' +
                         std::string(c_text::case_member_prefix) + std::to_string(i);
-                    IrWriter::write_indent(out, depth) << c_text::if_prefix << tag << " == " << i << c_text::then_open;
+                    IrWriter::write_indent(out, depth)
+                        << c_text::if_prefix << tag << c_text::equal << i << c_text::then_open;
                     self(self, *payload, slot, depth + c_text::indent_width);
                     IrWriter::write_indent(out, depth) << c_text::block_end;
                 }
@@ -606,7 +643,7 @@ bool CEmitter::write_instruction(FunctionOutput& body, const IrModule& module,
             }
             if (optional) {
                 body.write_use(IrWriter::write_indent(out, inner), instruction.dest)
-                    << '.' << c_text::present_member << " = 1" << c_text::statement_end;
+                    << '.' << c_text::present_member << c_text::set_present << c_text::statement_end;
                 IrWriter::write_indent(out, indent) << c_text::block_end;
             }
             return true;
@@ -752,24 +789,39 @@ void CEmitter::write_call(FunctionOutput& body, const IrModule& module, const Ir
 void CEmitter::write_native_imports(std::ostream& out, const IrModule& module) {
     std::set<std::string_view> headers;
     for (const auto& native : module.natives_) {
-        if (headers.insert(native.header).second) out << c_text::include_header << native.header << "\"\n";
+        if (headers.insert(native.header).second)
+            out << c_text::include_header << native.header << c_text::include_end;
     }
     for (const auto& native : module.natives_) {
         out << c_text::import_check << native.symbol << writer_text::list_separator;
-        write_return_type(out, native.result_type, module);
-        out << c_text::function_pointer;
-        if (native.parameters.empty()) out << c_text::void_type;
-        writer_text::write_comma_list(out, native.parameters.size(), [&](std::size_t i) {
-            if (const auto* type = std::get_if<NativeValueType>(&native.parameters[i])) {
-                write_c_type(out, native_value_type(*type), module);
-            } else if (std::holds_alternative<NativeReadPointer>(native.parameters[i])) {
-                write_c_type(out << c_text::const_prefix, OwnedBytePtr{}, module);
-            } else {
-                if (std::holds_alternative<ByteSliceType>(native.parameters[i])) out << c_text::const_prefix;
-                write_byte_pointer(out) << writer_text::list_separator;
-                write_c_type(out, ScalarType::USize, module);
-            }
-        });
+        auto signature = [&](bool opaque) {
+            if (opaque && is_nullable_owner(native.result_type)) out << c_text::opaque_pointer;
+            else write_return_type(out, native.result_type, module);
+            out << c_text::function_pointer;
+            if (native.parameters.empty()) out << c_text::void_type;
+            writer_text::write_comma_list(out, native.parameters.size(), [&](std::size_t i) {
+                if (const auto* type = std::get_if<NativeValueType>(&native.parameters[i])) {
+                    if (opaque && std::holds_alternative<OwnedBytePtr>(*type)) out << c_text::opaque_pointer;
+                    else write_c_type(out, native_value_type(*type), module);
+                } else if (std::holds_alternative<NativeReadPointer>(native.parameters[i])) {
+                    write_c_type(out << c_text::const_prefix, OwnedBytePtr{}, module);
+                } else {
+                    if (std::holds_alternative<ByteSliceType>(native.parameters[i])) out << c_text::const_prefix;
+                    write_byte_pointer(out) << writer_text::list_separator;
+                    write_c_type(out, ScalarType::USize, module);
+                }
+            });
+        };
+        signature(false);
+        switch (native_abi(native)) {
+        case NativeAbi::Exact: break;
+        case NativeAbi::ByteIO: out << c_text::byte_io_signature; break;
+        case NativeAbi::Digest32: out << c_text::digest_signature; break;
+        case NativeAbi::OpaqueStorage:
+            out << c_text::alternative_signature;
+            signature(true);
+            break;
+        }
         out << c_text::import_check_end;
     }
 }

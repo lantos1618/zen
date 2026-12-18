@@ -1,0 +1,18 @@
+// Two sets of ripples, one for each color channel.
+wave = (n: usize) usize {
+    phase = n % 512;
+    phase < 256 ? phase
+    511 - phase
+}
+
+rings = (x: usize, y: usize) usize {
+    (x * x + y * y) / 13
+}
+
+pixel* = (x: usize, y: usize, frame: usize) usize {
+    time = frame * 5;
+    a = wave(rings(x, y) + time);
+    b = wave(rings(159 - x, 95 - y) + time);
+    c = wave(a + b + time);
+    (a << 16) | (c << 8) | b
+}

@@ -1,0 +1,46 @@
+{Module, target} = @pkg.builtin
+{take_address, empty_allocation, allocation_unchecked} = @pkg.std.mem
+{into_word_unchecked, from_word_unchecked} = @pkg.std.atomic_words
+{read, write, close} = provider()
+
+provider = () Module {
+    target.os ?
+        | .Linux => @pkg.std.syscall
+        | _ => @pkg.std.os_posix
+}
+
+read_into = (fd: i32, storage: Allocation) Res<ReadChunk, Allocation> {
+    size = storage.capacity();
+    take_address(storage) ? .Some(address) => read_at(fd, into_word_unchecked(address), size)
+    Res.Ok(ReadChunk(address: Res.None(), capacity: 0, count: 0))
+}
+
+read_at = (fd: i32, address: usize, capacity: usize) Res<ReadChunk, Allocation> {
+    result = read(fd, address, capacity);
+    count :: usize = result ? | .Some(n) => n | .None => 0;
+    chunk = ReadChunk(address: from_word_unchecked(address), capacity: capacity, count: count);
+    result ? .Some(_) => Res.Ok(chunk)
+    Res.Err(chunk.take_storage())
+}
+
+ReadChunk.impl(ReadBufferTrait, {
+    slice = (self: Ptr<ReadChunk>) Slice<u8> { self.address.slice_unchecked(self.count) },
+    take_storage = (self: ReadChunk) Allocation {
+        size = self.capacity;
+        self.address ? .Some(address) => allocation_unchecked(address, size)
+        empty_allocation()
+    }
+})
+
+write_all = (fd: i32, bytes: Slice<u8>) bool {
+    start :: usize = 0;
+    while(start < bytes.len(), {
+        count :: usize = write(fd, bytes, start) ? | .Some(n) => n | .None => 0;
+        count == 0 ? false
+        start = start + count;
+    });
+    true
+}
+
+// A failed close can already have freed the descriptor. Never retry it.
+close_fd = (fd: i32) bool { close(fd) }

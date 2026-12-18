@@ -1,51 +1,152 @@
-// Executes the verified IR dump on the 64-bit bootstrap target.
-const integerLimits = { u8: 255n, u16: 65535n, usize: (1n << 64n) - 1n };
-const annotation = / \[[^\]]*\]/g;
+// Executes the verified IR dump using the little-endian, 64-bit bootstrap ABI.
+const integerBits = { u8: 8, u16: 16, u32: 32, u64: 64, usize: 64, i8: 8, i16: 16, i32: 32, i64: 64, isize: 64 };
+const { readModule } = require("../src/backends/module");
 
-function readModule(text) {
-    const functions = new Map();
-    const names = new Map();
-    let current, step;
-    for (const line of text.split("\n")) {
-        const declaration = /^(extern )?fn (f\d+) (\w+)\(/.exec(line);
-        if (declaration) {
-            const [, external, id, name] = declaration;
-            const symbol = / = c\.symbol\("[^"]+", "([^"]+)"\)$/.exec(line)?.[1];
-            current = { name, external, symbol, values: new Map(), steps: new Map() };
-            functions.set(id, current);
-            if (!external && !line.includes("[owner ") && !line.includes("[specialization ")) names.set(name, id);
-            continue;
-        }
-        const value = /^    (v\d+): (.+?) = (.+)$/.exec(line);
-        if (value) {
-            current.values.set(value[1], { type: value[2], operation: value[3].replace(annotation, "") });
-            continue;
-        }
-        const instruction = /^  (s\d+): (.+)$/.exec(line);
-        if (instruction) {
-            step = { operation: instruction[2], arms: new Map() };
-            current.steps.set(instruction[1], step);
-            continue;
-        }
-        const entry = /^  entry (s\d+)$/.exec(line);
-        if (entry) current.entry = entry[1];
-        const arm = /^    (?:case )?(ok|err|\d+(?:, \d+)*)(?: bind (\w+@\d+): .+)? -> return (v\d+)$/.exec(line);
-        if (arm) {
-            for (const tag of arm[1].split(", ")) step.arms.set(tag, { binding: arm[2], result: arm[3] });
-        }
+class IRTrap extends RangeError {}
+
+class Reference {
+    constructor(read, write) {
+        this.read = read;
+        this.write = write;
     }
-    return { functions, names };
+
+    field(slot) {
+        return new Reference(() => this.read().get(slot), value => {
+            const record = new Map(this.read());
+            record.set(slot, value);
+            this.write(record);
+        });
+    }
 }
 
 function checked(result, type) {
-    if (!Object.hasOwn(integerLimits, type) || result < 0n || result > integerLimits[type]) {
-        throw new RangeError(`integer out of range for ${type}`);
+    if (type === "f32") return Math.fround(result);
+    if (type === "f64") return result;
+    const narrow = type.startsWith("i") ? BigInt.asIntN : BigInt.asUintN;
+    if (typeof result !== "bigint" || !Object.hasOwn(integerBits, type) || narrow(integerBits[type], result) !== result) {
+        throw new IRTrap(`integer out of range for ${type}`);
     }
     return result;
 }
 
+function hostValue(value, type) {
+    if (type === "bool") return Boolean(value);
+    if (type === "f32" || Object.hasOwn(integerBits, type)) return checked(value, type);
+    return value;
+}
+
+// Consume the compiler's once-rounded IEEE bits, including f32 half-way cases.
+function decimal(definition) {
+    const encoded = definition.plan.find(annotation => annotation.startsWith(" [bits "));
+    if (!encoded) return checked(Number(definition.operation), definition.type);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, BigInt(encoded.slice(7, -1)), true);
+    return definition.type === "f32" ? view.getFloat32(0, true) : view.getFloat64(0, true);
+}
+
+function nonzero(value) {
+    if (value === 0n) throw new IRTrap("division by zero");
+    return value;
+}
+
+function byteRange(bytes, begin, count) {
+    if (begin < 0n || count < 0n || begin + count > BigInt(bytes.length)) {
+        throw new IRTrap("IR byte range out of bounds");
+    }
+    return bytes.subarray(Number(begin), Number(begin + count));
+}
+
+function addressBytes(address) {
+    return address.tag === "none" ? new Uint8Array() : address.payload;
+}
+
+const memory = {
+    view: (address, length) => byteRange(addressBytes(address), 0n, length),
+    copy(address, offset, source, begin, count) {
+        if (count !== 0n) byteRange(addressBytes(address), offset, count).set(byteRange(source, begin, count));
+        return address;
+    },
+    store_byte(address, offset, byte) {
+        byteRange(addressBytes(address), offset, 1n)[0] = Number(byte);
+        return address;
+    }
+};
+
+function align(offset, alignment) {
+    return Math.ceil(offset / alignment) * alignment;
+}
+
+function recordLayouts(types) {
+    const layouts = new Map();
+    for (const [type, bits] of Object.entries(integerBits)) {
+        const size = bits / 8;
+        const format = (bits === 64 ? "Big" : "") + (type.startsWith("i") ? "Int" : "Uint") + bits;
+        layouts.set(type, { size, alignment: size,
+            read: (bytes, at) => BigInt(bytes["get" + format](at, true)),
+            write: (bytes, at, value) => bytes["set" + format](at, bits === 64 ? value : Number(value), true) });
+    }
+    for (const size of [4, 8]) {
+        const bits = size * 8;
+        layouts.set("f" + bits, { size, alignment: size,
+            read: (bytes, at) => bytes["getFloat" + bits](at, true),
+            write: (bytes, at, value) => bytes["setFloat" + bits](at, value, true) });
+    }
+    layouts.set("bool", { size: 1, alignment: 1, read: (bytes, at) => Boolean(bytes.getUint8(at)),
+        write: (bytes, at, value) => bytes.setUint8(at, Number(value)) });
+
+    function resolve(type) {
+        if (layouts.has(type)) return layouts.get(type);
+        const definition = /^(record|variant) \w+ \{(.*)\}$/.exec(types.get(type));
+        if (!definition) throw new Error(`unsupported byte layout for IR type ${type}`);
+        const [, kind, members] = definition;
+        const fields = (members ? members.split(", ") : []).map(member => {
+            const [slot, , payload] = member.split(/:? /);
+            return { slot, layout: payload && resolve(payload) };
+        });
+        const layout = kind === "variant" ? variantLayout(fields) : recordLayout(fields);
+        layouts.set(type, layout);
+        return layout;
+    }
+    return resolve;
+}
+
+function recordLayout(fields) {
+    let size = 0, alignment = 1;
+    for (const field of fields) {
+        field.offset = align(size, field.layout.alignment);
+        size = field.offset + field.layout.size;
+        alignment = Math.max(alignment, field.layout.alignment);
+    }
+    return {
+        size: align(size, alignment), alignment,
+        read: (bytes, at) => new Map(fields.map(({ slot, offset, layout }) => [slot, layout.read(bytes, at + offset)])),
+        write(bytes, at, record) {
+            for (const { slot, offset, layout } of fields) layout.write(bytes, at + offset, record.get(slot));
+        }
+    };
+}
+
+function variantLayout(fields) {
+    const alignment = Math.max(4, ...fields.map(({ layout }) => layout?.alignment ?? 1));
+    const payloadOffset = align(4, alignment);
+    const payloadSize = Math.max(0, ...fields.map(({ layout }) => layout?.size ?? 0));
+    return {
+        size: align(payloadOffset + payloadSize, alignment), alignment,
+        read(bytes, at) {
+            const tag = bytes.getUint32(at, true);
+            if (tag >= fields.length) throw new IRTrap("invalid IR record tag");
+            return { tag: String(tag), payload: fields[tag].layout?.read(bytes, at + payloadOffset) };
+        },
+        write(bytes, at, { tag, payload }) {
+            bytes.setUint32(at, Number(tag), true);
+            fields[tag].layout?.write(bytes, at + payloadOffset, payload);
+        }
+    };
+}
+
 function interpretIR(text, imports = new Map()) {
-    const { functions, names } = readModule(text);
+    const { types, functions, names } = readModule(text);
+    const layoutOf = recordLayouts(types);
     return (name, ...args) => {
         let fuel = 100_000;
         function tick() {
@@ -54,11 +155,12 @@ function interpretIR(text, imports = new Map()) {
         function call(id, parameters, depth = 0) {
             if (depth >= 128) throw new RangeError("IR call depth exceeded");
             const fn = functions.get(id);
-            if (!fn) throw new Error("unknown IR function");
+            if (!fn) throw new Error(`unknown IR function ${id ?? name}`);
             if (fn.external) {
-                const invoke = imports.get(fn.symbol);
-                if (!invoke) throw new Error(`unbound IR import ${fn.symbol ?? fn.name}`);
-                return invoke(...parameters);
+                const binding = fn.symbol ?? fn.name;
+                const invoke = imports.get(binding);
+                if (!invoke) throw new Error(`unbound IR import ${binding}`);
+                return hostValue(invoke(...parameters), fn.result);
             }
 
             const locals = new Map();
@@ -75,28 +177,84 @@ function interpretIR(text, imports = new Map()) {
                 return true;
             }
 
-            function value(id) {
-                tick();
+            function definitionOf(id) {
                 const definition = fn.values.get(id);
                 if (!definition) throw new Error(`undefined IR value ${id} in ${fn.name}`);
-                const { type, operation } = definition;
+                return definition;
+            }
+
+            function place(id) {
+                const { type, operation } = definitionOf(id);
+                if (/^(?:mut)?ptr /.test(types.get(type))) return value(id);
+                const [op, a, , slot] = operation.split(" ");
+                if (op === "field") return place(a).field(slot);
+                if (op === "load") return new Reference(() => locals.get(a), value => locals.set(a, value));
+                if (/^p\d+$/.test(op)) {
+                    const index = Number(op.slice(1));
+                    return new Reference(() => parameters[index], value => { parameters[index] = value; });
+                }
+                throw new Error(`IR value ${id} is not an addressable place`);
+            }
+
+            function value(id) {
+                tick();
+                const { type, operation } = definitionOf(id);
                 const [op, a, b, c] = operation.split(" ");
-                if (/^\d+$/.test(op)) return type === "bool" ? op !== "0" : checked(BigInt(op), type);
-                if (/^p\d+$/.test(op)) return type === "bool" ? Boolean(parameters[+op.slice(1)]) : parameters[+op.slice(1)];
+                if (/^\d+\.\d+$/.test(op)) return decimal(definitionOf(id));
+                if (/^-?\d+$/.test(op)) return type === "bool" ? op !== "0" : checked(BigInt(op), type);
+                if (/^p\d+$/.test(op)) return hostValue(parameters[Number(op.slice(1))], type);
                 const left = () => value(a.slice(0, -1));
                 switch (op) {
                 case "load":
                     if (!locals.has(a)) throw new Error(`undefined IR binding ${a}`);
                     return locals.get(a);
-                case "field": return value(a).get(c);
+                case "field": {
+                    const receiver = value(a);
+                    return (receiver instanceof Reference ? receiver.read() : receiver).get(c);
+                }
+                case "consume": return value(a);
+                case "borrow": return place(a);
+                case "replace": {
+                    // The C backend evaluates the replacement before reading the old value.
+                    const replacement = value(b);
+                    const target = place(a.slice(0, -1));
+                    const previous = target.read();
+                    target.write(replacement);
+                    return previous;
+                }
                 case "some": case "ok": case "err": return { tag: op, payload: value(a) };
                 case "none": return { tag: "none" };
                 case "unit": return undefined;
                 case "eq": return left() === value(b);
                 case "ne": return left() !== value(b);
-                case "ult": return left() < value(b);
+                case "negate": return checked(-value(a), type);
+                case "slt": case "flt": case "ult": return left() < value(b);
                 case "checked_add": return checked(left() + value(b), type);
                 case "checked_sub": return checked(left() - value(b), type);
+                case "checked_mul": return checked(left() * value(b), type);
+                case "checked_div": return checked(left() / nonzero(value(b)), type);
+                case "checked_rem": return checked(left() % nonzero(value(b)), type);
+                case "bit_and": return left() & value(b);
+                case "bit_or": return left() | value(b);
+                case "widen": return BigInt(value(a));
+                case "shl": return BigInt.asUintN(integerBits[type], left() << BigInt(b));
+                case "slice_len": return BigInt(value(a).length);
+                case "slice_index": return BigInt(byteRange(left(), value(b), 1n)[0]);
+                case "record_bytes": {
+                    const layout = layoutOf(definitionOf(a).type);
+                    const bytes = new Uint8Array(layout.size);
+                    layout.write(new DataView(bytes.buffer), 0, value(a));
+                    return bytes;
+                }
+                case "record_at": {
+                    const source = left();
+                    const index = value(b);
+                    const layout = layoutOf(type);
+                    if (!layout.size) throw new IRTrap("empty IR record layout");
+                    const size = BigInt(layout.size);
+                    const bytes = byteRange(source, index * size, size);
+                    return layout.read(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), 0);
+                }
                 case "and_then": return left() && value(b);
                 case "or_else": return left() || value(b);
                 case "not": return !value(a);
@@ -116,7 +274,7 @@ function interpretIR(text, imports = new Map()) {
                     return { tag, payload: payload && value(payload) };
                 }
                 }
-                const list = /^(bytes|record|call f\d+)\((.*)\)$/.exec(operation);
+                const list = /^(bytes|record|call f\d+|memory\.\w+)\((.*)\)$/.exec(operation);
                 if (!list) throw new Error(`unsupported IR operation: ${operation}`);
                 const operands = list[2] ? list[2].split(", ") : [];
                 if (list[1] === "bytes") return Uint8Array.from(operands, Number);
@@ -126,7 +284,9 @@ function interpretIR(text, imports = new Map()) {
                         return [slot, value(operand)];
                     }));
                 }
-                return call(list[1].slice("call ".length), operands.map(value), depth + 1);
+                const arguments_ = operands.map(value);
+                if (list[1].startsWith("memory.")) return memory[list[1].slice("memory.".length)](...arguments_);
+                return call(list[1].slice("call ".length), arguments_, depth + 1);
             }
 
             try {
@@ -150,7 +310,7 @@ function interpretIR(text, imports = new Map()) {
                     const branch = /^(loop|if) (.+) then (return v\d+|s\d+) else (s\d+)$/.exec(op);
                     if (branch) {
                         if (test(branch[2])) {
-                            if (branch[1] === "if") return value(branch[3].slice("return ".length));
+                            if (branch[3].startsWith("return ")) return value(branch[3].slice("return ".length));
                             next = branch[3];
                         } else next = branch[4];
                         continue;
@@ -174,4 +334,4 @@ function interpretIR(text, imports = new Map()) {
     };
 }
 
-module.exports = { interpretIR };
+module.exports = { interpretIR, IRTrap, Reference };

@@ -1,0 +1,136 @@
+{records} = @pkg.local.storage
+{IrCallPlan, IrCallTarget} = @pkg.local.ir
+{ExprId} = @pkg.local.operands
+{NativeBinding, CheckedSignature, declaration_error} = @pkg.local.signature_table
+{empty_span} = @pkg.local.syntax
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+
+adapter_error = (symbol: Span) CompileError { error_at(DiagnosticCode.UnsupportedFFIAdapter(), symbol) }
+
+EmitScope.impl(ExportPolicyTrait, {
+    embedded = (self: EmitScope) bool { self.request.end != 0 },
+    exports = (self: EmitScope, table: Ptr<SignatureTable>, index: usize) bool {
+        self.embedded() ? index == self.root.index
+        table.at(index).exported != 0
+    }
+})
+
+dependencies = (table: Ptr<SignatureTable>, scope: EmitScope) Dependencies {
+    Dependencies(scope: scope, functions: records<FunctionId>(table.mem()), queued: records<Queued>(table.mem()))
+}
+
+has_templates = (table: Ptr<SignatureTable>) bool {
+    index :: usize = 0;
+    while(index < table.len(), {
+        table.at(index).is_interface_template() ? true
+        index = index + 1;
+    });
+    false
+}
+
+accepts_binding = (adapter: ImportAdapter, binding: NativeBinding) bool {
+    adapter ?
+        | .C => !binding.javascript()
+        | .JavaScript => !binding.c_import()
+        | .Direct => !binding.javascript() && !binding.c_import()
+}
+
+Dependencies.impl(DependencyQueueTrait, {
+    // An embedded artifact may use only a subset of this module's imports.
+    unsupported_import = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, adapter: ImportAdapter) Span {
+        count = self.count(table);
+        slot :: usize = 0;
+        while(slot < count, {
+            fn = table.at(self.index(slot));
+            fn.native.symbol.end != 0 && !accepts_binding(adapter, fn.native) ? fn.native.symbol
+            slot = slot + 1;
+        });
+        empty_span()
+    },
+
+    prepare = (self: MutPtr<Dependencies>, table: Ptr<SignatureTable>) Res<CompileError> {
+        // With no specializations the signature table is already the worklist.
+        !self.scope.embedded() && !has_templates(table) ? Res.None()
+        index :: usize = 0;
+        while(index < table.len(), {
+            root = self.scope.embedded() ?
+                | true => index == self.scope.root.index
+                | false => !table.at(index).is_interface_template();
+            !self.queued.push_mut(Queued(value: root.as_usize())) ? failed_collection(self.scope)
+            root && !self.functions.push_mut(FunctionId(index: index)) ? failed_collection(self.scope)
+            index = index + 1;
+        });
+        Res.None()
+    },
+
+    next_definition = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, start: usize) Definition {
+        slot ::= start;
+        count = self.count(table);
+        while(slot < count, {
+            index = self.index(slot);
+            fn = table.at(index);
+            // Imported callees stay in the dependency list for linking. Only the
+            // selected root must have a body even when it names an import.
+            (fn.body != 0 || (self.scope.embedded() && slot == 0)) ?
+                Definition(index: index, next: slot + 1, done: false)
+            slot = slot + 1;
+        });
+        Definition(index: 0, next: slot, done: true)
+    },
+
+    collect = (self: MutPtr<Dependencies>, body: Ptr<LoweredBody>) bool {
+        (self.functions.len() == self.queued.len()) ? true
+        index :: usize = 0;
+        while(index < body.expression_count(), {
+            index = index + 1;
+            !enqueue_plan(self, body.table, body.call_plan(ExprId(index: index))) ? false
+        });
+        true
+    },
+
+    count = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>) usize {
+        self.queued.len() == 0 ? table.len()
+        self.functions.len()
+    },
+    index = (self: Ptr<Dependencies>, slot: usize) usize {
+        self.queued.len() == 0 ? slot
+        self.functions.at(slot).index
+    },
+    release = (self: Dependencies) () {
+        self.queued.release();
+        self.functions.release()
+    }
+})
+
+enqueue = (deps: MutPtr<Dependencies>, id: FunctionId) bool {
+    deps.queued.at(id.index).value != 0 ? true
+    deps.queued.set_mut(id.index, Queued(value: 1)) && deps.functions.push_mut(id)
+}
+
+enqueue_plan = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, plan: Res<IrCallPlan>) bool {
+    plan ? .Some(call) => enqueue_call(deps, table, call.target)
+    true
+}
+
+enqueue_call = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, target: IrCallTarget) bool {
+    target ? | .Function(id) => enqueue_function(deps, table, id) | .Memory(_) => true
+}
+
+enqueue_function = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, id: FunctionId) bool {
+    !enqueue(deps, id) ? false
+    !deps.scope.embedded() ? true
+    binding = table.at(id.index).native;
+    !binding.callback() ? true
+    table.callback_target(binding) ? .Some(target) => enqueue(deps, target)
+    false
+}
+
+unsupported_body = (scope: EmitScope, table: Ptr<SignatureTable>, index: usize) Res<CompileError> {
+    scope.embedded() ? Res.Some(error_at(DiagnosticCode.UnsupportedSyntax(), scope.request))
+    signature = table.at(index);
+    Res.Some(declaration_error(signature.origin, DiagnosticCode.UnsupportedSyntax(), signature.name))
+}
+
+failed_collection = (scope: EmitScope) Res<CompileError> {
+    Res.Some(error_at(DiagnosticCode.AllocationFailed(), scope.request))
+}

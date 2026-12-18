@@ -1,0 +1,47 @@
+{AllocatorTrait, DynVec} = @pkg.std.mem
+{sock_receive} = @pkg.std.sock_native
+
+AddressFamily* = | IPv4 | IPv6
+SocketKind* = | Stream | Datagram
+Shutdown* = | Read | Write | Both
+
+// A negative fd indicates failure. Close each live descriptor once.
+// A successful mailbox handoff transfers that responsibility to the receiver.
+Socket* = { fd*: i32 }
+open_socket*: (family: AddressFamily, kind: SocketKind) Socket
+listen_local*: (port: usize, backlog: i32) Socket
+
+SocketTrait*<T> = {
+    port: (self: T) usize,
+    accept: (self: T) T,
+    write: (self: T, text: Slice<u8>) bool,
+    write_range: (self: T, text: Slice<u8>, start: usize, length: usize) bool,
+    shutdown: (self: T, mode: Shutdown) bool,
+    finish: (self: T) (),
+    close: (self: T) ()
+}
+
+Socket.impl(SocketTrait, {
+    port*: (self: Socket) usize,
+    accept*: (self: Socket) Socket,
+    write*: (self: Socket, text: Slice<u8>) bool,
+    write_range*: (self: Socket, text: Slice<u8>, start: usize, length: usize) bool,
+    shutdown*: (self: Socket, mode: Shutdown) bool,
+    // finish shuts down writes and discards queued input before closing.
+    finish*: (self: Socket) (),
+    close*: (self: Socket) ()
+})
+
+// Return the current receive buffer after appending, even when growth fails.
+release_receive_unchecked*: () ()
+
+// Append up to limit bytes with the caller's allocator.
+// EOF, errors and a zero limit return false.
+read* = <A: AllocatorTrait>(self: Socket, out: MutPtr<DynVec<A>>, limit: usize) bool {
+    limit == 0 ? false
+    chunk = sock_receive(self.fd, limit, true);
+    chunk.len() == 0 ? false
+    appended = out.append_range_into(chunk, 0, chunk.len());
+    release_receive_unchecked();
+    appended
+}

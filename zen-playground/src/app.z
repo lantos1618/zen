@@ -1,0 +1,285 @@
+{Reply, Preview} = @pkg.local.preview
+{status, line, clear_console, panels, show_code, compile, start_worker, stop_worker,
+ arm_timeout, cancel_timeout, cancel_tick, schedule_tick, request_frame, paint, playback,
+ set_layout, select_range, reduced_motion, visible, restore_files, file_count,
+ file_names, file_content, current_file, concat, show_file, create_file, delete_file,
+ FileAction, ask, warn} = @pkg.local.browser
+{Project, same, available} = @pkg.local.project
+{diagnostic, utf16} = @pkg.local.editor
+
+insert: (value: Slice<u8>) ()
+ffi.bind(insert, js.import("editor", "insert"))
+
+Settings = {
+    | run_key = "Enter"
+    | close_key = "Escape"
+    | indent_key = "Tab"
+    | indent = "    "
+    | context_lines: usize = 3
+    | preview = "preview"
+    | javascript = "js"
+    | timeout_ms: usize = 3000
+    | frame_ms: usize = 50
+    | initial_source = "answer* = () usize { 42 }\n"
+}
+
+Text = {
+    | show_editor = "Show editor"
+    | expand = "Expand output"
+    | ok = "ok"
+    | error = "error"
+    | dirty = "dirty"
+    | edited = "Edited · Run to update"
+    | compiling = "Compiling…"
+    | compiled = "✓ Compiled main.z in "
+    | starting = "Starting…"
+    | ready = "Web preview"
+    | failed = "Error"
+    | timeout = "Program stopped after 3 seconds. Check for an infinite loop."
+    | result = "main() → "
+    | play = "Play animation"
+    | pause = "Pause animation"
+    | create = "New module name"
+    | add_button = "Add module"
+    | remove_button = "Remove file"
+    | reset_button = "Reset example"
+    | discard = "Discard edits to this example?"
+    | remove = "Remove the active file from this example?"
+    | invalid = "Use a unique module name, such as helpers."
+    | select = "Output selected"
+    | copied = "Output copied"
+}
+
+// Compile replies can arrive after a new request or an edit. Keep the
+// displayed animation independent of the source revision being edited.
+Build* = { revision: usize, preview: bool, dirty: bool }
+Frame* = | Empty | Image: usize
+Animation* = {
+    frame: Frame, paused: bool,
+
+    next = (self: Animation) () {
+        cancel_tick();
+        (self.paused || !visible()) ? ()
+        self.frame ? | .Image(_) => schedule_tick(Settings.frame_ms) | .Empty => ()
+    },
+
+    controls = (self: Animation) () {
+        self.paused ? playback(Text.play, "#play")
+        playback(Text.pause, "#pause")
+    },
+}
+Layout* = { wide: bool }
+App* = {
+    build:: Build, animation:: Animation, layout:: Layout,
+
+    stop = (self: MutPtr<App>) () {
+        cancel_tick();
+        cancel_timeout();
+        stop_worker();
+        self.animation.replace(Animation(frame: Frame.Empty(), paused: true));
+        ()
+    },
+
+    dirty = (self: MutPtr<App>) () {
+        self.build.replace(Build(revision: self.build.revision + 1, preview: self.build.preview, dirty: true));
+        status(Text.edited, Text.dirty)
+    },
+}
+
+init* = () App {
+    App(layout: Layout(wide: false), build: Build(revision: 0, preview: true, dirty: false),
+        animation: Animation(frame: Frame.Empty(), paused: true))
+}
+
+preview* = (app: MutPtr<App>) () { run(app, Settings.preview) }
+
+run* = (app: MutPtr<App>, target: Slice<u8>) () {
+    app.stop();
+    preview = same(target, Settings.preview);
+    id = app.build.revision + 1;
+    app.build.replace(Build(revision: id, preview: preview, dirty: false));
+    clear_console();
+    status(Text.compiling, "");
+    preview ? compile(id, target, Settings.javascript)
+    compile(id, target, target)
+}
+
+fail* = (app: MutPtr<App>, message: Slice<u8>) () {
+    app.stop();
+    panels(false, false, true);
+    status(Text.failed, Text.error);
+    line("", message, Text.error);
+    diagnostic(message)
+}
+
+compiled* = (app: MutPtr<App>, revision: usize, success: bool, text: Slice<u8>, elapsed: Slice<u8>) () {
+    revision != app.build.revision ? ()
+    !success ? fail(app, text)
+    panels(false, !app.build.preview, app.build.preview);
+    !app.build.preview ? emit_code(text, elapsed)
+    line(Text.compiled, elapsed, Text.ok);
+    status(Text.starting, "");
+    app.animation.replace(Animation(frame: Frame.Empty(), paused: reduced_motion()));
+    app.animation.controls();
+    arm_timeout(Settings.timeout_ms);
+    start_worker(text)
+}
+
+emit_code = (text: Slice<u8>, elapsed: Slice<u8>) () {
+    show_code(text);
+    status(elapsed, Text.ok)
+}
+
+ready = (build: Build) () {
+    build.dirty ? ()
+    status(Text.ready, Text.ok)
+}
+
+receive* = (app: MutPtr<App>, reply: Reply, bytes: Slice<u8>) () {
+    reply ?
+        | .Error => fail(app, bytes)
+        | .Result => result(app, bytes)
+        | .Line => line("", bytes, "")
+        | .Image(number) => frame(app, number, bytes)
+}
+
+result = (app: MutPtr<App>, value: Slice<u8>) () {
+    app.stop();
+    ready(app.build);
+    line(Text.result, value, "")
+}
+
+timeout* = (app: MutPtr<App>) () { fail(app, Text.timeout) }
+
+frame = (app: MutPtr<App>, number: usize, data: Slice<u8>) () {
+    cancel_timeout();
+    paint(number, data, Preview.width, Preview.height);
+    previous = app.animation.replace(Animation(frame: Frame.Image(number), paused: app.animation.paused));
+    app.animation.next();
+    previous.frame ? | .Image(_) => () | .Empty => first_frame(app.build)
+}
+
+first_frame = (build: Build) () {
+    ready(build);
+    panels(true, false, true);
+    line("", "pixel(x, y, frame) → 160 × 96", "info")
+}
+
+toggle* = (app: MutPtr<App>) () {
+    app.animation.replace(Animation(frame: app.animation.frame, paused: !app.animation.paused));
+    app.animation.controls();
+    app.animation.next()
+}
+
+visibility* = (app: Ptr<App>) () { app.animation.next() }
+
+send_frame = (number: usize) () {
+    arm_timeout(Settings.timeout_ms);
+    request_frame(number)
+}
+
+tick* = (app: Ptr<App>) () {
+    app.animation.frame ? | .Image(number) => send_frame(number + 1) | .Empty => ()
+}
+
+rewind* = (app: Ptr<App>) () {
+    cancel_tick();
+    app.animation.frame ? | .Image(_) => send_frame(0) | .Empty => ()
+}
+
+layout = (app: MutPtr<App>, wide: bool) () {
+    app.layout.replace(Layout(wide: wide));
+    wide ? set_layout(true, Text.show_editor, "#shrink")
+    set_layout(false, Text.expand, "#expand-icon")
+}
+
+expand* = (app: MutPtr<App>) () { layout(app, !app.layout.wide) }
+
+// The return value tells the host whether to suppress the default key action.
+key* = (app: MutPtr<App>, name: Slice<u8>, command: bool, shift: bool, editing: bool) bool {
+    command && same(name, Settings.run_key) ? run_shortcut(app)
+    same(name, Settings.close_key) ? close_output(app)
+    !editing || shift || !same(name, Settings.indent_key) ? false
+    insert(Settings.indent);
+    true
+}
+
+run_shortcut = (app: MutPtr<App>) bool { preview(app); true }
+close_output = (app: MutPtr<App>) bool { layout(app, false); false }
+
+jump* = (app: MutPtr<App>, file: Slice<u8>, content: Slice<u8>, start: usize, end: usize, row: usize) () {
+    layout(app, false);
+    open_file(file);
+    top :: usize = row < Settings.context_lines ? | true => 0 | false => row - Settings.context_lines;
+    select_range(utf16(content, start), utf16(content, end), top)
+}
+
+open_file* = (name: Slice<u8>) () {
+    show_file(name, !same(name, Project.main), file_count() < Project.max_files)
+}
+
+load* = (app: MutPtr<App>) () {
+    open_file(Project.main);
+    preview(app)
+}
+
+// Compare the actual draft with its example. Undo can restore the original even
+// if the displayed build still needs refreshing.
+files_changed = () bool {
+    !same(file_names(false), file_names(true)) ? true
+    i :: usize = 0;
+    count = file_count();
+    while(i < count, {
+        !same(file_content(false, i), file_content(true, i)) ? true
+        i = i + 1;
+    });
+    false
+}
+
+reset* = (app: MutPtr<App>) () {
+    files_changed() ? ask(FileAction.Reset(), Text.discard, Text.reset_button, false)
+    load(app)
+}
+
+add* = () () { ask(FileAction.Add(), Text.create, Text.add_button, true) }
+remove* = () () { ask(FileAction.Remove(), Text.remove, Text.remove_button, false) }
+
+submit* = (app: MutPtr<App>, action: FileAction, name: Slice<u8>) bool {
+    action ?
+        | .Add => add_module(app, name)
+        | .Remove => remove_file(app)
+        | .Reset => reset_example(app)
+}
+
+reset_example = (app: MutPtr<App>) bool { restore_files(); load(app); true }
+invalid_name = () bool { warn(Text.invalid); false }
+
+add_module = (app: MutPtr<App>, name: Slice<u8>) bool {
+    n = name.len();
+    1 < n && name[n - 2] == '.' && name[n - 1] == 'z' ? add_file(app, name)
+    add_file(app, concat(name, ".z"))
+}
+
+add_file = (app: MutPtr<App>, name: Slice<u8>) bool {
+    (!available(file_names(false), name) || !(file_count() < Project.max_files)) ? invalid_name()
+    create_file(name, Settings.initial_source);
+    open_file(name);
+    app.dirty();
+    true
+}
+
+remove_file = (app: MutPtr<App>) bool {
+    name = current_file();
+    same(name, Project.main) ? false
+    delete_file(name);
+    open_file(Project.main);
+    app.dirty();
+    true
+}
+
+edited* = (app: MutPtr<App>) () { app.dirty() }
+
+copied* = (success: bool) () {
+    success ? status(Text.copied, Text.ok)
+    status(Text.select, "")
+}

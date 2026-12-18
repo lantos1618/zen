@@ -1,13 +1,19 @@
-{Allocator, AppendError, Block, DynVec, GrowFailure, Layout, SystemAllocator, dyn_vec} = mem
+{dyn_vec} = @pkg.local.mem
 
 write_slice: (fd: usize, source: Slice<u8>) bool
-ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
 
-LimitedAllocator.impl(Allocator, {
-    allocate = (self: MutPtr<LimitedAllocator>, layout: Layout) Res<Block> {
-        (self.max_size < layout.size) ? Res.None()
+LimitedAllocator.impl(AllocatorTrait, {
+    allocate = (self: MutPtr<LimitedAllocator>, layout: Layout) Res<Allocation> {
         backing ::= self.backing;
+        // A zero budget simulates an allocator that reports success with a short block.
+        (self.max_size == 0) ? backing.allocate(Layout(size: 0, align: layout.align))
+        (self.max_size < layout.size) ? Res.None()
         backing.allocate(layout)
+    },
+    free = (self: MutPtr<LimitedAllocator>, allocation: Allocation) () {
+        backing ::= self.backing;
+        backing.free(allocation)
     }
 })
 
@@ -38,6 +44,15 @@ limited_vec_reserve_then_push = (vec: DynVec<LimitedAllocator>, capacity: usize,
 }
 
 limited_vec_append = (vec: MutPtr<DynVec<LimitedAllocator>>, bytes: Slice<u8>) Res<AppendError> { vec.append(bytes) }
+
+limited_vec_append_bytes = (vec: DynVec<LimitedAllocator>, bytes: Slice<u8>) Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>> {
+    vec.append_owned(bytes)
+}
+
+limited_vec_append_range_reserving = (vec: DynVec<LimitedAllocator>, bytes: Slice<u8>, begin: usize,
+                                      count: usize, minimum: usize) Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>> {
+    vec.append_range_reserving(bytes, begin, count, minimum)
+}
 
 limited_vec_recover = (result: Res<DynVec<LimitedAllocator>, GrowFailure<LimitedAllocator>>) DynVec<LimitedAllocator> {
     result ?

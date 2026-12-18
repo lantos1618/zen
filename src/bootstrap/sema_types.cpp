@@ -90,36 +90,40 @@ static bool is_owned_pointer(const Ast& ast, TypeSyntaxId id, const TypeBindings
     return argument && named_scalar(ast, *argument, types) == ScalarType::U8;
 }
 
+static std::optional<NativeParameter> classify_native_type(const Ast& ast, TypeSyntaxId id) {
+    if (const auto scalar = named_scalar(ast, id)) return NativeValueType{*scalar};
+    const auto* applied = std::get_if<AppliedType>(&ast.type_syntax.at(id.index).node);
+    if (!applied || applied->arguments.size() != 1) return std::nullopt;
+    const auto argument = applied->arguments.front();
+    const auto builtin = find_builtin(BuiltinKind::Type, source_text(ast.source, applied->name));
+    if (builtin == Builtin::ResType) {
+        if (is_owned_pointer(ast, argument)) return NativeValueType{OptionalType{OwnedBytePtr{}}};
+        const auto element = type_argument(ast, argument, Builtin::PtrType);
+        if (element && named_scalar(ast, *element) == ScalarType::U8) return NativeReadPointer{};
+    }
+    if (named_scalar(ast, argument) != ScalarType::U8) return std::nullopt;
+    if (builtin == Builtin::SliceType) return ByteSliceType{};
+    if (builtin == Builtin::MutSliceType) return NativeWriteBuffer{};
+    if (builtin == Builtin::OwnedPtrType) return NativeValueType{OwnedBytePtr{}};
+    return std::nullopt;
+}
+
 ValueType native_result(const Ast& ast, TypeSyntaxId id) {
-    if (const auto scalar = named_scalar(ast, id)) return *scalar;
-    if (std::holds_alternative<UnitType>(ast.type_syntax.at(id.index).node)) return UnitType{};
-    const auto payload = type_argument(ast, id, Builtin::ResType);
-    if (payload && is_owned_pointer(ast, *payload)) return OptionalType{OwnedBytePtr{}};
-    const auto element = type_argument(ast, id, Builtin::SliceType);
-    if (element && named_scalar(ast, *element) == ScalarType::U8) return ByteSliceType{};
-    throw Diagnostic{DiagnosticCode::ExpectedScalarNativeType, ast.type_syntax.at(id.index).span};
+    const auto& syntax = ast.type_syntax.at(id.index);
+    if (std::holds_alternative<UnitType>(syntax.node)) return UnitType{};
+    if (const auto type = classify_native_type(ast, id)) {
+        if (std::holds_alternative<ByteSliceType>(*type)) return ByteSliceType{};
+        if (const auto* value = std::get_if<NativeValueType>(&*type);
+            value && !std::holds_alternative<OwnedBytePtr>(*value)) {
+            return native_value_type(*value);
+        }
+    }
+    throw Diagnostic{DiagnosticCode::ExpectedScalarNativeType, syntax.span};
 }
 
 NativeParameter native_parameter(const Ast& ast, TypeSyntaxId id) {
-    if (const auto scalar = named_scalar(ast, id)) return NativeValueType{*scalar};
-    if (is_owned_pointer(ast, id)) return NativeValueType{OwnedBytePtr{}};
-    const auto payload = type_argument(ast, id, Builtin::ResType);
-    if (payload && is_owned_pointer(ast, *payload)) return NativeValueType{OptionalType{OwnedBytePtr{}}};
-    if (payload) {
-        const auto element = type_argument(ast, *payload, Builtin::PtrType);
-        if (element && named_scalar(ast, *element) == ScalarType::U8) return NativeReadPointer{};
-    }
-    const auto& type = ast.type_syntax.at(id.index);
-    if (const auto* applied = std::get_if<AppliedType>(&type.node)) {
-        const auto name = source_text(ast.source, applied->name);
-        if (applied->arguments.size() == 1 &&
-            named_scalar(ast, applied->arguments.front()) == ScalarType::U8) {
-            const auto builtin = find_builtin(BuiltinKind::Type, name);
-            if (builtin == Builtin::SliceType) return ByteSliceType{};
-            if (builtin == Builtin::MutSliceType) return NativeWriteBuffer{};
-        }
-    }
-    throw Diagnostic{DiagnosticCode::ExpectedNativeParameter, type.span};
+    if (const auto type = classify_native_type(ast, id)) return *type;
+    throw Diagnostic{DiagnosticCode::ExpectedNativeParameter, ast.type_syntax.at(id.index).span};
 }
 
 std::optional<RecordType> named_record(const Ast& ast, TypeSyntaxId id, const RecordNames& records,
@@ -258,6 +262,11 @@ std::optional<PointerSyntax> pointer_syntax(const Ast& ast, TypeSyntaxId id) {
     return std::nullopt;
 }
 
+static Diagnostic invalid_receiver(const Ast& ast, PointerSyntax pointer) {
+    return {pointer.writable ? DiagnosticCode::InvalidMutableReceiver : DiagnosticCode::InvalidSharedReceiver,
+            ast.type_syntax.at(pointer.target.index).span};
+}
+
 CheckedFunction check_signature(const Ast& ast, const Function& declaration,
                                 const RecordNames& records, const TypeBindings* types) {
     const auto result = resolve_type(ast, *declaration.return_annotation, records, types);
@@ -274,28 +283,47 @@ CheckedFunction check_signature(const Ast& ast, const Function& declaration,
             continue;
         }
         const auto target = named_record(ast, receiver->target, records, types);
-        const bool leading_required = receiver->writable || std::holds_alternative<ByteSliceType>(result);
-        if (!target || (leading_required && !signature.parameters.empty())) {
-            const auto error = receiver->writable ? DiagnosticCode::InvalidMutableReceiver
-                                                  : DiagnosticCode::InvalidSharedReceiver;
-            throw Diagnostic{error, ast.type_syntax.at(receiver->target.index).span};
-        }
+        // Returned byte views borrow their first argument. Other functions
+        // check record loans independently at each argument position.
+        const bool leading_required = std::holds_alternative<ByteSliceType>(result);
+        if (!target || (leading_required && !signature.parameters.empty())) throw invalid_receiver(ast, *receiver);
         signature.parameters.push_back(RecordPtr{*target, receiver->writable});
     }
     return signature;
 }
 
 TraitType resolve_trait_type(const Ast& ast, TypeSyntaxId id,
-                            const RecordNames& records) {
-    const auto& syntax = ast.type_syntax.at(id.index).node;
-    if (std::holds_alternative<SelfType>(syntax)) return SelfType{};
+                             const RecordNames& records, TraitPosition position) {
+    const auto& type = ast.type_syntax.at(id.index);
+    const auto is_receiver = [&](TypeSyntaxId target) {
+        return std::holds_alternative<TypeParameterRef>(ast.type_syntax.at(target.index).node);
+    };
+    if (is_receiver(id)) return TypeParameterRef{};
+    const Diagnostic unsupported{DiagnosticCode::UnsupportedTraitType, type.span};
+    if (const auto ptr = pointer_syntax(ast, id)) {
+        if (position == TraitPosition::Result) throw unsupported;
+        if (is_receiver(ptr->target)) {
+            if (ptr->writable && position != TraitPosition::Receiver) throw unsupported;
+            return ReceiverPtr{ptr->writable};
+        }
+        if (position == TraitPosition::Receiver) throw unsupported;
+        const auto target = named_record(ast, ptr->target, records);
+        if (!target) throw invalid_receiver(ast, *ptr);
+        return ValueType{RecordPtr{*target, ptr->writable}};
+    }
+    if (position == TraitPosition::Receiver) throw unsupported;
 
-    const auto* applied = std::get_if<AppliedType>(&syntax);
-    if (applied && applied->arguments.size() == 2 &&
-        source_text(ast.source, applied->name) == builtin_name(Builtin::ResType) &&
-        std::holds_alternative<SelfType>(ast.type_syntax.at(applied->arguments[0].index).node)) {
-        if (const auto error = named_aggregate(ast, applied->arguments[1], records)) {
-            return SelfResultType{*error};
+    const auto* applied = std::get_if<AppliedType>(&type.node);
+    if (applied && source_text(ast.source, applied->name) == builtin_name(Builtin::ResType)) {
+        const auto& args = applied->arguments;
+        if (args.size() == 1 && is_receiver(args.front())) return OptionalReceiver{};
+        if (args.size() == 2 && (is_receiver(args[0]) || is_receiver(args[1]))) {
+            const auto payload = [&](TypeSyntaxId argument) -> TraitResult::Payload {
+                if (is_receiver(argument)) return TypeParameterRef{};
+                if (const auto concrete = named_aggregate(ast, argument, records)) return *concrete;
+                throw unsupported;
+            };
+            return TraitResult{payload(args[0]), payload(args[1])};
         }
     }
     return resolve_type(ast, id, records);

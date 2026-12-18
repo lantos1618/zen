@@ -7,13 +7,13 @@ try_empty_block = (align: usize) Res<Block> {
 }
 
 forward_result = (result: Res<Block>) Res<Block> {
-    moved = result;
+    moved = consume result;
     moved
 }
 
 wrap_block = (block: Block) Res<Block> { forward_result(Res.Some(block)) }
 
-Block.impl(BlockInfo, {
+Block.impl(BlockInfoTrait, {
     size_with = (self: Ptr<Block>, extra: usize) usize { self.size + extra }
 })
 

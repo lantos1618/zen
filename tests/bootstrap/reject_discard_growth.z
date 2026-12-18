@@ -1,4 +1,4 @@
-{DynVec, SystemAllocator} = mem
+{DynVec, SystemAllocator} = @pkg.local.mem
 
 discard_growth* = (vec: DynVec<SystemAllocator>) () {
     vec.push(7);

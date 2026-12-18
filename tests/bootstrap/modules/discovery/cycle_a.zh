@@ -1,2 +1,2 @@
-{CycleB} = cycle_b
+{CycleB} = @pkg.local.cycle_b
 CycleA* = { value*: CycleB }

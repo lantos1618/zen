@@ -5,11 +5,18 @@
 
 #include <algorithm>
 #include <charconv>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
 namespace zen::sema_detail {
 namespace {
+
+// A scoped read can only evaluate offsets that cannot move or change the owner.
+bool simple_offset(const CheckedNode& node) {
+    return std::holds_alternative<IntegerConstant>(node) || std::holds_alternative<ParameterRef>(node) ||
+           std::holds_alternative<LocalRef>(node) || std::holds_alternative<MutableLocalRef>(node);
+}
 
 template <typename Float>
 double parse_decimal(std::string_view digits, bool negative, Span span, ScalarType type) {
@@ -35,8 +42,10 @@ void BodyChecker::check_through(ExprId root) {
                 throw Diagnostic{DiagnosticCode::ImmutableRebind, expr.span};
             }
             scopes_.back().emplace(name, Binding{value.node, value.type.value()});
-            check_through(payload->scope_end);
-            scopes_.back().erase(name);
+            if (payload->scope_end) {
+                check_through(*payload->scope_end);
+                scopes_.back().erase(name);
+            }
         }
     }
 }
@@ -45,6 +54,7 @@ BodyChecker::PendingExpr BodyChecker::check_expr(const Expr& expr) {
     const auto span = expr.span;
     return std::visit(Overloaded{
         [this, span](NameExpr name) { return check_name(span, name.use); },
+        [this](TraitImplementations request) { return trait_implementations(request.trait); },
         [this, span](NumberLiteral literal) -> PendingExpr {
             const auto digits = source_text(source_, literal.magnitude);
             if (digits.find('.') != std::string_view::npos) {
@@ -54,6 +64,11 @@ BodyChecker::PendingExpr BodyChecker::check_expr(const Expr& expr) {
             constant.negative = literal.negative;
             return {constant, std::nullopt, false, false,
                     literal.negative ? NumericHint::Signed : NumericHint::Default};
+        },
+        [this, span](ByteLiteral) -> PendingExpr {
+            const auto bytes = decode_string_literal(source_, span);
+            if (bytes.size() != 1) throw Diagnostic{DiagnosticCode::InvalidByteLiteral, span};
+            return {IntegerConstant{static_cast<unsigned char>(bytes.front())}, ScalarType::U8};
         },
         [this, span](StringLiteral) -> PendingExpr {
             return {StaticBytes{decode_string_literal(source_, span)}, ByteSliceType{}};
@@ -91,11 +106,33 @@ BodyChecker::PendingExpr BodyChecker::check_expr(const Expr& expr) {
         [this, span](TryResult attempt) { return check_try(attempt, span); },
         [this](const MatchPayload& payload) { return check_payload(payload); },
         [this, span](const MatchExpr& match) { return check_match(match, span); },
-        [this, span](GenericCallExpr call) {
-            return check_generic_call(function_.generic_calls.at(call.index), span);
-        },
+        [this, span](const GenericCall& call) { return check_generic_call(call, span); },
         [this](const IndexExpr& index) { return check_index(index); },
     }, expr.node);
+}
+
+BodyChecker::PendingExpr BodyChecker::trait_implementations(Span name) const {
+    if (types_) throw Diagnostic{DiagnosticCode::UnsupportedExpression, name};
+    const auto spelling = source_text(source_, name);
+    const auto trait = records_.traits.find(spelling);
+    if (trait == records_.traits.end() || find_binding(spelling)) throw Diagnostic{DiagnosticCode::UnknownTrait, name};
+
+    // A local implementation for an imported record stays in this module's scope.
+    std::unordered_set<std::string_view> local;
+    for (const auto& impl : ast_.implementations) {
+        if (impl.trait && source_text(source_, *impl.trait) == spelling) {
+            local.insert(source_text(source_, impl.target));
+        }
+    }
+    std::string names;
+    for (std::uint32_t index = 0; index < module_.records.size(); ++index) {
+        const auto& record = module_.records[index];
+        if (record.instance || !records_.named.count(record.name)) continue;
+        if (!module_.implements_trait(RecordType{index}, trait->second) && !local.count(record.name)) continue;
+        names += record.name;
+        names += '\n';
+    }
+    return {StaticBytes{std::move(names)}, ByteSliceType{}};
 }
 
 BodyChecker::PendingExpr BodyChecker::check_name(Span name, NameUse use) const {
@@ -209,7 +246,7 @@ std::uint32_t BodyChecker::variant_tag(VariantType variant, Span tag) const {
 
 std::uint32_t BodyChecker::tag_index(const ValueType& subject, Span tag, bool has_payload) const {
     const auto name = source_text(source_, tag);
-    std::uint32_t index = 0;
+    std::uint32_t index;
     if (const auto* variant = std::get_if<VariantType>(&subject)) {
         index = variant_tag(*variant, tag);
     } else {
@@ -219,9 +256,9 @@ std::uint32_t BodyChecker::tag_index(const ValueType& subject, Span tag, bool ha
         }
         const auto first = builtin_name(result ? Builtin::ResOk : Builtin::ResSome);
         const auto second = builtin_name(result ? Builtin::ResErr : Builtin::ResNone);
-        if (name == second) index = result ? result_case_index(ResultCase::Err) : 1;
-        else if (name != first) throw Diagnostic{DiagnosticCode::UnknownVariantTag, tag};
-        else if (result) index = result_case_index(ResultCase::Ok);
+        if (name == first) index = result ? result_case_index(ResultCase::Ok) : optional_case_index(OptionalCase::Some);
+        else if (name == second) index = result ? result_case_index(ResultCase::Err) : optional_case_index(OptionalCase::None);
+        else throw Diagnostic{DiagnosticCode::UnknownVariantTag, tag};
     }
     if (tagged_payload(subject, module_.variants, index).has_value() != has_payload) {
         throw Diagnostic{DiagnosticCode::ExpectedTaggedPayload, tag};
@@ -263,7 +300,7 @@ BodyChecker::PendingExpr BodyChecker::check_match(MatchExpr match, Span span) {
                          subject_span};
     }
     if (tagged && !match.has_fallback() && match.arms.size() < count) {
-        throw Diagnostic{count == 2 ? DiagnosticCode::ExpectedTaggedArms : DiagnosticCode::NonExhaustiveMatch, span};
+        throw Diagnostic{count == binary_case_count ? DiagnosticCode::ExpectedTaggedArms : DiagnosticCode::NonExhaustiveMatch, span};
     }
     MatchResult arms;
     for (auto& arm : match.arms) {
@@ -292,12 +329,7 @@ BodyChecker::PendingExpr BodyChecker::check_call(const CallExpr& call, Span span
     const auto target = names_.find(name);
     if (target != names_.end()) return check_function_call(target->second, call.arguments, span);
     if (const auto generic = generics_.find(name, generic_scope_)) {
-        std::vector<std::optional<ValueType>> types;
-        types.reserve(call.arguments.count);
-        for (std::size_t i = 0; i < call.arguments.count; ++i) {
-            types.push_back(pending_.at(function_.arguments.at(call.arguments.begin + i).value).type);
-        }
-        return check_function_call(generics_.infer(*generic, types, call.callee), call.arguments, span);
+        return check_function_call(infer_call(*generic, call.arguments, call.callee), call.arguments, span);
     }
     if (const auto native = module_.find_native(name, first_native_)) {
         const auto& function = module_.natives.at(native->index);
@@ -305,6 +337,15 @@ BodyChecker::PendingExpr BodyChecker::check_call(const CallExpr& call, Span span
         return {CheckedCall{*native, call.arguments, propagates}, function.result_type};
     }
     throw Diagnostic{DiagnosticCode::UnknownFunction, call.callee};
+}
+
+FunctionId BodyChecker::infer_call(std::size_t generic, ArgumentRange arguments, Span use) {
+    std::vector<std::optional<ValueType>> types;
+    types.reserve(arguments.count);
+    for (std::size_t i = 0; i < arguments.count; ++i) {
+        types.push_back(pending_.at(function_.arguments.at(arguments.begin + i).value).type);
+    }
+    return generics_.infer(generic, types, use);
 }
 
 BodyChecker::PendingExpr BodyChecker::check_function_call(FunctionId target, ArgumentRange arguments, Span span) {
@@ -349,7 +390,7 @@ void BodyChecker::check_stored_slice(ExprId value) const {
         std::holds_alternative<ReadField>(source->node)) {
         return;
     }
-    throw Diagnostic{DiagnosticCode::SliceFieldNeedsStableBorrow, function_.expressions.at(value).span};
+    throw Diagnostic{DiagnosticCode::SliceFieldNeedsStableBorrow, slice_origin(value)};
 }
 
 bool BodyChecker::check_argument(const Argument& argument, const ValueType& expected) {
@@ -523,10 +564,10 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
     auto& receiver = pending_.at(call.receiver);
     const auto& receiver_expr = function_.expressions.at(call.receiver);
     const auto receiver_span = receiver_expr.span;
-    const auto [begin, count] = call.arguments;
+    const auto args = call.arguments;
     const auto reject_try_arguments = [&] {
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto argument = function_.arguments.at(begin + i).value;
+        for (std::uint32_t i = 0; i < args.count; ++i) {
+            const auto argument = function_.arguments.at(args.begin + i).value;
             if (propagates_error(pending_.at(argument).node)) {
                 throw Diagnostic{DiagnosticCode::TryPlacement, function_.expressions.at(argument).span};
             }
@@ -536,7 +577,7 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
     if (receiver_name && receiver_name->use == NameUse::MethodReceiver &&
         !find_binding(source_text(source_, receiver_span))) {
         reject_try_arguments();
-        return check_qualified_call({receiver_span, call.name, {begin + 1, count - 1}}, span);
+        return check_qualified_call({receiver_span, call.name, {args.begin + 1, args.count - 1}}, span);
     }
     if (receiver.type) {
         const auto* receiver_ptr = std::get_if<RecordPtr>(&*receiver.type);
@@ -548,7 +589,7 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
                 if (const auto* borrow = std::get_if<RecordPtr>(&parameters.front()); borrow && !receiver_ptr) {
                     receiver = borrow_receiver(receiver, *borrow, receiver_span);
                 }
-                auto result = check_function_call(function, call.arguments, call.name);
+                auto result = check_function_call(function, args, call.name);
                 result.requires_immediate_use = result.borrows_local;
                 return result;
             };
@@ -558,8 +599,17 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
                 if (!method.exported && !owns_record(*type) && !can_call_bound_method(*type, method)) continue;
                 return call_method(method.function);
             }
-            if (const auto method = generics_.specialize_method(name, *type, call.name, generic_scope_)) {
-                return call_method(*method);
+            // Private extensions on imported records live only in this module.
+            const auto& record = module_.records.at(type->index);
+            if (!owns_record(*type) && !record.instance) {
+                if (auto group = methods_.find(record.name); group != methods_.end()) {
+                    if (auto member = group->second.find(name); member != group->second.end()) {
+                        return call_method(member->second);
+                    }
+                }
+            }
+            if (const auto method = generics_.find_method(name, *type, generic_scope_)) {
+                return call_method(infer_call(*method, args, call.name));
             }
         }
         const auto fallback = names_.find(name);
@@ -573,21 +623,21 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
                 const bool record_receiver = pointer && (!pointer->writable || !builtin) && callee.result_type != byte_slice &&
                     (receiver.type == ValueType{pointer->record} || receiver.type == first);
                 if (slice_receiver || record_receiver) {
-                    return check_function_call(fallback->second, call.arguments, call.name);
+                    return check_function_call(fallback->second, args, call.name);
                 }
             }
         }
     }
     reject_try_arguments();
     if (builtin == Builtin::BorrowHeapSlice) {
-        if (call.arguments.count != 2) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
+        if (args.count != 2) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
         check_borrowed_pointer(call.receiver);
-        const auto& length = function_.arguments.at(call.arguments.begin + 1);
+        const auto& length = function_.arguments.at(args.begin + 1);
         check_argument(length, ScalarType::USize);
         return {BorrowHeapSlice{call.receiver, length.value}, ByteSliceType{}};
     }
     if (builtin == Builtin::ReplaceRecord) {
-        if (call.arguments.count != 2) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
+        if (args.count != 2) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
         if (const auto* record = receiver.type ? std::get_if<RecordType>(&*receiver.type) : nullptr) {
             receiver = borrow_receiver(receiver, RecordPtr{*record, true}, receiver_span);
         }
@@ -598,34 +648,36 @@ BodyChecker::PendingExpr BodyChecker::check_method(const MethodCall& call, Span 
         if (storage_shape(pointer->record, module_).borrows_bytes) {
             throw Diagnostic{DiagnosticCode::BorrowedRecordReplacement, receiver_span};
         }
-        const auto& replacement = function_.arguments.at(call.arguments.begin + 1);
+        const auto& replacement = function_.arguments.at(args.begin + 1);
         check_argument(replacement, pointer->record);
         return {ReplaceRecord{call.receiver, replacement.value}, pointer->record};
     }
     if (builtin == Builtin::StoreByte || builtin == Builtin::CopyBytes) {
         const auto arity = builtin == Builtin::StoreByte ? 3u : 5u;
-        if (call.arguments.count != arity) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
+        if (args.count != arity) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
         const auto address = OptionalType{OwnedBytePtr{}};
         if (receiver.type != ValueType{address}) {
             throw Diagnostic{DiagnosticCode::ExpectedOwnedByteStorage, receiver_span};
         }
-        const auto& offset = function_.arguments.at(call.arguments.begin + 1);
+        const auto& offset = function_.arguments.at(args.begin + 1);
         check_argument(offset, ScalarType::USize);
         if (builtin == Builtin::CopyBytes) {
-            const auto& source = function_.arguments.at(call.arguments.begin + 2);
-            const auto& begin = function_.arguments.at(call.arguments.begin + 3);
-            const auto& count = function_.arguments.at(call.arguments.begin + 4);
+            const auto& source = function_.arguments.at(args.begin + 2);
+            const auto& begin = function_.arguments.at(args.begin + 3);
+            const auto& count = function_.arguments.at(args.begin + 4);
             check_argument(source, ByteSliceType{});
-            pending_.at(source.value).requires_immediate_use = false;
             check_argument(begin, ScalarType::USize);
             check_argument(count, ScalarType::USize);
+            if (simple_offset(pending_.at(begin.value).node) && simple_offset(pending_.at(count.value).node)) {
+                pending_.at(source.value).requires_immediate_use = false;
+            }
             return {CopyBytes{call.receiver, offset.value, source.value, begin.value, count.value}, address};
         }
-        const auto& byte = function_.arguments.at(call.arguments.begin + 2);
+        const auto& byte = function_.arguments.at(args.begin + 2);
         check_argument(byte, ScalarType::U8);
         return {StoreByte{call.receiver, offset.value, byte.value}, address};
     }
-    if (call.arguments.count != 1) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
+    if (args.count != 1) throw Diagnostic{DiagnosticCode::ArgumentCountMismatch, call.name};
     if (builtin == Builtin::SliceLen) {
         if (!receiver.type || !std::holds_alternative<ByteSliceType>(*receiver.type)) {
             throw Diagnostic{DiagnosticCode::ExpectedSliceReceiver, receiver_span};
@@ -728,9 +780,9 @@ BodyChecker::PendingExpr BodyChecker::check_record_storage(const GenericCall& ca
     }
 
     check_argument(data, ByteSliceType{});
-    pending_.at(data.value).requires_immediate_use = false;
     const auto& index = function_.arguments.at(begin + 1);
     check_argument(index, ScalarType::USize);
+    if (simple_offset(pending_.at(index.value).node)) pending_.at(data.value).requires_immediate_use = false;
     const auto result = operation == Builtin::RecordAt ? ValueType{*record} : ValueType{OptionalType{*record}};
     return {ReadRecord{data.value, index.value}, result};
 }
@@ -744,6 +796,7 @@ BodyChecker::PendingExpr BodyChecker::check_index(const IndexExpr& index) {
     const auto index_type = pending_.at(index.index).type;
     expect_unsigned_integer(index.index, index_type);
     constrain(index.index, index_type.value_or(ScalarType::U16));
+    if (simple_offset(pending_.at(index.index).node)) pending_.at(index.array).requires_immediate_use = false;
     return {index, vec ? vec->element : ScalarType::U8};
 }
 

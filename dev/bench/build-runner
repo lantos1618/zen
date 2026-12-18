@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build a Zen benchmark and its host bindings into a private directory.
+set -eu
+out=$1
+main=$2
+shift 2
+seed=${ZEN:-build/mac-arm64/zen-native}
+[ -x "$seed" ] || { echo 'Set ZEN to a native Zen compiler' >&2; exit 1; }
+mkdir "$out/headers"
+cp "$seed" "$out/previous"
+cp dev/bench/os.zh src/compiler/storage.zh std/mem.zh "$out/headers/"
+"$seed" --emit=zh src/compiler/index.z --interfaces "$out/headers" > "$out/headers/index.zh"
+for name in samples "$@"; do
+    "$seed" --emit=zh "dev/bench/$name.z" --interfaces "$out/headers" > "$out/headers/$name.zh"
+done
+# Keep module paths as individual arguments even when the temporary path has spaces.
+for name in "$@"; do
+    shift
+    set -- "$@" "dev/bench/$name.z" "$out/$name.o"
+done
+"$seed" --batch --emit=mac-object --interfaces "$out/headers" -- \
+    src/compiler/index.z "$out/index.o" src/compiler/storage.z "$out/storage.o" std/mem.z "$out/mem.o" \
+    dev/bench/samples.z "$out/samples.o" "$main" "$out/bench.o" "$@"
+clang -std=c11 -Wall -Wextra -O2 -c dev/bench/os.c -o "$out/os.o"
+clang -O2 "$out/"*.o -o "$out/runner"

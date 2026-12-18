@@ -1,4 +1,4 @@
-{read_u16_be} = bytes
+{read_u16_be} = @pkg.local.bytes
 
 primitive_U16* = () bool { high_byte(0xffff) == 0xff00 }
 high_byte = (word: u16) u16 { word & 0xff00 }

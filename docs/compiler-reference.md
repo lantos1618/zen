@@ -1,11 +1,12 @@
 # Zen compiler reference
 
-[Language reference](language-reference.md) · [Tree-sitter grammar](../grammar.js)
+[Language reference](language-reference.md) · [Header and build diagrams](header-build-states.md) · [Tree-sitter grammar](../grammar.js)
 
-This is a design contract. **Zen → checked IR → C** is the first delivery path. The compiler implementation can use C++ source and headers. Zen programs can link C++ translation units through the C ABI described in Appendix D. The v0.7 native backend remains a separate route from the same validated IR, with MacArm64 as its reference target. Start with the frontend contract and Appendices C–F. For native emission, use sections 1–6 and Appendix A.
+The [output table](#output-variants-and-third-party-backends) describes what the compiler emits today. The rest of this reference includes proposed designs. Use the [execution tests](../dev/target-coverage.md) to check support for a particular operation. See Appendix D for linking C and C++ through the C ABI.
 
 ## Contents
 
+- [Compiler outputs](#compiler-outputs)
 - Frontend contract
 
 0. The pipeline
@@ -33,11 +34,159 @@ This is a design contract. **Zen → checked IR → C** is the first delivery pa
 - G. Physical instruction inventory
 - H. State machines, explicit and implicit
 
+## Compiler outputs
+
+### Current implementation
+
+```text
+.z source + .zh interfaces
+    → Tree-sitter CST
+    → select target.os arms and discover the selected imports
+    → module AST + function body AST
+    → sema (resolve imports, specialise, type check) → CheckedBody
+    → resolve @meta requests
+    → lower and verify control flow, operands and ownership → VerifiedBody
+    → propagate and fold constants when enabled
+    → index binding reads → LoweredBody
+        ├─ C, TextIr, BackendIr, Wat, Js
+        └─ ARM64 register homes and instruction selection → ArmCode
+            ├─ write_assembly → system assembler
+            └─ write_object_code → Mach-O → Zen or system linker → executable
+```
+
+[Module AST construction](../src/compiler/ast_module.z) builds two arenas for each compilation. Declarations, type references and call sites are stored in source order, with separate index ranges for the implementation, its header and the imported catalog. The [body arena](../src/compiler/ast_body.z) stores expressions, patterns and statements with their original source spans. A generic body can be checked for multiple type arguments without reading the parser snapshot again.
+
+[Import resolution](../src/compiler/imports.z), [specialisation](../src/compiler/signature_imports.z), trait checks, record layout and header generation use these ASTs. The [host loader](../src/host/zen_host_parse.z) reads import paths before the catalog exists and maps diagnostics back to files after checking. The compiler releases both arenas after emission, including on errors.
+
+[Lowering](../src/compiler/lower.z) consumes the checked body. Each [IR value](../src/compiler/ir.z) has one operation. A call carries its argument capture plan, and a branch keeps its lazy operand. The argument and literal buffers move into the IR with their original IDs. Lowering releases the checked expressions and statements.
+
+The [optimiser](../src/compiler/ir_optimize.z) visits operands before their users. One forward pass propagates immutable locals and folds safe scalar expressions. Overflow, division by zero, short-circuit behaviour and evaluation order remain observable. The pass indexes the remaining binding reads even at `-O0`. Backends borrow the resulting body read-only. The [ARM64 allocator](../src/compiler/emit_mac_arm64.z) uses the index to reuse registers after the last read of a top-level binding.
+
+`--emit=zh` takes the [checked public declarations](../src/compiler/emit_header.z) before backend emission. `--link-mac` consumes object files after emission. Neither is an `@meta` output.
+
+### Output variants and third-party backends
+
+A backend consumes a validated lowered module. Lowering makes executable behavior explicit, including evaluation order, temporary values, control flow, calls, and traps. The module also supplies types and declarations. Each backend chooses the target representation, ABI, and output format.
+
+All seven built-in outputs implement [`BackendTrait*<B>`](../src/compiler/backend.zh). Each implementation binds `B` to its backend record. The [emission loop](../src/compiler/emission.zh) uses the bound `<B: BackendTrait>`. [`SignatureTable`](../src/compiler/signature_table.z) and [`LoweredBody`](../src/compiler/ir.z) are concrete records that the backend borrows through read-only pointers for the duration of a call. The [bootstrap generator](../src/registry/generate.z) evaluates `@meta(BackendTrait).implementations()` in the scope of the [selected imports](../src/registry/imports.z). The native compiler runs the [same trait lookup](../src/compiler/signature_records.z) on the current imports within the build batch. The [shared writer](../src/compiler/registry_writer.z) generates a `CompileOutput` variant, lookup functions for the CLI and `Output.Name`, a printable inventory, and a single exhaustive dispatch. Run `zen-compiler --list-backends` to inspect a particular build. C is the default regardless of registration order.
+
+| CLI | Embedded selector | Implementation | Output |
+| --- | --- | --- | --- |
+| `--emit=c` | `Output.C` | [C](../src/compiler/emit_c.z) | C translation unit |
+| `--emit=ir` | `Output.TextIr` | [IR](../src/compiler/emit_ir.z) | Human-readable IR |
+| `--emit=backend-ir` | `Output.BackendIr` | [IR](../src/compiler/emit_ir.z) | Versioned IR for external tools |
+| `--emit=wat` | `Output.Wat` | [WAT](../src/compiler/emit_wat.z) | WebAssembly text |
+| `--emit=mac-arm64` | `Output.MacArm64` | [Mac ARM64](../src/compiler/emit_mac_arm64.z) | Apple assembly |
+| `--emit=mac-object` | `Output.MacObject` | [Mach-O](../src/compiler/emit_macho_object.z) | Relocatable ARM64 object bytes |
+| `--emit=js` | `Output.Js` | [JS](../src/compiler/emit_js.z) | ES module |
+
+The generated registry dispatches to the [emission loop](../src/compiler/emission.zh) for the requested output. LLVM IR, BEAM and Lisp remain design ideas. Both Apple targets use the same [register allocator and instruction selector](../src/compiler/emit_arm64_select.z). The selector assigns register homes before walking the body and produces a typed sequence of instructions for each function. The [two writers](../src/compiler/emit_arm64_code.z) consume that sequence as assembly for Clang or instruction words for the Mach-O writer. Direct object output skips the assembler. The [Zen linker](../src/compiler/macho_link.z) accepts ARM64 Mach-O objects for macOS. See [native builds](../dev/README.md#native-rebuilds-from-a-previous-zen-compiler) for the supported subset.
+
+Each constructor receives an `EmitScope` and a borrowed signature table. Each backend owns its working storage. `emit` mutates that storage for one definition. `finish` consumes the backend and returns an owned [`Artifact`](../src/compiler/artifact.z) or a diagnostic. If traversal fails, the emission loop calls `release` instead.
+
+The [driver](../src/compiler/main.z) loads signatures once per module. For each definition it checks the body, resolves compile-time emission requests, then lowers it. The selected backend checks support before writing that body. It borrows a verified `LoweredBody` and a `SignatureTable`. The driver releases the body after the call. The backend can delay a prelude until `finish`, when all helper requirements and imports are known. The C and Apple emitters share [link names](../src/compiler/link_name.z). The [Apple ABI module](../src/compiler/apple_abi.z) handles scalar and aggregate layout, including float registers, homogeneous floating-point aggregates and stack spills.
+
+See [adding a Zen backend](../dev/README.md#add-a-zen-backend) for a runnable extension test. Registration happens at compiler build time. The separate [Node driver](../dev/emit.js) can still run external tools using [versioned backend IR](../src/backends/module.d.ts). That stream includes resolved link names, tag counts, types, signatures, evaluation plans and control-flow steps.
+
+With `-g`, the Mach-O writer emits DWARF source lines for Zen functions. Direct linking preserves those lines in the executable. LLDB can set a breakpoint by file and line. Local variables, imported generic bodies and foreign debug sections remain outside this support. [Debug checks](../tests/bootstrap/check-mac-debug.sh)
+
+### Target OS and foreign calls
+
+The [build options](../src/compiler/build.z) describe the program being compiled. `--target-os` sets `target.os` and `--emit` selects a backend. The [builder](../src/compiler/main.zh) exposes the same choice through `.target_os(TargetOs.Linux())`, for example.
+
+| Command-line selection | Zen match arm |
+| --- | --- |
+| Omit the flag for portable outputs | `.Posix` |
+| `--target-os=linux` | `.Linux` |
+| `--target-os=macos` | `.MacOS` |
+| `--target-os=windows` | `.Windows` |
+| `--target-os=web` | `.Web` |
+
+For [package builds](build-design.md#building-zen-on-apple-silicon), use `zen build DIRECTORY --target macos_arm64` or the matching Linux host target. Omitting `--target` selects the current host. Zen checks the host architecture and OS before resolving the manifest. Project sources, their dependencies and standard modules share that OS.
+
+Apple assembly, Mach-O and `--build-mac` select macOS and reject conflicting targets. For the [web stdout example](language-reference.md#choosing-a-module-at-compile-time), use both `--target-os=web` and `--emit=js`. Selecting Windows can choose Windows-specific imports for C output. Building a Windows executable still requires a suitable toolchain.
+
+The compiler's [SHA-256 implementation](../src/compiler/sha256.z) chooses its own provider when Zen builds the compiler.
+
+```zen
+{target, Module} = @pkg.builtin
+
+crypto_provider = () Module {
+    target.os ?
+        | .MacOS => @pkg.local.sha256_macos
+        | .Linux => @pkg.local.sha256_linux
+        | _ => @pkg.local.sha256_posix
+}
+
+{platform_digest} = crypto_provider()
+```
+
+[Import discovery and AST construction](../src/compiler/ast_target.z) evaluate the same selector. Every arm uses an explicit module path or another selector, including nested matches. Only the chosen module enters the dependency walk. A missing selected interface is an error. `_` matches remaining targets, while `.Posix` matches the portable default only. The compiler rejects unknown or repeated arms, arms after `_`, a missing match for the current target and cycles in the selected calls.
+
+The [module tests](../tests/bootstrap/check-module-imports.sh) exercise all five selections with just one interface available. The [flag tests](../tests/bootstrap/check-build-flags.sh) cover malformed or cyclic unused interfaces and compare a target match with a literal in IR at `-O0`. Generated headers carry the selected constant.
+
+Embedded `@meta(f).emit(...)` uses the containing module's resolved imports. Set `--target-os=macos` when a portable outer output needs macOS imports for an embedded object.
+
+After selection, [signature collection](../src/compiler/signature_entries.z) resolves each `ffi.bind` in the chosen implementation. See [host bindings](language-reference.md#c-and-c-interop) for direct C and JavaScript examples.
+
+### Apple silicon output
+
+The allocator uses the lowered body's index of binding reads. In scalar leaf functions it keeps eligible `usize` parameters in their argument registers and assigns up to three locals to x13, x16 and x17. In functions that can call out, including through an implicit copy, bindings with at least three reads can use x19 through x28. The prologue saves each such register and all returns share one restore path. Register assignments last for the whole function. Narrow integers, aggregates and values that do not fit stay on the stack.
+
+The [object writer](../src/compiler/emit_macho_object.z) targets macOS 11 or later from a 64-bit little-endian compiler host. It writes `__text`, `__const`, a symbol table and relocations for calls and literal addresses. The encoder resolves branches within a function and rejects displacements outside the instruction's signed range. It has no long-branch expansion. [Mac build instructions](../dev/README.md#shared-interface-parsing-and-arm64-emission) cover both paths.
+
+### Reflection and emission ownership
+
+```zen
+add = (a: usize, b: usize) usize { a + b }
+artifact* = () Slice<u8> { @meta(add).emit(Output.Js) }
+```
+
+The compiler resolves `@meta(add).emit(...)` while checking the containing function, before lowering it. Text backends can use [`CompilerTextBuffer`](../src/compiler/compiler_text.z), a growable byte vector with an allocation failure flag. The compiler allocator supplies scratch storage and the dependency list. The [driver](../src/compiler/main.z) copies the finished bytes into a literal and releases the artifact. At runtime `artifact()` returns an immutable `Slice<u8>`. Reading it requires no allocator, compiler or backend library.
+
+Use `@meta(add).emit(Output.MacObject)` for the bytes of a linkable ARM64 object. The slice can contain zero bytes. Its contents are produced during compilation. The call does not link or execute the object.
+
+A request selects one named function with a body. An embedded request cannot itself invoke another emission request. The two IR formats describe the selected body plus module metadata, so calls may point to other functions. For C, both Mac outputs, WAT and JS, `include_callees` enables traversal of the selected function's call graph. Each reachable definition is emitted once. `EmitScope.exports` makes the selected root externally callable even when it is private in the source.
+
+Both web targets export starred methods with the record name in snake case followed by the method name. For example, the [receiver example](language-reference.md#traits-and-receivers) exports `counter_read` and `answer`. Two records can implement `read` in the same module. The receiver is the first argument. C and native Mac ARM64 use the same names with a `zen_` prefix.
+
+The [JS emitter](../src/compiler/emit_js.z) writes ES modules. `--emit=js` exposes named exports for public functions and methods. Generic specializations stay local. The module reserves `instantiate` for its factory and rejects an exported `then` because dynamic import would treat the module as a promise. `@meta(function).emit(Output.Js)` produces a default export for the selected function.
+
+Call `instantiate(env)` to supply dependencies as functions on the environment object. Use JS export names for Zen imports and C symbol names for native bindings. If names overlap, use `instantiate(host, imports)` to pass the two sets separately. The factory returns the module's exports or, for an embedded artifact, the selected function. Lookups happen on each call, so modules can share an environment during linking. A missing binding throws a `TypeError` naming the dependency. See the [starter](../zen-starter/README.md) for a two-module example.
+
+For `js.import("output", "log")`, supply `instantiate({ output: sink })` where `sink` has its own `log` method. The adapter accepts one `Slice<u8>`, decodes it as UTF-8 and calls the method with a string. The Zen return type is `()`. The [stdout example](../dev/README.md#run-the-stdout-example) uses `js.import("console", "log")`, which defaults to the JavaScript console unless the host supplies its own `console`.
+
+Use `bigint` for integers, `number` for floating-point values, `boolean` for booleans and `Uint8Array` for bytes. JS rounds each `f32` operation with `Math.fround`. Record fields use zero-based slots in declaration order. An optional is its payload or `null`. Results use `{tag, value}` with 0 for success and 1 for error. Integer overflow, integer division by zero and out-of-bounds reads throw `RangeError`.
+
+Records, variants and their payloads copy by value. Borrowed records and the storage behind byte slices retain their identity. JS uses the [native layout](../src/compiler/apple_abi.z) for byte-copyable records, including little-endian integers, alignment, padding and nested variants. WAT uses the same layout for byte-copyable scalar records, including nested records with mixed field widths. It emits a conversion function only once per type and direction. Flat `usize` records already use this layout. WAT also converts standalone and nested variants with a 32-bit tag and either no payload or a `u8` or `u16` payload. It traps on invalid tags and ignores inactive payload bytes. Wide variant payloads remain unsupported. The checker disallows raw views of compact tags and Boolean fields.
+
+`zen-compiler --emit=wat input.z -o output.wat` emits a module and exports starred functions by name. `@meta(function).emit(Output.Wat)` emits a module for the selected definition and the Zen functions it calls. Both support checked integer arithmetic, floating-point arithmetic, comparisons, locals, direct calls, Boolean guards and selections, short-circuiting and loops. Booleans use Wasm `i32` values 0 and 1. All integer widths use `i64`. JavaScript callers can recover unsigned 64-bit results with `BigInt.asUintN(64, result)`. Floating-point arguments and results use native Wasm `f32` or `f64`. The JS and WAT emitters include runtime helpers only when the module requires them.
+
+WAT modules export a linear memory named `zen.memory`. A borrowed `Slice<u8>` is passed as an `i64` with the byte length in the upper 32 bits and the address in the lower 32 bits. Slice indexing checks the slice length and address before loading a byte.
+
+The CLI and embedded WAT map supported native bindings to imports in the `env` module, named by their declared C symbol. Embedded modules import only the bindings reachable from their selected function. The host supplies the allocation and release imports for owned bytes. A nonzero owned address is an offset into the instance's memory and zero represents an unsuccessful allocation. The host provides storage of the requested size and alignment and reclaims it on release. Zen's ownership checker still checks transfers and consumption before emission. The backend supports byte stores, copies, and views over owned storage.
+
+WAT packs up to four `u8`, `u16`, or `bool` fields into 16-bit slots in an `i64`. Variants support these same payload types and payload-free cases. The tag occupies the low 32 bits and the payload the upper 32. Wider records, including mixtures of narrow fields, integers, floats and owned addresses, use eight bytes per scalar in linear memory. Nested records are stored inline. A packed child occupies one slot. A result can carry an indirect record with its address in the upper 32 bits. Optional `usize` and `u16` values use a separate cell so zero is a valid payload.
+
+Reserve the first 64 KiB of `zen.memory` for host data and allocations. The emitter reserves the second 64 KiB for temporary records, boxed optionals and literals. Each exported call resets this storage. A call that exhausts it traps. Copy out transient results before another exported call and avoid re-entering an instance from a host import.
+
+Assemble WAT to `.wasm` before loading it in a browser. The browser supplies the same host import object as the runtime tests. Use `bigint` for `i64` exports and imports. For an import-free module, instantiate it with:
+
+```js
+const response = await fetch("./output.wasm");
+const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
+```
+
+Use `WAT2WASM=/path/to/wat2wasm make check-zen-ir` to assemble and run the parity fixtures.
+
+Additional formats and runtime emission remain TODO. Runtime emission can follow once modules have a versioned format that can be embedded and handed to a backend.
+
+
 ## Frontend contract
 
 Use `grammar.js` for concrete syntax and the language reference for intent. A Tree-sitter recovery tree is useful to an editor, but compilation must reject `ERROR` or missing nodes. Preserve source spans when normalizing the CST into the compiler AST. Do not silently accept design-note spellings for which the grammar has no production.
 
-The generated C parser is a private dependency of the C++ frontend. Tree-sitter returns a CST, then C++ builds the Zen AST and checks it. The public `Slice<T>` API belongs to Zen's `std.mem`. Sema checks slice types and borrow rules. The Zen runtime carries out dynamic bounds checks and storage operations. C emission consumes checked IR downstream and does not define the public slice API or its representation.
+The C++ seed and the self-hosted Zen compiler share the generated Tree-sitter parser. The seed constructs its AST in C++. The [C bridge](../src/host/zen_host_parse.c) walks the Tree-sitter cursor and writes snapshot rows. [Zen](../src/compiler/cst_snapshot.z) maps grammar names to stable kind and field codes and reads those rows at the frontend boundary. Run `make check-ast-boundary` to verify the wire format and check for parser dependencies in downstream passes. `Slice<u8>` is built into the language. [std/mem.zh](../std/mem.zh) defines allocator and storage traits. Sema checks slice types and borrow rules. The Zen runtime carries out dynamic bounds checks and storage operations. C emission consumes checked IR downstream and does not define the public slice API or its representation.
 
 | Step | Required behavior |
 | --- | --- |

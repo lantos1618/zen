@@ -1,5 +1,5 @@
 write_slice: (fd: usize, source: Slice<u8>) bool
-ffi.bind(write_slice, .Posix, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
 
 marked = (fd: usize, marker: Slice<u8>, value: usize) usize {
     write_slice(fd, marker);
@@ -108,6 +108,38 @@ trace_record_operands* = (fd: usize, enabled: bool) usize {
     enabled && OrderedPair(second: marked(fd, "S", 2), first: marked(fd, "F", 1)).first == marked(fd, "R", 1) ?
         marked(fd, "Y", 9)
     marked(fd, "N", 0)
+}
+
+Triple = { first: usize, second: usize, third: usize }
+
+// On ARM64 all eight argument registers are occupied before the indirect record.
+last_record = (a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize, p: Triple) Triple { p }
+
+forward_record = (p: Triple) Triple { last_record(1, 2, 3, 4, 5, 6, 7, p.first, p) }
+
+trace_indirect_record* = (fd: usize, x: usize) usize {
+    result = forward_record(Triple(first: x, second: x + 1, third: x + 2));
+    marked(fd, "R", result.third)
+}
+
+replace_pair = (fd: usize, p: MutPtr<OrderedPair>) usize {
+    old = p.replace(OrderedPair(first: 9, second: 7));
+    marked(fd, "M", old.first)
+}
+
+combine_pairs = (head: OrderedPair, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize,
+                 tail: OrderedPair, n: usize) usize {
+    head.second * 1000 + tail.first * 100 + n * 10 + tail.second
+}
+
+capture_pair = (fd: usize, p: OrderedPair) usize {
+    now ::= p;
+    combine_pairs(p, 1, 2, 3, 4, 5, 6, now, replace_pair(fd, now))
+}
+
+trace_record_arguments* = (fd: usize, x: usize) usize {
+    value = capture_pair(fd, OrderedPair(first: x, second: x + 1));
+    marked(fd, "R", value)
 }
 
 FirstMeasure = {

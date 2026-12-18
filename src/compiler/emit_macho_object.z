@@ -1,0 +1,257 @@
+{SystemAllocator} = @pkg.local.mem
+{Mach, Reloc, MachBytes, mach_bytes, mach_layout_supported} = @pkg.local.macho_bytes
+{DebugUnit, DebugLayout, debug_unit, debug_headers, debug_write, debug_relocations} = @pkg.local.macho_debug
+{Records, records} = @pkg.local.storage
+{Span, empty_span} = @pkg.local.syntax
+{Artifact, artifact} = @pkg.local.artifact
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+
+ObjectText = {
+    | unnamed = ""
+    | literal_prefix = "\0lconst"
+    | const_section = "__const"
+}
+
+// n_type and n_sect occupy the first two bytes following n_strx.
+Scope = {
+    | local: usize = 0x10e
+    | literal: usize = 0x20e
+    | global: usize = 0x10f
+    | imported: usize = 0x01
+}
+MachChain* = { head: usize }
+// The hash chains are dead after interning. Reuse their one-based links
+// for the three symbol lists, in original insertion order.
+SymbolList = {
+    head: usize, count: usize,
+
+    prepend = (self: MutPtr<SymbolList>, slot: usize) SymbolList {
+        self.replace(SymbolList(head: slot + 1, count: self.count + 1))
+    },
+}
+MachSymbol* = { name: Span, next: usize, scope: usize, value: usize, rank: usize }
+MachRelocation* = { offset: usize, flags: usize, target: usize }
+
+// Keep one symbol per spelling, including calls whose definition appears later.
+// Bucket links are one-based so symbol zero is usable as a relocation target.
+MachObject* = {
+    mem: SystemAllocator, text:: MachBytes, constants:: MachBytes, strings:: MachBytes,
+    heads:: Records<MachChain>, functions:: Records<MachChain>,
+    symbols:: Records<MachSymbol>, relocations:: Records<MachRelocation>,
+
+    debug:: DebugUnit,
+
+    begin_function* = (self: MutPtr<MachObject>, source: Slice<u8>, name: Span, size: usize, local: bool) bool {
+        at = self.text.len();
+        !local ? self.debug.unmapped(at)
+        self.debug.function(source, name, at, size)
+    },
+
+    source_position* = (self: MutPtr<MachObject>, source: Slice<u8>, offset: usize) bool {
+        at = self.text.len();
+        self.debug.row(source, offset, at)
+    },
+
+    word* = (self: MutPtr<MachObject>, bits: usize) bool { self.text.u32(bits) },
+
+    lookup = (self: MutPtr<MachObject>, name: Slice<u8>) Res<usize> {
+        (name.len() == 0) ? Res.None()
+        !self.heads.fill_to_mut(Mach.buckets, MachChain(head: 0)) ? Res.None()
+        span = Span(begin: 0, end: name.len());
+        bucket = span.symbol_hash(name) % Mach.buckets;
+        head = self.heads.at(bucket).head;
+        link ::= head;
+        while(link != 0, {
+            symbol = self.symbols.at(link - 1);
+            self.strings.matches(symbol.name, name, span) ? Res.Some(link - 1)
+            link = symbol.next;
+        });
+        first = self.strings.len() + 1;
+        !self.strings.byte(0) || !self.strings.write(name) ? Res.None()
+        id = self.symbols.len();
+        stored = Span(begin: first, end: first + name.len());
+        !self.symbols.push_mut(MachSymbol(name: stored, next: head, scope: Scope.imported, value: 0, rank: 0)) ||
+            !self.heads.set_mut(bucket, MachChain(head: id + 1)) ? Res.None()
+        Res.Some(id)
+    },
+
+    // A signature has one stable spelling in a module. Remember the object
+    // symbol even when a forward call registers it before the definition.
+    function* = (self: MutPtr<MachObject>, index: usize) Res<usize> {
+        !(index < self.functions.len()) ? Res.None()
+        link = self.functions.at(index).head;
+        (link == 0) ? Res.None()
+        Res.Some(link - 1)
+    },
+
+    intern* = (self: MutPtr<MachObject>, index: usize, name: Slice<u8>) Res<usize> {
+        while(!(index < self.functions.len()), {
+            !self.functions.push_mut(MachChain(head: 0)) ? Res.None()
+        });
+        self.lookup(name) ? .Some(id) => self.remember(index, id)
+        Res.None()
+    },
+
+    remember = (self: MutPtr<MachObject>, index: usize, id: usize) Res<usize> {
+        self.functions.set_mut(index, MachChain(head: id + 1)) ? Res.Some(id)
+        Res.None()
+    },
+
+    call_symbol* = (self: MutPtr<MachObject>, id: usize) bool {
+        at = self.text.len();
+        self.relocate(at, Reloc.branch26, id)
+    },
+
+    bind* = (self: MutPtr<MachObject>, id: usize, exported: bool) bool {
+        symbol = self.symbols.at(id);
+        scope = exported ? | true => Scope.global | false => Scope.local;
+        value = self.text.len();
+        symbol.scope == Scope.imported &&
+            self.symbols.set_mut(id, MachSymbol(name: symbol.name, next: symbol.next, scope: scope, value: value, rank: 0))
+    },
+
+    relocate = (self: MutPtr<MachObject>, address: usize, flags: usize, id: usize) bool {
+        address < Mach.relocation_limit &&
+            self.relocations.push_mut(MachRelocation(offset: address, flags: flags, target: id))
+    },
+
+    call* = (self: MutPtr<MachObject>, name: Slice<u8>) bool {
+        self.lookup(name) ? .Some(id) => self.call_symbol(id)
+        false
+    },
+
+    // Each literal has a local symbol. The PAGE relocations need no addends,
+    // even when the module's read-only data grows beyond the signed 24-bit limit.
+    begin_literal* = (self: MutPtr<MachObject>) bool {
+        at = self.text.len();
+        id = self.symbols.len();
+        first = self.strings.len() + 1;
+        !self.strings.write(ObjectText.literal_prefix) || !self.strings.decimal(id) ? false
+        label = Span(begin: first, end: self.strings.len());
+        symbol = MachSymbol(name: label, next: 0, scope: Scope.literal, value: self.constants.len(), rank: 0);
+        self.symbols.push_mut(symbol) && self.constants.byte(0) &&
+            self.relocate(at, Reloc.page21, id) && self.relocate(at + 4, Reloc.pageoff12, id)
+    },
+
+    literal_byte* = (self: MutPtr<MachObject>, value: usize) bool {
+        self.constants.byte(value)
+    },
+
+    // LC_DYSYMTAB groups locals (including literals), exports and imports.
+    // Walk backwards so each symbol knows its rank from the end of its group.
+    prepare = (self: MutPtr<MachObject>) Res<ObjectLayout> {
+        count = self.symbols.len();
+        size = self.text.len();
+        (!mach_layout_supported() || !self.debug.end(size) || !(count < Mach.symbol_limit) || !self.strings.byte(0)) ? Res.None()
+        empty = SymbolList(head: 0, count: 0);
+        layout ::= ObjectLayout(debug: self.debug.layout(), text: self.text.len(), constants: self.constants.len(), relocations: self.relocations.len(),
+            locals: empty, globals: empty, imports: empty, count: count, strings: self.strings.len());
+        slot ::= count;
+        while(slot != 0, {
+            slot = slot - 1;
+            symbol = self.symbols.at(slot);
+            previous = layout.prepend(symbol.scope, slot);
+            ordered = MachSymbol(name: symbol.name, next: previous.head, scope: symbol.scope,
+                value: symbol.value, rank: previous.count + 1);
+            !self.symbols.set_mut(slot, ordered) ? Res.None()
+        });
+        Res.Some(layout)
+    },
+
+    finish* = (self: MachObject, path: Slice<u8>) Res<Artifact, CompileError> {
+        out ::= mach_bytes(self.mem);
+        object ::= self;
+        ok = object.prepare() ?
+            | .Some(layout) => write_object(out, object, layout, path)
+            | .None => false;
+        object.release();
+        ok ? Res.Ok(artifact(out.into_bytes()))
+        out.release();
+        Res.Err(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+    },
+
+    release* = (self: MachObject) () {
+        self.debug.release();
+        self.text.release();
+        self.constants.release();
+        self.strings.release();
+        self.heads.release();
+        self.functions.release();
+        self.symbols.release();
+        self.relocations.release()
+    },
+}
+
+mach_object* = (mem: SystemAllocator, path_length: usize) MachObject {
+    MachObject(mem: mem, debug: debug_unit(mem, path_length), text: mach_bytes(mem), constants: mach_bytes(mem), strings: mach_bytes(mem),
+               heads: records<MachChain>(mem), functions: records<MachChain>(mem),
+               symbols: records<MachSymbol>(mem), relocations: records<MachRelocation>(mem))
+}
+
+ObjectLayout = {
+    debug: DebugLayout,
+    text: usize, constants: usize, relocations: usize, locals:: SymbolList, globals:: SymbolList, imports:: SymbolList, count: usize, strings: usize,
+
+    prepend = (self: MutPtr<ObjectLayout>, scope: usize, slot: usize) SymbolList {
+        scope == Scope.imported ? self.imports.prepend(slot)
+        scope == Scope.global ? self.globals.prepend(slot)
+        self.locals.prepend(slot)
+    },
+
+    symbol_index = (self: Ptr<ObjectLayout>, symbol: MachSymbol) usize {
+        symbol.scope == Scope.imported ? self.count - symbol.rank
+        symbol.scope == Scope.global ? self.locals.count + self.globals.count - symbol.rank
+        self.locals.count - symbol.rank
+    },
+
+    size = (self: ObjectLayout) usize { self.text + self.constants + self.debug.size() },
+    padding = (self: ObjectLayout) usize { (8 - self.size() % 8) % 8 },
+}
+
+write_symbols = (out: MutPtr<MachBytes>, self: Ptr<MachObject>, list: SymbolList) bool {
+    link ::= list.head;
+    while(link != 0, {
+        symbol = self.symbols.at(link - 1);
+        value = symbol.value + (symbol.scope == Scope.literal).as_usize() * self.text.len();
+        !(out.pair32(symbol.name.begin, symbol.scope) && out.u64(value)) ? false
+        link = symbol.next;
+    });
+    true
+}
+
+write_relocations = (out: MutPtr<MachBytes>, self: Ptr<MachObject>, info: Ptr<ObjectLayout>) bool {
+    remaining ::= self.relocations.len();
+    while(remaining != 0, {
+        remaining = remaining - 1;
+        rel = self.relocations.at(remaining);
+        (self.text.len() < rel.offset + 4) ? false
+        bits = rel.flags | info.symbol_index(self.symbols.at(rel.target));
+        !out.pair32(rel.offset, bits) ? false
+    });
+    true
+}
+
+write_object = (out: MutPtr<MachBytes>, self: Ptr<MachObject>, info: ObjectLayout, path: Slice<u8>) bool {
+    write_header(out, info) && out.append_buffer(self.text) && out.append_buffer(self.constants) && debug_write(out, self.debug, info.text, path) &&
+        out.zeros(info.padding()) && write_relocations(out, self, info) && debug_relocations(out, self.debug) &&
+        write_symbols(out, self, info.locals) && write_symbols(out, self, info.globals) &&
+        write_symbols(out, self, info.imports) && out.append_buffer(self.strings)
+}
+
+write_header = (out: MutPtr<MachBytes>, self: ObjectLayout) bool {
+    sections = 2 + self.debug.sections();
+    segment_size = Mach.segment_header + sections * Mach.section_size;
+    commands = segment_size + Mach.version_size + Mach.symtab_size + Mach.dysymtab_size;
+    data = Mach.header_size + commands;
+    reloc = data + self.size() + self.padding();
+    symbols = reloc + (self.relocations + self.debug.relocations) * 8;
+    strings = symbols + self.count * Mach.nlist_size;
+    !(Mach.word_limit < strings + self.strings) && out.reserve(strings + self.strings) &&
+        out.header(Mach.object, Mach.commands, commands, 0) &&
+        out.segment(ObjectText.unnamed, 0, self.size(), data, self.size(), Mach.rwx, sections) &&
+        out.section(Mach.text_section, Mach.text_segment, 0, self.text, data, 2, reloc, self.relocations, Mach.instructions) &&
+        out.section(ObjectText.const_section, Mach.text_segment, self.text, self.constants, data + self.text, 0, 0, 0, 0) &&
+        debug_headers(out, self.debug, self.text + self.constants, data + self.text + self.constants, reloc + self.relocations * 8) &&
+        out.build_version(0) &&
+        out.symbol_tables(symbols, strings, self.strings, self.locals.count, self.globals.count, self.imports.count)
+}

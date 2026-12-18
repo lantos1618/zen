@@ -2,6 +2,8 @@
 
 #include "primitives.hpp"
 
+#include <cstddef>
+#include <iterator>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -9,295 +11,324 @@
 namespace zen {
 namespace {
 
-std::string_view diagnostic_message(DiagnosticCode code) {
-    switch (code) {
-    case DiagnosticCode::InvalidSyntax: return "invalid Zen syntax";
-    case DiagnosticCode::SourceTooLarge: return "source is too large for Tree-sitter";
-    case DiagnosticCode::ExpectedIdentifier: return "expected an identifier";
-    case DiagnosticCode::ExpectedFunction: return "expected at least one function declaration";
-    case DiagnosticCode::ExpectedSiblingModule: return "bootstrap imports require a sibling module name";
-    case DiagnosticCode::DuplicateImportedModule: return "module already imported";
-    case DiagnosticCode::UnsupportedImportReexport: return "bootstrap imports cannot re-export a name";
-    case DiagnosticCode::ImportSelf: return "module cannot import itself";
-    case DiagnosticCode::ImportCycle: return "cyclic interface import";
-    case DiagnosticCode::UnsupportedImportedModule: return "imported bootstrap source modules cannot have their own imports";
-    case DiagnosticCode::UnknownImportedName: return "imported module has no exported name";
-    case DiagnosticCode::DuplicateImportedName: return "duplicate imported name";
-    case DiagnosticCode::PrivateInterfaceType: return "public interface uses a type that is not exported";
-    case DiagnosticCode::ExpectedPlainFunction: return "expected a plain function declaration";
-    case DiagnosticCode::ExpectedInterfaceSignature: return "expected an exported function signature";
-    case DiagnosticCode::UnsupportedImportedInterface: return "bootstrap interface imports cannot declare native bindings";
-    case DiagnosticCode::HeaderMismatch: return "header declarations differ from the implementation's exports";
-    case DiagnosticCode::MissingFunctionBody: return "public function is missing an implementation";
-    case DiagnosticCode::InterfaceParameterMismatch: return "implementation parameters must match the public signature";
-    case DiagnosticCode::InterfaceResultMismatch: return "implementation return type must match the public signature";
-    case DiagnosticCode::ExpectedPlainRecord: return "expected a plain record declaration";
-    case DiagnosticCode::ExpectedPlainRecordField: return "expected a plain record field with a type";
-    case DiagnosticCode::ExpectedRecordFields: return "record needs at least one field";
-    case DiagnosticCode::UnsupportedRecordFieldType: return "unsupported bootstrap record field type";
-    case DiagnosticCode::RecursiveRecordField: return "record field creates a by-value cycle";
-    case DiagnosticCode::DuplicateRecord: return "record name conflicts with another declaration or type";
-    case DiagnosticCode::DuplicateRecordField: return "duplicate record field";
-    case DiagnosticCode::ExpectedTraitSignature: return "expected a trait method signature";
-    case DiagnosticCode::ExpectedImpl: return "expected .impl for a trait implementation";
-    case DiagnosticCode::ExpectedMethodBinding: return "expected method = function in a trait implementation";
-    case DiagnosticCode::ExpectedImplSignature: return "expected a starred method signature in a module header";
-    case DiagnosticCode::DuplicateTrait: return "trait name conflicts with another declaration or type";
-    case DiagnosticCode::DuplicateTraitMethod: return "method already declared or implemented";
-    case DiagnosticCode::InvalidImplTarget: return "trait implementation requires a visible record type";
-    case DiagnosticCode::UnknownTrait: return "unknown trait";
-    case DiagnosticCode::UnsatisfiedTraitBound: return "type argument does not implement the required trait";
-    case DiagnosticCode::UnexpectedTraitMethod: return "method does not belong to this trait";
-    case DiagnosticCode::MissingTraitMethod: return "implementation is missing a required trait method";
-    case DiagnosticCode::TraitSignatureMismatch: return "function signature does not match the trait method";
-    case DiagnosticCode::RecordFieldCountMismatch: return "record constructor needs every field";
-    case DiagnosticCode::ExpectedNamedField: return "record constructor arguments must name their fields";
-    case DiagnosticCode::UnknownRecordField: return "unknown record field";
-    case DiagnosticCode::PrivateRecordField: return "record field is private";
-    case DiagnosticCode::InvalidOwnedField: return "an owning field must be private";
-    case DiagnosticCode::InvalidMutableReceiver: return "a mutable receiver requires a named mutable record and writable fields";
-    case DiagnosticCode::InvalidSharedReceiver: return "a read-only receiver requires a named record";
-    case DiagnosticCode::InvalidMethodReceiver: return "method must take its record or a pointer to it first";
-    case DiagnosticCode::ExpectedWritableRecord: return "replace requires a writable record borrow";
-    case DiagnosticCode::ConflictingRecordBorrow: return "mutable record borrow overlaps another borrow";
-    case DiagnosticCode::OverwriteLiveOwner: return "cannot overwrite an owned value before releasing or moving it";
-    case DiagnosticCode::MoveThroughBorrow: return "cannot move an owning field through a borrowed record";
-    case DiagnosticCode::ExpectedBorrowedPointer:
-        return "expected an optional owning pointer field reached through a read-only receiver";
-    case DiagnosticCode::ExpectedOwnedByteStorage: return "expected Res<OwnedPtr<u8>> for the destination";
-    case DiagnosticCode::InvalidNativeSliceSignature:
-        return "a C slice result requires one Res<Ptr<u8>> parameter and may take additional scalars";
-    case DiagnosticCode::UseAfterMove: return "use of a value after ownership was moved";
-    case DiagnosticCode::UnreleasedOwner: return "owned value must be released or moved";
-    case DiagnosticCode::InconsistentOwnership: return "control flow changes which owned values are live";
-    case DiagnosticCode::ExpectedRecordReceiver: return "field access requires a record";
-    case DiagnosticCode::ExpectedPlainVariant: return "expected a plain tagged variant declaration";
-    case DiagnosticCode::ExpectedVariantCases: return "expected at least two variant cases";
-    case DiagnosticCode::UnsupportedVariantPayload: return "variant payload must be a scalar or record";
-    case DiagnosticCode::DuplicateVariantType: return "variant name conflicts with another declaration or type";
-    case DiagnosticCode::DuplicateVariantTag: return "duplicate variant tag";
-    case DiagnosticCode::UnknownVariantTag: return "tag does not match the constructor or pattern for this type";
-    case DiagnosticCode::ExpectedConstantGroup: return "expected a constant group";
-    case DiagnosticCode::ExpectedConstantLiteral: return "expected a string literal or a typed integer literal";
-    case DiagnosticCode::ExpectedConstantIntegerType: return "expected an integer type for this constant";
-    case DiagnosticCode::DuplicateConstantGroup: return "duplicate constant group";
-    case DiagnosticCode::DuplicateConstantMember: return "duplicate constant group member";
-    case DiagnosticCode::UnknownConstantMember: return "unknown constant group member";
-    case DiagnosticCode::ExpectedForeignSignature: return "expected a private, non-generic foreign signature";
-    case DiagnosticCode::UnknownForeignDeclaration: return "ffi.bind requires a foreign signature declared in this file";
-    case DiagnosticCode::UnknownForeignHost: return "unknown ffi.bind host";
-    case DiagnosticCode::DuplicateForeignHostBinding: return "duplicate ffi.bind for this function and host";
-    case DiagnosticCode::MissingForeignHostBinding: return "missing ffi.bind for the selected host";
-    case DiagnosticCode::UnsupportedForeignAdapter: return "the bootstrap C backend cannot emit a JavaScript import";
-    case DiagnosticCode::InvalidNativeHeader: return "expected a C header path without escapes";
-    case DiagnosticCode::InvalidNativeSymbol: return "expected a C identifier in the symbol string";
-    case DiagnosticCode::ExpectedScalarNativeType:
-        return "C import result must be scalar, unit, Res<OwnedPtr<u8>>, or Slice<u8>";
-    case DiagnosticCode::ExpectedNativeParameter:
-        return "C import parameter must be scalar, a byte slice, or a supported byte pointer";
-    case DiagnosticCode::ExpectedMutableByteBuffer: return "MutSlice<u8> requires a named mutable byte Vec";
-    case DiagnosticCode::DuplicateNativeBinding: return "C binding name conflicts with another declaration";
-    case DiagnosticCode::ConflictingNativeSymbol: return "C import symbol conflicts with a generated Zen function";
-    case DiagnosticCode::UnexpectedNamedArgument: return "function calls use positional arguments";
-    case DiagnosticCode::ExpectedImmutableParameter:
-        return "expected an explicitly typed immutable parameter";
-    case DiagnosticCode::ExpectedIntegerLiteral: return "expected an integer literal";
-    case DiagnosticCode::InvalidStringEscape: return "unsupported string escape";
-    case DiagnosticCode::GenericArgumentCountMismatch: return "generic argument count does not match the parameter list";
-    case DiagnosticCode::UnsupportedGenericDeclaration: return "bootstrap generics require a private declaration with unbounded type parameters";
-    case DiagnosticCode::DuplicateTypeParameter: return "duplicate type parameter";
-    case DiagnosticCode::ExpectedGenericArguments: return "generic call requires explicit type arguments";
-    case DiagnosticCode::UnsupportedGenericArgumentType: return "expected a scalar or record generic type argument";
-    case DiagnosticCode::ExpectedPlainStorageRecord: return "expected a record with accessible byte-copyable fields";
-    case DiagnosticCode::ExpectedGenericType: return "expected a type argument";
-    case DiagnosticCode::ExpectedGenericInteger: return "expected an unsigned integer argument";
-    case DiagnosticCode::UnsupportedVecElementType: return "bootstrap Vec elements require a scalar type";
-    case DiagnosticCode::InvalidVecLength: return "Vec length must be an unsigned 32-bit integer literal";
-    case DiagnosticCode::VecElementCountMismatch: return "element count does not match the Vec length";
-    case DiagnosticCode::VecElementTypeMismatch: return "Vec element must have type";
-    case DiagnosticCode::ExpectedVector: return "indexed expression must be a Vec or Slice";
-    case DiagnosticCode::ExpectedLocalVec: return "slice() requires a named local Vec binding";
-    case DiagnosticCode::ExpectedByteVec: return "slice() requires a byte Vec in the bootstrap";
-    case DiagnosticCode::ExpectedSliceReceiver: return "len() requires a Slice<u8> receiver";
-    case DiagnosticCode::InvalidWidenU16Operand: return "as_u16() requires a u8 or u16 receiver";
-    case DiagnosticCode::SliceEscapesLocal: return "cannot return a slice that may borrow a local value";
-    case DiagnosticCode::SliceFieldNeedsStableBorrow: return "a stored slice must borrow from a parameter or static bytes";
-    case DiagnosticCode::BorrowedRecordReplacement: return "cannot replace a record with borrowed slice fields through a pointer";
-    case DiagnosticCode::ScopedSliceRequiresCall:
-        return "this scoped slice requires a direct Zen call argument with a non-slice result or an immediate len() read";
-    case DiagnosticCode::ExpectedScalarOperand: return "expected a scalar expression";
-    case DiagnosticCode::ExpectedBooleanArms: return "expected one true arm and one false arm";
-    case DiagnosticCode::DuplicateBooleanArm: return "duplicate Boolean match arm";
-    case DiagnosticCode::ExpectedMatchArms: return "expected either Boolean arms or tagged arms";
-    case DiagnosticCode::ExpectedTaggedArms: return "expected two tagged match arms";
-    case DiagnosticCode::NonExhaustiveMatch: return "match is missing a variant case";
-    case DiagnosticCode::DuplicateTaggedArm: return "duplicate payload or empty match arm";
-    case DiagnosticCode::UnreachableMatchArm: return "unreachable match arm";
-    case DiagnosticCode::ExpectedOptionalType: return "optional constructor needs a Res result type";
-    case DiagnosticCode::ExpectedResultType: return "Ok or Err constructor needs Res<T, E> as its expected type";
-    case DiagnosticCode::TryPlacement: return ".try() requires a whole local value, a call receiver, or a direct call argument";
-    case DiagnosticCode::TryAfterOwnedArgument: return "an earlier owned argument would be lost if .try() returns";
-    case DiagnosticCode::TryErrorArgument: return ".try() takes no arguments in the bootstrap";
-    case DiagnosticCode::TryRequiresResult: return ".try() requires a Res<T, E> operand";
-    case DiagnosticCode::TryErrorTypeMismatch: return ".try() requires a function returning Res with the same error type";
-    case DiagnosticCode::ExpectedTaggedPayload: return "match pattern must agree with the case's payload";
-    case DiagnosticCode::ExpectedTaggedSubject: return "tagged match requires a Res or variant subject";
-    case DiagnosticCode::ExpectedArmExpression: return "expected a single value expression in the arm";
-    case DiagnosticCode::UnsupportedExpression:
-        return "expression is outside the bootstrap subset";
-    case DiagnosticCode::UnsupportedOperator: return "unsupported operator";
-    case DiagnosticCode::UnknownMethod: return "unknown method";
-    case DiagnosticCode::UnsupportedStatement:
-        return "expected a local binding or expression statement";
-    case DiagnosticCode::ExpectedPlainBinding:
-        return "expected a plain local binding: name = expression";
-    case DiagnosticCode::UnsupportedMutableLocalType: return "mutable local requires a scalar, fixed Vec, or inferred record";
-    case DiagnosticCode::ExpectedLoopStatements: return "expected a statement in while body";
-    case DiagnosticCode::ExpectedLoopCondition: return "while condition must be bool";
-    case DiagnosticCode::ExpectedGuardCondition: return "return guard condition must be bool";
-    case DiagnosticCode::PatternGuardNeedsEmptyFallback: return "pattern guard requires a payload-free fallback case";
-    case DiagnosticCode::ExpectedStatementExpression: return "expected a statement expression";
-    case DiagnosticCode::UnsupportedTypeSyntax: return "expected a named, applied, or unit type";
-    case DiagnosticCode::UnsupportedValueType: return "expected a supported scalar, slice, optional, or record type";
-    case DiagnosticCode::ExpectedIntegerOperand: return "expected an integer expression";
-    case DiagnosticCode::ExpectedUnsignedInteger: return "expected an unsigned integer expression";
-    case DiagnosticCode::ExpectedNumericOperand: return "expected a numeric expression";
-    case DiagnosticCode::ExpectedSignedOrFloat: return "negation requires a signed integer or float";
-    case DiagnosticCode::ExpectedFloatType: return "decimal literals require a floating-point type";
-    case DiagnosticCode::IntegerUsedAsBoolean: return "integer expression cannot be used as bool";
-    case DiagnosticCode::ExpectedBooleanSubject: return "match subject must have type bool";
-    case DiagnosticCode::MatchArmTypeMismatch: return "match arms must yield the same type";
-    case DiagnosticCode::EqualityTypeMismatch: return "equality operands must have the same type";
-    case DiagnosticCode::OperandTypeMismatch: return "operands must have the same type";
-    case DiagnosticCode::ReturnTypeMismatch: return "return expression does not match the annotated type";
-    case DiagnosticCode::DuplicateFunction: return "duplicate function name";
-    case DiagnosticCode::DuplicateParameter: return "duplicate parameter name";
-    case DiagnosticCode::DuplicateLocal: return "duplicate local declaration";
-    case DiagnosticCode::MissingReturnAnnotation: return "expected an explicit return type";
-    case DiagnosticCode::MissingTailExpression: return "function body needs a tail expression";
-    case DiagnosticCode::UnknownName: return "unknown name";
-    case DiagnosticCode::UnknownFunction: return "unknown function";
-    case DiagnosticCode::NotCallable: return "local name is not callable";
-    case DiagnosticCode::ArgumentCountMismatch: return "argument count does not match the function signature";
-    case DiagnosticCode::ArgumentTypeMismatch: return "argument type does not match the parameter type";
-    case DiagnosticCode::IntegerOutOfRange: return "integer literal does not fit";
-    case DiagnosticCode::FloatOutOfRange: return "floating-point literal does not fit";
-    case DiagnosticCode::InvalidIntegerLiteral: return "invalid integer literal";
-    case DiagnosticCode::IntegerLiteralTooLarge: return "integer literal exceeds 64 bits";
-    case DiagnosticCode::ImmutableRebind: return "cannot rebind an immutable name";
-    case DiagnosticCode::ExpectedPackageTarget: return "expected a named StaticLibrary, Executable, or Test target";
-    case DiagnosticCode::ExpectedExecutableMain: return "executable requires a local exported main with signature main*: () u8";
-    case DiagnosticCode::InvalidPackageArgument: return "unexpected or repeated target argument";
-    case DiagnosticCode::MissingPackageArgument: return "target needs source; Test also needs a library dependency and harness";
-    case DiagnosticCode::InvalidPackagePath: return "expected a relative path in a plain string";
-    case DiagnosticCode::InvalidPackagePathList: return "expected an array of package paths";
-    case DiagnosticCode::InvalidPackageDependencyList: return "expected an array of package target names";
-    case DiagnosticCode::DuplicatePackageDependency: return "duplicate package dependency";
-    case DiagnosticCode::UndeclaredPackageImport: return "imported module is not a declared package dependency";
-    case DiagnosticCode::MissingPackageFile: return "package input is not a regular file";
-    case DiagnosticCode::MissingPackageIncludeDir: return "package include path is not a directory";
-    case DiagnosticCode::InvalidPackageNativeSource: return "native source must be a C or C++ translation unit";
-    case DiagnosticCode::DuplicatePackageNativeSource: return "duplicate native source in this target";
-    case DiagnosticCode::DuplicatePackageTarget: return "duplicate package target";
-    case DiagnosticCode::UnknownPackageDependency: return "unknown package dependency";
-    case DiagnosticCode::PackageDependencyCycle: return "package dependency cycle";
-    case DiagnosticCode::UnsupportedPackageDependency: return "only Executable and Test may depend on a StaticLibrary";
+constexpr std::string_view message_separator = ": ";
+constexpr std::string_view line_breaks = "\r\n";
+constexpr char quoted_path[] = " '";
+constexpr char unknown_internal_error[] = "unknown internal error code";
+
+template <typename Code>
+struct Message {
+    Code code;
+    const char* text;
+};
+
+constexpr Message<DiagnosticCode> source_messages[] = {
+    {DiagnosticCode::InvalidSyntax, "invalid Zen syntax"},
+    {DiagnosticCode::SourceTooLarge, "source is too large for Tree-sitter"},
+    {DiagnosticCode::ExpectedIdentifier, "expected an identifier"},
+    {DiagnosticCode::ExpectedFunction, "expected at least one function declaration"},
+    {DiagnosticCode::ExpectedModulePath, "expected @pkg.local.name, @pkg.remote.name or @pkg.std.name"},
+    {DiagnosticCode::ExpectedTargetMatch, "expected a target.os match with {target} = @pkg.builtin"},
+    {DiagnosticCode::UnknownTargetOs, "unknown target OS pattern"},
+    {DiagnosticCode::MissingTargetOs, "no matching arm for the target OS"},
+    {DiagnosticCode::ShadowedBuiltin, "name conflicts with a builtin import"},
+    {DiagnosticCode::InvalidModuleFunction, "expected a private zero-argument function returning Module"},
+    {DiagnosticCode::ModuleCycle, "cycle in compile-time module selection"},
+    {DiagnosticCode::DuplicateImportedModule, "module already imported"},
+    {DiagnosticCode::UnsupportedImportReexport, "bootstrap imports cannot re-export a name"},
+    {DiagnosticCode::ImportSelf, "module cannot import itself"},
+    {DiagnosticCode::ImportCycle, "cyclic interface import"},
+    {DiagnosticCode::UnsupportedImportedModule, "imported bootstrap source modules cannot have their own imports"},
+    {DiagnosticCode::UnknownImportedName, "imported module has no exported name"},
+    {DiagnosticCode::DuplicateImportedName, "duplicate imported name"},
+    {DiagnosticCode::PrivateInterfaceType, "public interface uses a type that is not exported"},
+    {DiagnosticCode::ExpectedPlainFunction, "expected a plain function declaration"},
+    {DiagnosticCode::ExpectedInterfaceSignature, "expected an exported function signature"},
+    {DiagnosticCode::UnsupportedImportedInterface, "bootstrap interface imports cannot declare native bindings"},
+    {DiagnosticCode::HeaderMismatch, "header declarations differ from the implementation's exports"},
+    {DiagnosticCode::MissingFunctionBody, "public function is missing an implementation"},
+    {DiagnosticCode::InterfaceParameterMismatch, "implementation parameters must match the public signature"},
+    {DiagnosticCode::InterfaceResultMismatch, "implementation return type must match the public signature"},
+    {DiagnosticCode::ExpectedPlainRecord, "expected a plain record declaration"},
+    {DiagnosticCode::ExpectedPlainRecordField, "expected a plain record field with a type"},
+    {DiagnosticCode::ExpectedRecordFields, "record needs at least one field"},
+    {DiagnosticCode::UnsupportedRecordFieldType, "unsupported bootstrap record field type"},
+    {DiagnosticCode::RecursiveRecordField, "record field creates a by-value cycle"},
+    {DiagnosticCode::DuplicateRecord, "record name conflicts with another declaration or type"},
+    {DiagnosticCode::DuplicateRecordField, "duplicate record field"},
+    {DiagnosticCode::ExpectedTraitSignature, "expected a trait method signature"},
+    {DiagnosticCode::InvalidTraitParameter, "expected one unbounded receiver type parameter, e.g. Trait<T>"},
+    {DiagnosticCode::UnsupportedTraitType, "unsupported type in trait method signature"},
+    {DiagnosticCode::ExpectedImpl, "expected .impl for a trait implementation"},
+    {DiagnosticCode::ExpectedMethodBinding, "expected method = function in a trait implementation"},
+    {DiagnosticCode::ExpectedImplSignature, "expected a starred method signature in a module header"},
+    {DiagnosticCode::DuplicateTrait, "trait name conflicts with another declaration or type"},
+    {DiagnosticCode::DuplicateTraitMethod, "method already declared or implemented"},
+    {DiagnosticCode::InvalidImplTarget, "trait implementation requires a visible record type"},
+    {DiagnosticCode::UnknownTrait, "unknown trait"},
+    {DiagnosticCode::UnsatisfiedTraitBound, "type argument does not implement the required trait"},
+    {DiagnosticCode::UnexpectedTraitMethod, "method does not belong to this trait"},
+    {DiagnosticCode::MissingTraitMethod, "implementation is missing a required trait method"},
+    {DiagnosticCode::TraitSignatureMismatch, "function signature does not match the trait method"},
+    {DiagnosticCode::RecordFieldCountMismatch, "record constructor needs every field"},
+    {DiagnosticCode::ExpectedNamedField, "record constructor arguments must name their fields"},
+    {DiagnosticCode::UnknownRecordField, "unknown record field"},
+    {DiagnosticCode::PrivateRecordField, "record field is private"},
+    {DiagnosticCode::InvalidOwnedField, "an owning field must be private"},
+    {DiagnosticCode::InvalidMutableReceiver, "a mutable receiver requires a named mutable record and writable fields"},
+    {DiagnosticCode::InvalidSharedReceiver, "a read-only receiver requires a named record"},
+    {DiagnosticCode::InvalidMethodReceiver, "method must take its record or a pointer to it first"},
+    {DiagnosticCode::ExpectedWritableRecord, "replace requires a writable record borrow"},
+    {DiagnosticCode::ConflictingRecordBorrow, "mutable record borrow overlaps another borrow"},
+    {DiagnosticCode::OverwriteLiveOwner, "cannot overwrite an owned value before releasing or moving it"},
+    {DiagnosticCode::MoveThroughBorrow, "cannot move an owning field through a borrowed record"},
+    {DiagnosticCode::ExpectedBorrowedPointer,
+        "expected an optional owning pointer field reached through a read-only receiver"},
+    {DiagnosticCode::ExpectedOwnedByteStorage, "expected Res<OwnedPtr<u8>> for the destination"},
+    {DiagnosticCode::InvalidNativeSliceSignature,
+        "a C slice result requires one Res<Ptr<u8>> parameter and may take additional scalars"},
+    {DiagnosticCode::UseAfterMove, "use of a value after ownership was moved"},
+    {DiagnosticCode::UnreleasedOwner, "owned value must be released or moved"},
+    {DiagnosticCode::InconsistentOwnership, "control flow changes which owned values are live"},
+    {DiagnosticCode::ExpectedRecordReceiver, "field access requires a record"},
+    {DiagnosticCode::ExpectedPlainVariant, "expected a plain tagged variant declaration"},
+    {DiagnosticCode::ExpectedVariantCases, "expected at least two variant cases"},
+    {DiagnosticCode::UnsupportedVariantPayload, "variant payload must be a scalar or record"},
+    {DiagnosticCode::DuplicateVariantType, "variant name conflicts with another declaration or type"},
+    {DiagnosticCode::DuplicateVariantTag, "duplicate variant tag"},
+    {DiagnosticCode::UnknownVariantTag, "tag does not match the constructor or pattern for this type"},
+    {DiagnosticCode::ExpectedConstantGroup, "expected a constant group"},
+    {DiagnosticCode::ExpectedConstantLiteral, "expected a string literal or a typed integer literal"},
+    {DiagnosticCode::ExpectedConstantIntegerType, "expected an integer type for this constant"},
+    {DiagnosticCode::DuplicateConstantGroup, "duplicate constant group"},
+    {DiagnosticCode::DuplicateConstantMember, "duplicate constant group member"},
+    {DiagnosticCode::UnknownConstantMember, "unknown constant group member"},
+    {DiagnosticCode::ExpectedForeignSignature, "expected a private, non-generic foreign signature"},
+    {DiagnosticCode::UnknownForeignDeclaration, "ffi.bind requires a foreign signature declared in this file"},
+    {DiagnosticCode::UnknownForeignHost, "unknown ffi.bind host"},
+    {DiagnosticCode::DuplicateForeignHostBinding, "duplicate ffi.bind for this function and host"},
+    {DiagnosticCode::MissingForeignHostBinding, "missing ffi.bind for the selected host"},
+    {DiagnosticCode::UnsupportedForeignAdapter, "the bootstrap C backend cannot emit a JavaScript import"},
+    {DiagnosticCode::InvalidNativeHeader, "expected a C header path without escapes"},
+    {DiagnosticCode::InvalidNativeSymbol, "expected a C identifier in the symbol string"},
+    {DiagnosticCode::ExpectedScalarNativeType, "C import result must be scalar, unit, Res<OwnedPtr<u8>>, or Slice<u8>"},
+    {DiagnosticCode::ExpectedNativeParameter,
+        "C import parameter must be scalar, a byte slice, or a supported byte pointer"},
+    {DiagnosticCode::ExpectedMutableByteBuffer, "MutSlice<u8> requires a named mutable byte Vec"},
+    {DiagnosticCode::DuplicateNativeBinding, "C binding name conflicts with another declaration"},
+    {DiagnosticCode::ConflictingNativeSymbol, "C import symbol conflicts with a generated Zen function"},
+    {DiagnosticCode::UnexpectedNamedArgument, "function calls use positional arguments"},
+    {DiagnosticCode::ExpectedImmutableParameter, "expected an explicitly typed immutable parameter"},
+    {DiagnosticCode::InvalidStringEscape, "unsupported string escape"},
+    {DiagnosticCode::InvalidByteLiteral, "invalid u8 literal"},
+    {DiagnosticCode::GenericArgumentCountMismatch, "generic argument count does not match the parameter list"},
+    {DiagnosticCode::UnsupportedGenericDeclaration,
+        "bootstrap generics require a private declaration with unbounded type parameters"},
+    {DiagnosticCode::DuplicateTypeParameter, "duplicate type parameter"},
+    {DiagnosticCode::ExpectedGenericArguments, "generic call requires explicit type arguments"},
+    {DiagnosticCode::UnsupportedGenericArgumentType, "expected a scalar or record generic type argument"},
+    {DiagnosticCode::ExpectedPlainStorageRecord, "expected a record with accessible byte-copyable fields"},
+    {DiagnosticCode::ExpectedGenericType, "expected a type argument"},
+    {DiagnosticCode::ExpectedGenericInteger, "expected an unsigned integer argument"},
+    {DiagnosticCode::UnsupportedVecElementType, "bootstrap Vec elements require a scalar type"},
+    {DiagnosticCode::InvalidVecLength, "Vec length must be an unsigned 32-bit integer literal"},
+    {DiagnosticCode::VecElementCountMismatch, "element count does not match the Vec length"},
+    {DiagnosticCode::VecElementTypeMismatch, "Vec element must have type"},
+    {DiagnosticCode::ExpectedVector, "indexed expression must be a Vec or Slice"},
+    {DiagnosticCode::ExpectedLocalVec, "slice() requires a named local Vec binding"},
+    {DiagnosticCode::ExpectedByteVec, "slice() requires a byte Vec in the bootstrap"},
+    {DiagnosticCode::ExpectedSliceReceiver, "len() requires a Slice<u8> receiver"},
+    {DiagnosticCode::InvalidWidenU16Operand, "as_u16() requires a u8 or u16 receiver"},
+    {DiagnosticCode::SliceEscapesLocal, "cannot return a slice that may borrow a local value"},
+    {DiagnosticCode::SliceFieldNeedsStableBorrow, "a stored slice must borrow from a parameter or static bytes"},
+    {DiagnosticCode::BorrowedRecordReplacement, "cannot replace a record with borrowed slice fields through a pointer"},
+    {DiagnosticCode::ScopedSliceRequiresCall,
+        "this scoped slice requires a direct Zen call argument with a non-slice result or an immediate read using len() or a simple offset"},
+    {DiagnosticCode::ExpectedScalarOperand, "expected a scalar expression"},
+    {DiagnosticCode::ExpectedBooleanArms, "expected one true arm and one false arm"},
+    {DiagnosticCode::DuplicateBooleanArm, "duplicate Boolean match arm"},
+    {DiagnosticCode::ExpectedMatchArms, "expected either Boolean arms or tagged arms"},
+    {DiagnosticCode::ExpectedTaggedArms, "expected two tagged match arms"},
+    {DiagnosticCode::NonExhaustiveMatch, "match is missing a variant case"},
+    {DiagnosticCode::DuplicateTaggedArm, "duplicate payload or empty match arm"},
+    {DiagnosticCode::UnreachableMatchArm, "unreachable match arm"},
+    {DiagnosticCode::ExpectedOptionalType, "optional constructor needs a Res result type"},
+    {DiagnosticCode::ExpectedResultType, "Ok or Err constructor needs Res<T, E> as its expected type"},
+    {DiagnosticCode::TryPlacement, ".try() requires a whole local value, a call receiver, or a direct call argument"},
+    {DiagnosticCode::TryErrorArgument, ".try() takes no arguments in the bootstrap"},
+    {DiagnosticCode::TryRequiresResult, ".try() requires a Res<T, E> operand"},
+    {DiagnosticCode::TryErrorTypeMismatch, ".try() requires a function returning Res with the same error type"},
+    {DiagnosticCode::TryAfterOwnedArgument, "an earlier owned argument would be lost if .try() returns"},
+    {DiagnosticCode::ExpectedTaggedPayload, "match pattern must agree with the case's payload"},
+    {DiagnosticCode::ExpectedTaggedSubject, "tagged match requires a Res or variant subject"},
+    {DiagnosticCode::ExpectedArmExpression, "expected a single value expression in the arm"},
+    {DiagnosticCode::MissingGuardValue, "a guard block must end with a return value"},
+    {DiagnosticCode::UnsupportedExpression, "expression is outside the bootstrap subset"},
+    {DiagnosticCode::UnsupportedOperator, "unsupported operator"},
+    {DiagnosticCode::UnknownMethod, "unknown method"},
+    {DiagnosticCode::UnsupportedStatement, "expected a local binding or expression statement"},
+    {DiagnosticCode::ExpectedPlainBinding, "expected a plain local binding: name = expression"},
+    {DiagnosticCode::UnsupportedMutableLocalType, "mutable local requires a scalar, fixed Vec, or inferred record"},
+    {DiagnosticCode::ExpectedLoopStatements, "expected a statement in while body"},
+    {DiagnosticCode::ExpectedLoopCondition, "while condition must be bool"},
+    {DiagnosticCode::ExpectedGuardCondition, "return guard condition must be bool"},
+    {DiagnosticCode::PatternGuardNeedsEmptyFallback, "pattern guard requires a payload-free fallback case"},
+    {DiagnosticCode::ExpectedStatementExpression, "expected a statement expression"},
+    {DiagnosticCode::UnsupportedTypeSyntax, "expected a named, applied, or unit type"},
+    {DiagnosticCode::UnsupportedValueType, "expected a supported scalar, slice, optional, or record type"},
+    {DiagnosticCode::ExpectedIntegerOperand, "expected an integer expression"},
+    {DiagnosticCode::ExpectedUnsignedInteger, "expected an unsigned integer expression"},
+    {DiagnosticCode::ExpectedNumericOperand, "expected a numeric expression"},
+    {DiagnosticCode::ExpectedSignedOrFloat, "negation requires a signed integer or float"},
+    {DiagnosticCode::ExpectedFloatType, "decimal literals require a floating-point type"},
+    {DiagnosticCode::IntegerUsedAsBoolean, "integer expression cannot be used as bool"},
+    {DiagnosticCode::ExpectedBooleanSubject, "match subject must have type bool"},
+    {DiagnosticCode::MatchArmTypeMismatch, "match arms must yield the same type"},
+    {DiagnosticCode::EqualityTypeMismatch, "equality operands must have the same type"},
+    {DiagnosticCode::OperandTypeMismatch, "operands must have the same type"},
+    {DiagnosticCode::ReturnTypeMismatch, "return expression does not match the annotated type"},
+    {DiagnosticCode::DuplicateFunction, "duplicate function name"},
+    {DiagnosticCode::DuplicateParameter, "duplicate parameter name"},
+    {DiagnosticCode::DuplicateLocal, "duplicate local declaration"},
+    {DiagnosticCode::MissingReturnAnnotation, "expected an explicit return type"},
+    {DiagnosticCode::MissingTailExpression, "function body needs a tail expression"},
+    {DiagnosticCode::UnknownName, "unknown name"},
+    {DiagnosticCode::UnknownFunction, "unknown function"},
+    {DiagnosticCode::NotCallable, "local name is not callable"},
+    {DiagnosticCode::ArgumentCountMismatch, "argument count does not match the function signature"},
+    {DiagnosticCode::ArgumentTypeMismatch, "argument type does not match the parameter type"},
+    {DiagnosticCode::IntegerOutOfRange, "integer literal does not fit"},
+    {DiagnosticCode::FloatOutOfRange, "floating-point literal does not fit"},
+    {DiagnosticCode::InvalidIntegerLiteral, "invalid integer literal"},
+    {DiagnosticCode::IntegerLiteralTooLarge, "integer literal exceeds 64 bits"},
+    {DiagnosticCode::ImmutableRebind, "cannot rebind an immutable name"},
+    {DiagnosticCode::ExpectedPackageTarget, "expected a named StaticLibrary, Executable, or Test target"},
+    {DiagnosticCode::ExpectedExecutableMain, "executable requires a local exported main with signature main*: () u8"},
+    {DiagnosticCode::InvalidPackageArgument, "unexpected or repeated target argument"},
+    {DiagnosticCode::MissingPackageArgument, "target needs source; Test also needs a library dependency and harness"},
+    {DiagnosticCode::InvalidPackagePath, "expected a relative path in a plain string"},
+    {DiagnosticCode::InvalidPackagePathList, "expected an array of package paths"},
+    {DiagnosticCode::InvalidPackageDependencyList, "expected an array of package target names"},
+    {DiagnosticCode::DuplicatePackageDependency, "duplicate package dependency"},
+    {DiagnosticCode::UndeclaredPackageImport, "imported module is not a declared package dependency"},
+    {DiagnosticCode::MissingPackageFile, "package input is not a regular file"},
+    {DiagnosticCode::MissingPackageIncludeDir, "package include path is not a directory"},
+    {DiagnosticCode::InvalidPackageNativeSource, "native source must be a C or C++ translation unit"},
+    {DiagnosticCode::DuplicatePackageNativeSource, "duplicate native source in this target"},
+    {DiagnosticCode::DuplicatePackageTarget, "duplicate package target"},
+    {DiagnosticCode::UnknownPackageDependency, "unknown package dependency"},
+    {DiagnosticCode::PackageDependencyCycle, "package dependency cycle"},
+    {DiagnosticCode::UnsupportedPackageDependency, "package dependencies must be StaticLibrary targets"},
+};
+
+constexpr Message<InternalErrorCode> internal_messages[] = {
+    {InternalErrorCode::UnknownDiagnosticCode, "unknown source diagnostic code"},
+    {InternalErrorCode::UnknownScalarType, "unknown scalar type"},
+    {InternalErrorCode::UnknownBuiltin, "unknown builtin"},
+    {InternalErrorCode::ParserInitializationFailed, "could not initialize the Zen parser"},
+    {InternalErrorCode::MissingSyntaxTree, "Tree-sitter returned no syntax tree"},
+    {InternalErrorCode::InvalidGeneratedHeader, "generated interface could not be parsed"},
+    {InternalErrorCode::UnknownBinaryOperation, "unknown binary operation"},
+    {InternalErrorCode::InvalidParameterReference, "invalid IR parameter reference"},
+    {InternalErrorCode::InvalidFunctionName, "invalid IR function name"},
+    {InternalErrorCode::UndefinedRegister, "IR register is not defined in this region"},
+    {InternalErrorCode::ConstantOutOfRange, "IR constant is outside its type's range"},
+    {InternalErrorCode::InvalidEqualityTypes, "invalid IR equality types"},
+    {InternalErrorCode::InvalidBinaryTypes, "invalid IR binary operand types"},
+    {InternalErrorCode::InvalidZeroExtension, "invalid IR zero extension"},
+    {InternalErrorCode::InvalidChoiceCondition, "IR choice condition must have type bool"},
+    {InternalErrorCode::InvalidTrapCondition, "IR trap condition must have type bool"},
+    {InternalErrorCode::InvalidMutableLocal, "invalid IR mutable local access"},
+    {InternalErrorCode::InvalidTaggedValue, "invalid IR tagged value"},
+    {InternalErrorCode::InvalidRecord, "invalid IR record"},
+    {InternalErrorCode::InvalidRecordReplace, "invalid IR record replacement"},
+    {InternalErrorCode::InvalidCallSignature, "invalid IR call signature"},
+    {InternalErrorCode::InvalidCallArgument, "invalid IR call argument type"},
+    {InternalErrorCode::DuplicateRegister, "IR register is already defined"},
+    {InternalErrorCode::InvalidRegionResult, "invalid IR region result type"},
+    {InternalErrorCode::InvalidVectorLength, "invalid IR vector length"},
+    {InternalErrorCode::InvalidVectorElement, "invalid IR vector element type"},
+    {InternalErrorCode::InvalidVectorBorrow, "invalid IR byte vector borrow"},
+    {InternalErrorCode::InvalidSliceConstruction, "invalid IR slice construction"},
+    {InternalErrorCode::InvalidByteStore, "invalid IR byte store"},
+    {InternalErrorCode::InvalidByteCopy, "invalid IR byte copy"},
+    {InternalErrorCode::InvalidRecordStorage, "invalid IR record storage"},
+    {InternalErrorCode::InvalidStaticByteSlice, "invalid IR static byte slice"},
+    {InternalErrorCode::InvalidSliceLength, "invalid IR slice length"},
+    {InternalErrorCode::InvalidIndex, "invalid IR index"},
+    {InternalErrorCode::UnknownIoOperation, "unknown I/O operation"},
+    {InternalErrorCode::UnknownDriverError, "unknown driver error"},
+};
+
+constexpr Message<IoOperation> io_messages[] = {
+    {IoOperation::OpenInput, "could not open input"},
+    {IoOperation::ReadInput, "could not read input"},
+    {IoOperation::OverwriteSource, "output would overwrite the source"},
+    {IoOperation::OpenOutput, "could not open output"},
+    {IoOperation::WriteOutput, "could not write output"},
+    {IoOperation::CloseOutput, "could not close output"},
+};
+
+constexpr Message<DriverError> driver_messages[] = {
+    {DriverError::Io, "I/O error"},
+    {DriverError::OutOfMemory, "out of memory"},
+    {DriverError::Internal, "internal compiler error"},
+    {DriverError::Build, "build failed"},
+};
+
+// Direct indexing is safe only if every code appears once, in enum order.
+template <typename Code, std::size_t N>
+constexpr bool complete(const Message<Code> (&table)[N]) {
+    if (N != static_cast<std::size_t>(Code::Count)) return false;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (static_cast<std::size_t>(table[i].code) != i) return false;
     }
-    fail_internal(InternalErrorCode::UnknownDiagnosticCode);
+    return true;
 }
 
-const char* internal_error_message(InternalErrorCode code) {
-    switch (code) {
-    case InternalErrorCode::UnknownDiagnosticCode: return "unknown source diagnostic code";
-    case InternalErrorCode::UnknownScalarType: return "unknown scalar type";
-    case InternalErrorCode::UnknownBuiltin: return "unknown builtin";
-    case InternalErrorCode::ParserInitializationFailed: return "could not initialize the Zen parser";
-    case InternalErrorCode::MissingSyntaxTree: return "Tree-sitter returned no syntax tree";
-    case InternalErrorCode::InvalidGeneratedHeader: return "generated interface could not be parsed";
-    case InternalErrorCode::UnknownBinaryOperation: return "unknown binary operation";
-    case InternalErrorCode::InvalidParameterReference: return "invalid IR parameter reference";
-    case InternalErrorCode::InvalidFunctionName: return "invalid IR function name";
-    case InternalErrorCode::UndefinedRegister: return "IR register is not defined in this region";
-    case InternalErrorCode::ConstantOutOfRange: return "IR constant is outside its type's range";
-    case InternalErrorCode::InvalidEqualityTypes: return "invalid IR equality types";
-    case InternalErrorCode::InvalidBinaryTypes: return "invalid IR binary operand types";
-    case InternalErrorCode::InvalidZeroExtension: return "invalid IR zero extension";
-    case InternalErrorCode::InvalidChoiceCondition: return "IR choice condition must have type bool";
-    case InternalErrorCode::InvalidTrapCondition: return "IR trap condition must have type bool";
-    case InternalErrorCode::InvalidMutableLocal: return "invalid IR mutable local access";
-    case InternalErrorCode::InvalidTaggedValue: return "invalid IR tagged value";
-    case InternalErrorCode::InvalidRecord: return "invalid IR record";
-    case InternalErrorCode::InvalidRecordReplace: return "invalid IR record replacement";
-    case InternalErrorCode::InvalidCallSignature: return "invalid IR call signature";
-    case InternalErrorCode::InvalidCallArgument: return "invalid IR call argument type";
-    case InternalErrorCode::DuplicateRegister: return "IR register is already defined";
-    case InternalErrorCode::InvalidRegionResult: return "invalid IR region result type";
-    case InternalErrorCode::InvalidVectorLength: return "invalid IR vector length";
-    case InternalErrorCode::InvalidVectorElement: return "invalid IR vector element type";
-    case InternalErrorCode::InvalidVectorBorrow: return "invalid IR byte vector borrow";
-    case InternalErrorCode::InvalidSliceConstruction: return "invalid IR slice construction";
-    case InternalErrorCode::InvalidByteStore: return "invalid IR byte store";
-    case InternalErrorCode::InvalidByteCopy: return "invalid IR byte copy";
-    case InternalErrorCode::InvalidRecordStorage: return "invalid IR record storage";
-    case InternalErrorCode::InvalidStaticByteSlice: return "invalid IR static byte slice";
-    case InternalErrorCode::InvalidSliceLength: return "invalid IR slice length";
-    case InternalErrorCode::InvalidIndex: return "invalid IR index";
-    case InternalErrorCode::UnknownIoOperation: return "unknown I/O operation";
-    case InternalErrorCode::UnknownDriverError: return "unknown driver error";
-    }
-    return "unknown internal error code";
-}
+static_assert(complete(source_messages));
+static_assert(complete(internal_messages));
+static_assert(complete(io_messages));
+static_assert(complete(driver_messages));
 
-std::string_view io_message(IoOperation operation) {
-    switch (operation) {
-    case IoOperation::OpenInput: return "could not open input";
-    case IoOperation::ReadInput: return "could not read input";
-    case IoOperation::OverwriteSource: return "output would overwrite the source";
-    case IoOperation::OpenOutput: return "could not open output";
-    case IoOperation::WriteOutput: return "could not write output";
-    case IoOperation::CloseOutput: return "could not close output";
-    }
-    fail_internal(InternalErrorCode::UnknownIoOperation);
-}
-
-std::string_view driver_message(DriverError kind) {
-    switch (kind) {
-    case DriverError::Io: return "I/O error";
-    case DriverError::OutOfMemory: return "out of memory";
-    case DriverError::Internal: return "internal compiler error";
-    case DriverError::Build: return "build failed";
-    }
-    fail_internal(InternalErrorCode::UnknownDriverError);
+template <typename Code, std::size_t N>
+const char* message(const Message<Code> (&table)[N], Code code, InternalErrorCode invalid) {
+    const auto index = static_cast<std::size_t>(code);
+    if (index >= N) fail_internal(invalid);
+    return table[index].text;
 }
 
 }  // namespace
 
 void fail_internal(InternalErrorCode code) {
-    throw std::logic_error(internal_error_message(code));
+    const auto index = static_cast<std::size_t>(code);
+    throw std::logic_error(index < std::size(internal_messages)
+        ? internal_messages[index].text : unknown_internal_error);
 }
 
 void fail_io(IoOperation operation, std::string_view path, std::error_code error) {
-    auto context = std::string(io_message(operation)) + " '";
+    auto context = std::string(message(io_messages, operation, InternalErrorCode::UnknownIoOperation)) + quoted_path;
     context.append(path);
     context += '\'';
     throw std::system_error(error ? error : std::make_error_code(std::io_errc::stream), context);
 }
 
 void write_driver_error(std::ostream& out, DriverError kind, std::string_view detail) {
-    out << "zen: " << driver_message(kind);
-    if (!detail.empty()) out << ": " << detail;
+    out << driver_prefix << message(driver_messages, kind, InternalErrorCode::UnknownDriverError);
+    if (!detail.empty()) out << message_separator << detail;
     out << '\n';
 }
 
 void write_diagnostic(std::ostream& out, std::string_view path,
                       std::string_view source, Diagnostic error) {
     const auto [begin, end] = error.span;
-    out << path << ':' << begin << '-' << end << ": " << diagnostic_message(error.code);
+    out << path << ':' << begin << '-' << end << message_separator
+        << message(source_messages, error.code, InternalErrorCode::UnknownDiagnosticCode);
     if (error.expected_scalar) out << ' ' << scalar_primitive(*error.expected_scalar).name;
     if (begin < end && end <= source.size()) {
         const auto excerpt = source_text(source, error.span);
-        if (excerpt.find_first_of("\r\n") == std::string_view::npos) {
-            out << ": " << excerpt;
+        if (excerpt.find_first_of(line_breaks) == std::string_view::npos) {
+            out << message_separator << excerpt;
         }
     }
     out << '\n';

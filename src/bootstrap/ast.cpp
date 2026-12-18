@@ -2,7 +2,7 @@
 
 #include "package.hpp"
 #include "primitives.hpp"
-#include "../host/tree_sitter_error.hpp"
+#include "../host/tree_sitter_error.h"
 
 #include <algorithm>
 #include <map>
@@ -27,6 +27,15 @@ constexpr std::string_view braced_variant = "braced_variant";
 constexpr std::string_view call_expression = "call_expression";
 constexpr std::string_view c_symbol = "c_symbol";
 constexpr std::string_view declaration = "declaration";
+constexpr std::string_view declaration_statement = "declaration_statement";
+constexpr std::string_view deferred_statement = "deferred_statement";
+constexpr std::string_view parameter = "parameter";
+constexpr std::string_view type_parameter = "type_parameter";
+constexpr std::string_view builtin_path = "builtin_path";
+constexpr std::string_view local_path = "local_path";
+constexpr std::string_view local_root = "local_root";
+constexpr std::string_view remote_path = "remote_path";
+constexpr std::string_view std_path = "std_path";
 constexpr std::string_view destructure_pattern = "destructure_pattern";
 constexpr std::string_view enum_body = "enum_body";
 constexpr std::string_view expression_statement = "expression_statement";
@@ -44,14 +53,15 @@ constexpr std::string_view let_statement = "let_statement";
 constexpr std::string_view match_arm = "match_arm";
 constexpr std::string_view match_expression = "match_expression";
 constexpr std::string_view member_expression = "member_expression";
+constexpr std::string_view meta_expression = "meta_expression";
 constexpr std::string_view member_declaration = "member_declaration";
 constexpr std::string_view named_argument = "named_argument";
 constexpr std::string_view number_literal = "number_literal";
+constexpr std::string_view char_literal = "char_literal";
 constexpr std::string_view parenthesized_expression = "parenthesized_expression";
 constexpr std::string_view return_guard_statement = "return_guard_statement";
 constexpr std::string_view path_pattern = "path_pattern";
 constexpr std::string_view source_file = "source_file";
-constexpr std::string_view self_type = "self_type";
 constexpr std::string_view string_literal = "string_literal";
 constexpr std::string_view struct_body = "struct_body";
 constexpr std::string_view try_expression = "try_expression";
@@ -117,6 +127,36 @@ constexpr std::string_view value = "value";
 
 }  // namespace field_name
 
+namespace builtin_name {
+constexpr std::string_view target = "target";
+constexpr std::string_view module_type = "Module";
+constexpr std::string_view os = "os";
+}
+
+namespace package_syntax {
+
+constexpr std::string_view library = "StaticLibrary";
+constexpr std::string_view executable = "Executable";
+constexpr std::string_view test = "Test";
+constexpr std::string_view source = "source";
+constexpr std::string_view header = "header";
+constexpr std::string_view dependencies = "dependencies";
+constexpr std::string_view local = "local";
+constexpr std::string_view packages = "packages";
+constexpr std::string_view fetch = "fetch";
+constexpr std::string_view git = "Git";
+constexpr std::string_view url = "url";
+constexpr std::string_view commit = "commit";
+constexpr std::string_view harness = "harness";
+constexpr std::string_view native_sources = "native_sources";
+constexpr std::string_view include_dirs = "include_dirs";
+constexpr std::string_view libraries = "libraries";
+constexpr std::string_view invalid_path_characters = "\"\\\r\n";
+
+}  // namespace package_syntax
+
+constexpr std::string_view triple_quote = "\"\"\"";
+
 TSNode field(TSNode node, std::string_view name) {
     if (ts_node_is_null(node)) return {};
     return ts_node_child_by_field_name(node, name.data(),
@@ -140,7 +180,8 @@ void require(bool condition, TSNode node, DiagnosticCode code) {
 void require_source_file(TSNode root) {
     require(is(root, node_kind::source_file), root, DiagnosticCode::InvalidSyntax);
     if (ts_node_has_error(root)) {
-        throw Diagnostic{DiagnosticCode::InvalidSyntax, span(first_syntax_error(root))};
+        const auto error = zen_first_syntax_error(root);
+        throw Diagnostic{DiagnosticCode::InvalidSyntax, {error.begin, error.end}};
     }
 }
 
@@ -163,6 +204,7 @@ struct NamedChildren {
     TSNode parent;
     Iterator begin() const { return {skip_extras(ts_node_named_child(parent, 0))}; }
     End end() const { return {}; }
+    bool empty() const { return ts_node_is_null(begin().node); }
 
     static TSNode skip_extras(TSNode node) {
         while (!ts_node_is_null(node) && ts_node_is_extra(node)) node = ts_node_next_named_sibling(node);
@@ -200,12 +242,202 @@ BinaryOp read_binary_op(TSNode node) {
     throw Diagnostic{DiagnosticCode::UnsupportedOperator, span(node)};
 }
 
+struct TargetScope {
+    TargetOs os;
+    bool has_target = false;
+    bool has_module_type = false;
+    std::unordered_map<std::string_view, TSNode> functions{};
+
+    static TargetScope read(std::string_view source, TSNode root, TargetOs os);
+    bool is_provider(std::string_view source, TSNode decl) const;
+    TSNode module(std::string_view source, TSNode path) const;
+    TSNode value(std::string_view source, TSNode node, bool module = false) const;
+};
+
 struct ReadContext {
     std::string_view source;
     Ast& ast;
+    TargetScope target;
     std::unordered_set<std::string_view> qualifiers{};
     std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::size_t> method_signatures{};
     std::unordered_map<std::string_view, std::pair<std::size_t, SourceKind>> imports{};
+};
+
+bool is_builtin_import(TSNode node) {
+    return is(node, node_kind::import_declaration) && is(field(node, field_name::module), node_kind::builtin_path);
+}
+
+bool plain_definition(TSNode decl);
+
+bool TargetScope::is_provider(std::string_view source, TSNode decl) const {
+    if (!has_module_type || !is(decl, node_kind::declaration)) return false;
+    const auto fn = field(decl, field_name::value);
+    const auto result = field(fn, field_name::return_type);
+    return is(fn, node_kind::function) && is(result, node_kind::identifier) &&
+           source_text(source, span(result)) == builtin_name::module_type;
+}
+
+// Never silently fold a user's target.os field as the builtin.
+void check_builtin_names(std::string_view source, TSNode node, const TargetScope& scope) {
+    TSNode name{};
+    if (is(node, node_kind::declaration) || is(node, node_kind::declaration_statement))
+        name = field(field(node, field_name::name), field_name::name);
+    else if (is(node, node_kind::parameter) || is(node, node_kind::type_parameter) ||
+             is(node, node_kind::deferred_statement) || is(node, node_kind::import_name))
+        name = field(node, field_name::name);
+    else if (is(node, node_kind::let_statement)) name = field(node, field_name::target);
+    else if (is(node, node_kind::destructure_pattern)) name = field(node, field_name::binder);
+    if (!ts_node_is_null(name)) {
+        const auto binding = source_text(source, span(name));
+        require(!(scope.has_target && binding == builtin_name::target) &&
+                !(scope.has_module_type && binding == builtin_name::module_type),
+                name, DiagnosticCode::ShadowedBuiltin);
+    }
+    for (const auto child : NamedChildren{node}) check_builtin_names(source, child, scope);
+}
+
+TSNode ungroup(TSNode node) {
+    while (is(node, node_kind::parenthesized_expression))
+        node = only_child(node, DiagnosticCode::UnsupportedExpression);
+    return node;
+}
+
+bool named_module(TSNode node) {
+    return is(node, node_kind::local_path) || is(node, node_kind::remote_path) || is(node, node_kind::std_path);
+}
+
+TSNode match_arm(TSNode branch) {
+    const auto arm = only_child(branch, DiagnosticCode::ExpectedMatchArms);
+    require(is(arm, node_kind::match_arm), arm, DiagnosticCode::ExpectedMatchArms);
+    return arm;
+}
+
+// Check every leaf's syntax. Only the selected arm resolves a path or calls a provider.
+void check_module_expression(TSNode expression) {
+    const auto node = ungroup(expression);
+    if (named_module(node) || is(node, node_kind::call_expression)) return;
+    require(is(node, node_kind::match_expression), node, DiagnosticCode::ExpectedModulePath);
+    const auto subject = field(node, field_name::subject);
+    for (const auto branch : NamedChildren{node}) {
+        if (!ts_node_eq(branch, subject)) check_module_expression(field(match_arm(branch), field_name::value));
+    }
+}
+
+TargetScope TargetScope::read(std::string_view source, TSNode root, TargetOs os) {
+    TargetScope scope{os};
+    for (const auto child : NamedChildren{root}) {
+        if (!is_builtin_import(child)) continue;
+        require(!scope.has_target && !scope.has_module_type, child, DiagnosticCode::DuplicateImportedModule);
+        for (const auto entry : NamedChildren{child}) {
+            if (!is(entry, node_kind::import_name)) continue;
+            const auto name = field(entry, field_name::name);
+            const auto text = source_text(source, span(name));
+            require(text == builtin_name::target || text == builtin_name::module_type,
+                    name, DiagnosticCode::UnknownImportedName);
+            require(ts_node_is_null(field(entry, field_name::exported)), entry, DiagnosticCode::UnsupportedImportReexport);
+            auto& imported = text == builtin_name::target ? scope.has_target : scope.has_module_type;
+            require(!imported, entry, DiagnosticCode::DuplicateImportedName);
+            imported = true;
+        }
+    }
+    if (!scope.has_target && !scope.has_module_type) return scope;
+    // Collect providers before evaluating imports so declaration order is irrelevant.
+    for (const auto child : NamedChildren{root}) {
+        if (is_builtin_import(child)) continue;
+        check_builtin_names(source, child, scope);
+        if (!scope.is_provider(source, child)) continue;
+        const auto name = field(child, field_name::name);
+        const auto fn = field(child, field_name::value);
+        const auto body = field(fn, field_name::body);
+        const auto tail = field(body, field_name::value);
+        constexpr auto invalid = DiagnosticCode::InvalidModuleFunction;
+        require(plain_definition(child) && ts_node_is_null(field(name, field_name::exported)) &&
+                ts_node_is_null(field(name, field_name::type_parameters)) &&
+                ts_node_is_null(field(fn, field_name::type_parameters)) &&
+                NamedChildren{field(fn, field_name::parameters)}.empty() &&
+                !ts_node_is_null(tail) && ts_node_eq(only_child(body, invalid), tail), child, invalid);
+        check_module_expression(tail);
+        const auto key = source_text(source, identifier(field(name, field_name::name)));
+        require(scope.functions.emplace(key, tail).second, name, DiagnosticCode::DuplicateFunction);
+    }
+    return scope;
+}
+
+TSNode TargetScope::module(std::string_view source, TSNode path) const {
+    if (is(path, node_kind::local_root) || named_module(path)) return path;
+    check_module_expression(path);
+    // Each call tail-selects one expression. Crossing more functions than
+    // declared proves a cycle without recursion or a second lookup table.
+    auto remaining = functions.size();
+    for (;;) {
+        path = ungroup(path);
+        if (named_module(path)) return path;
+        if (is(path, node_kind::match_expression)) {
+            path = value(source, path, true);
+            continue;
+        }
+        const auto name = field(path, field_name::function);
+        require(is(name, node_kind::identifier) &&
+                ts_node_is_null(field(path, field_name::type_arguments)) &&
+                NamedChildren{field(path, field_name::arguments)}.empty(), path, DiagnosticCode::InvalidModuleFunction);
+        const auto found = functions.find(source_text(source, span(name)));
+        require(found != functions.end(), name, DiagnosticCode::InvalidModuleFunction);
+        require(remaining != 0, name, DiagnosticCode::ModuleCycle);
+        --remaining;
+        path = found->second;
+    }
+}
+
+bool is_target_os(std::string_view source, TSNode subject) {
+    if (!is(subject, node_kind::member_expression)) return false;
+    const auto object = field(subject, field_name::object);
+    return is(object, node_kind::identifier) && source_text(source, span(object)) == builtin_name::target &&
+           source_text(source, span(field(subject, field_name::property))) == builtin_name::os;
+}
+
+TargetOs target_os_tag(std::string_view name, TSNode pattern) {
+    for (const auto& entry : target_os_names)
+        if (entry.tag == name) return entry.os;
+    throw Diagnostic{DiagnosticCode::UnknownTargetOs, span(pattern)};
+}
+
+// Validate every pattern, but only put the chosen expression or import into the AST.
+TSNode TargetScope::value(std::string_view source, TSNode match, bool module) const {
+    const auto subject = field(match, field_name::subject);
+    if (!has_target || !is_target_os(source, subject)) {
+        require(!module, match, DiagnosticCode::ExpectedTargetMatch);
+        return match;
+    }
+    TSNode selected{};
+    bool fallback = false;
+    std::unordered_set<TargetOs> tags;
+    for (const auto branch : NamedChildren{match}) {
+        if (ts_node_eq(branch, subject)) continue;
+        const auto arm = match_arm(branch);
+        const auto pattern = field(arm, field_name::pattern);
+        require(!fallback, pattern, DiagnosticCode::UnreachableMatchArm);
+        const auto value = field(arm, field_name::value);
+        if (is(pattern, node_kind::wildcard_pattern)) {
+            fallback = true;
+            if (ts_node_is_null(selected)) selected = value;
+            continue;
+        }
+        require(is(pattern, node_kind::path_pattern) && is(ts_node_child(pattern, 0), node_kind::dot),
+                pattern, DiagnosticCode::UnknownTargetOs);
+        const auto name = source_text(source, identifier(only_child(pattern, DiagnosticCode::UnknownTargetOs)));
+        const auto tag = target_os_tag(name, pattern);
+        require(tags.insert(tag).second, pattern, DiagnosticCode::DuplicateTaggedArm);
+        if (tag == os) selected = value;
+    }
+    require(!ts_node_is_null(selected), match, DiagnosticCode::MissingTargetOs);
+    return selected;
+}
+
+struct TraitBinder {
+    std::string_view source;
+    std::string_view name;
+
+    bool matches(Span span) const { return !name.empty() && source_text(source, span) == name; }
 };
 
 enum class TryPlacement { Nested, LocalValue, StatementCall, CallArgument };
@@ -215,16 +447,15 @@ TryPlacement call_operand_placement(TryPlacement placement) {
 }
 
 ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlacement placement = TryPlacement::Nested);
-TypeSyntaxId read_type(Ast& ast, TSNode node);
-std::vector<TypeParameter> read_type_parameters(TSNode declaration, bool exported);
+TypeSyntaxId read_type(Ast& ast, TSNode node, TraitBinder binder = {});
 
 ExprId read_receiver(Function& fn, const ReadContext& context, TSNode receiver, NameUse use, TryPlacement placement) {
     return is(receiver, node_kind::identifier) ? append(fn, {span(receiver), NameExpr{use}})
                                                : read_expr(fn, context, receiver, call_operand_placement(placement));
 }
 
-std::vector<TypeSyntaxId> read_type_arguments(Ast& ast, TSNode node) {
-    return read_children(node, [&](TSNode argument) { return read_type(ast, argument); });
+std::vector<TypeSyntaxId> read_type_arguments(Ast& ast, TSNode node, TraitBinder binder = {}) {
+    return read_children(node, [&](TSNode argument) { return read_type(ast, argument, binder); });
 }
 
 ArgumentRange read_arguments(Function& fn, const ReadContext& context, TSNode args,
@@ -251,7 +482,7 @@ struct ArmBody { ExprId value; std::optional<ExprId> payload; };
 ArmBody read_arm_body(Function& fn, const ReadContext& context, ExprId subject, Span tag,
                       std::optional<Span> binding, TSNode value, TryPlacement placement = TryPlacement::Nested) {
     std::optional<ExprId> payload;
-    if (binding) payload = append(fn, {*binding, MatchPayload{subject, 0, tag}});
+    if (binding) payload = append(fn, {*binding, MatchPayload{subject, std::nullopt, tag}});
     const auto expression = read_expr(fn, context, value, placement);
     if (payload) std::get<MatchPayload>(fn.expressions.at(*payload).node).scope_end = expression;
     return {expression, payload};
@@ -338,6 +569,7 @@ ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlace
     if (is(node, node_kind::number_literal)) {
         return append(fn, {range, NumberLiteral{range, false}});
     }
+    if (is(node, node_kind::char_literal)) return append(fn, {range, ByteLiteral{}});
     if (is(node, node_kind::string_literal)) {
         return append(fn, {range, StringLiteral{}});
     }
@@ -346,6 +578,8 @@ ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlace
     }
     if (is(node, node_kind::unit)) return append(fn, {range, UnitValue{}});
     if (is(node, node_kind::match_expression)) {
+        const auto value = context.target.value(context.source, node);
+        if (!ts_node_eq(value, node)) return read_expr(fn, context, value, placement);
         return append(fn, read_match(fn, context, node, placement));
     }
     if (is(node, node_kind::parenthesized_expression)) {
@@ -377,9 +611,9 @@ ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlace
             const auto name = identifier(callee);
             auto generic_arguments = read_type_arguments(context.ast, types);
             const auto arguments = read_arguments(fn, context, args, true);
-            const auto index = static_cast<std::uint32_t>(fn.generic_calls.size());
-            fn.generic_calls.push_back({name, std::move(generic_arguments), arguments});
-            return append(fn, {range, GenericCallExpr{index}});
+            const auto id = append(fn, {range, GenericCall{name, std::move(generic_arguments), arguments}});
+            fn.generic_calls.push_back(id);
+            return id;
         }
         const bool allow_try = placement != TryPlacement::Nested;
         if (is(callee, node_kind::identifier)) {
@@ -389,6 +623,13 @@ ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlace
         require(is(callee, node_kind::member_expression), node, DiagnosticCode::UnsupportedExpression);
         const auto object = field(callee, field_name::object);
         const auto property = identifier(field(callee, field_name::property));
+        if (is(object, node_kind::meta_expression)) {
+            const auto method = find_builtin(BuiltinKind::MetaMethod, source_text(context.source, property));
+            require(method == Builtin::Implementations, callee, DiagnosticCode::UnsupportedExpression);
+            require(NamedChildren{args}.empty(), args, DiagnosticCode::ArgumentCountMismatch);
+            const auto trait = identifier(only_child(object, DiagnosticCode::ExpectedIdentifier));
+            return append(fn, {range, TraitImplementations{trait}});
+        }
         const auto tag = find_builtin(BuiltinKind::Constructor, source_text(context.source, property));
         const bool result_case = tag == Builtin::ResOk || tag == Builtin::ResErr;
         if ((result_case || tag == Builtin::ResSome || tag == Builtin::ResNone) && is(object, node_kind::identifier) &&
@@ -399,8 +640,8 @@ ExprId read_expr(Function& fn, const ReadContext& context, TSNode node, TryPlace
             const auto value = arguments.count ? std::optional{fn.arguments.at(arguments.begin).value}
                                                : std::nullopt;
             const auto index = result_case
-                ? static_cast<std::uint32_t>(tag == Builtin::ResOk ? ResultCase::Ok : ResultCase::Err)
-                : static_cast<std::uint32_t>(tag == Builtin::ResSome ? OptionalCase::Some : OptionalCase::None);
+                ? result_case_index(tag == Builtin::ResOk ? ResultCase::Ok : ResultCase::Err)
+                : optional_case_index(tag == Builtin::ResSome ? OptionalCase::Some : OptionalCase::None);
             return append(fn, {range, TaggedValue{value, index, result_case ? TaggedFamily::Result : TaggedFamily::Optional}});
         }
         if (is(object, node_kind::identifier)) {
@@ -448,13 +689,16 @@ Stmt read_stmt(Function& fn, const ReadContext& context, TSNode node) {
         const auto pattern = field(node, field_name::pattern);
         const auto placement = ts_node_is_null(pattern) ? TryPlacement::StatementCall : TryPlacement::Nested;
         const auto condition = read_expr(fn, context, field(node, field_name::condition), placement);
-        if (ts_node_is_null(pattern)) {
-            return {range, ReturnGuard{condition, read_expr(fn, context, value), std::nullopt}};
+        std::optional<TaggedArm> arm;
+        if (!ts_node_is_null(pattern)) {
+            const auto tag = identifier(field(pattern, field_name::name));
+            const auto binder = identifier(field(pattern, field_name::binder));
+            arm = TaggedArm{tag, append(fn, {binder, MatchPayload{condition, std::nullopt, tag}})};
         }
-        const auto tag = identifier(field(pattern, field_name::name));
-        const auto binder = identifier(field(pattern, field_name::binder));
-        const auto arm = read_arm_body(fn, context, condition, tag, binder, value);
-        return {range, ReturnGuard{condition, arm.value, TaggedArm{tag, arm.payload}}};
+        auto body = is(value, node_kind::block) ? read_block(fn, context, value)
+                                                : Block{span(value), {}, read_expr(fn, context, value)};
+        require(body.tail.has_value(), value, DiagnosticCode::MissingGuardValue);
+        return {range, ReturnGuard{condition, std::move(body), arm}};
     }
     if (is(node, node_kind::while_statement)) {
         const auto condition = read_expr(fn, context, field(node, field_name::condition), TryPlacement::StatementCall);
@@ -506,18 +750,24 @@ TypeSyntaxId append_type(Ast& ast, TypeSyntax type) {
 template <typename Leaf, typename Application>
 auto read_type_node(TSNode node, Leaf leaf, Application application) {
     if (is(node, node_kind::identifier)) return leaf(NamedType{});
-    if (is(node, node_kind::self_type)) return leaf(SelfType{});
     if (is(node, node_kind::unit)) return leaf(UnitType{});
     if (is(node, node_kind::number_literal)) return leaf(NumericTypeArgument{});
     require(is(node, node_kind::generic_type), node, DiagnosticCode::UnsupportedTypeSyntax);
     return application(identifier(field(node, field_name::name)), field(node, field_name::arguments));
 }
 
-TypeSyntaxId read_type(Ast& ast, TSNode node) {
+TypeSyntaxId read_type(Ast& ast, TSNode node, TraitBinder binder) {
     return read_type_node(node,
-        [&](auto leaf) { return append_type(ast, {span(node), leaf}); },
+        [&](auto leaf) {
+            const auto token = span(node);
+            if constexpr (std::is_same_v<decltype(leaf), NamedType>) {
+                if (binder.matches(token)) return append_type(ast, {token, TypeParameterRef{}});
+            }
+            return append_type(ast, {token, leaf});
+        },
         [&](Span name, TSNode arguments) {
-            return append_type(ast, {span(node), AppliedType{name, read_type_arguments(ast, arguments)}});
+            require(!binder.matches(name), node, DiagnosticCode::UnsupportedTraitType);
+            return append_type(ast, {span(node), AppliedType{name, read_type_arguments(ast, arguments, binder)}});
         });
 }
 
@@ -556,7 +806,9 @@ ConstantGroup read_constant_group(const ReadContext& context, TSNode decl, TSNod
 
     std::unordered_set<std::string_view> members;
     group.members = read_children(body, [&](TSNode entry) {
-        const auto value = field(entry, field_name::discriminant);
+        const auto discriminant = field(entry, field_name::discriminant);
+        const auto value = is(discriminant, node_kind::match_expression)
+            ? context.target.value(context.source, discriminant) : discriminant;
         const auto type = field(entry, field_name::payload);
         const bool string = ts_node_is_null(type) && is(value, node_kind::string_literal);
         const bool integer = !ts_node_is_null(type) && is(value, node_kind::number_literal);
@@ -568,7 +820,7 @@ ConstantGroup read_constant_group(const ReadContext& context, TSNode decl, TSNod
         }
         std::optional<TypeSyntaxId> integer_type;
         if (integer) integer_type = read_type(context.ast, type);
-        return ConstantMember{member, span(value), integer_type};
+        return ConstantMember{member, span(value), integer_type, span(discriminant)};
     });
     return group;
 }
@@ -579,9 +831,9 @@ Span read_parameter_name(TSNode param) {
     return identifier(field(param, field_name::name));
 }
 
-std::vector<Parameter> read_parameters(Ast& ast, TSNode fn) {
+std::vector<Parameter> read_parameters(Ast& ast, TSNode fn, TraitBinder binder = {}) {
     return read_children(field(fn, field_name::parameters), [&](TSNode param) {
-        return Parameter{read_parameter_name(param), read_type(ast, field(param, field_name::type))};
+        return Parameter{read_parameter_name(param), read_type(ast, field(param, field_name::type), binder)};
     });
 }
 
@@ -590,12 +842,17 @@ bool starts_with_trait_signature(TSNode body) {
     return !ts_node_is_null(member) && is(field(member, field_name::type), node_kind::function_signature);
 }
 
-TraitDecl read_trait(Ast& ast, TSNode decl, TSNode body) {
+TraitDecl read_trait(const ReadContext& context, TSNode decl, TSNode body) {
+    auto& ast = context.ast;
     const auto name = field(decl, field_name::name);
-    require(plain_definition(decl) &&
-                ts_node_is_null(field(name, field_name::type_parameters)),
-            decl, DiagnosticCode::ExpectedTraitSignature);
-    TraitDecl trait{identifier(field(name, field_name::name)), !ts_node_is_null(field(name, field_name::exported)), {}};
+    require(plain_definition(decl), decl, DiagnosticCode::ExpectedTraitSignature);
+    const auto parameters = field(name, field_name::type_parameters);
+    require(!ts_node_is_null(parameters), name, DiagnosticCode::InvalidTraitParameter);
+    const auto parameter = only_child(parameters, DiagnosticCode::InvalidTraitParameter);
+    require(ts_node_is_null(field(parameter, field_name::bound)), parameter, DiagnosticCode::InvalidTraitParameter);
+    TraitDecl trait{identifier(field(name, field_name::name)), !ts_node_is_null(field(name, field_name::exported)),
+                    identifier(field(parameter, field_name::name)), {}};
+    const TraitBinder binder{context.source, source_text(context.source, trait.receiver)};
     trait.methods = read_children(body, [&](TSNode member) {
         const auto method = field(member, field_name::name);
         const auto signature = field(member, field_name::type);
@@ -606,8 +863,8 @@ TraitDecl read_trait(Ast& ast, TSNode decl, TSNode body) {
                     ts_node_is_null(field(method, field_name::type_parameters)) &&
                     ts_node_is_null(field(signature, field_name::type_parameters)),
                 member, DiagnosticCode::ExpectedTraitSignature);
-        return TraitMethodDecl{identifier(field(method, field_name::name)), read_parameters(ast, signature),
-                               read_type(ast, field(signature, field_name::return_type))};
+        return TraitMethodDecl{identifier(field(method, field_name::name)), read_parameters(ast, signature, binder),
+                               read_type(ast, field(signature, field_name::return_type), binder)};
     });
     return trait;
 }
@@ -625,7 +882,9 @@ NativeDecl read_foreign_signature(Ast& ast, TSNode decl, TSNode signature) {
 ForeignBinding read_foreign_binding(TSNode node) {
     const auto adapter = field(node, field_name::adapter);
     const auto function = identifier(field(node, field_name::function));
-    const auto host = identifier(field(node, field_name::host));
+    const auto qualifier = field(node, field_name::host);
+    std::optional<Span> host;
+    if (!ts_node_is_null(qualifier)) host = identifier(qualifier);
     const auto symbol = span(field(adapter, field_name::symbol));
     if (is(adapter, node_kind::c_symbol)) {
         return {function, host, CImport{span(field(adapter, field_name::header)), symbol}};
@@ -749,9 +1008,14 @@ void read_interface_body(const ReadContext& context, TSNode decl, TSNode fn, Fun
     function.body = read_block(function, context, field(fn, field_name::body));
 }
 
-ImportDecl read_import(TSNode decl) {
-    const auto module = only_child(field(decl, field_name::module), DiagnosticCode::ExpectedSiblingModule);
-    ImportDecl import{identifier(module), {}};
+ImportDecl read_import(const ReadContext& context, TSNode decl) {
+    const auto path = context.target.module(context.source, field(decl, field_name::module));
+    const auto scope = is(path, node_kind::local_root) ? ImportScope::Aggregate :
+                       is(path, node_kind::std_path) ? ImportScope::Standard :
+                       is(path, node_kind::remote_path) ? ImportScope::Remote : ImportScope::Local;
+    const auto module = scope == ImportScope::Aggregate ? span(path)
+        : identifier(only_child(path, DiagnosticCode::ExpectedIdentifier));
+    ImportDecl import{module, {}, scope, span(path)};
     for (const auto child : NamedChildren{decl}) {
         if (!is(child, node_kind::import_name)) continue;
         require(ts_node_is_null(field(child, field_name::exported)), child,
@@ -761,26 +1025,12 @@ ImportDecl read_import(TSNode decl) {
     return import;
 }
 
-namespace package_syntax {
-
-constexpr std::string_view library = "StaticLibrary";
-constexpr std::string_view executable = "Executable";
-constexpr std::string_view test = "Test";
-constexpr std::string_view source = "source";
-constexpr std::string_view header = "header";
-constexpr std::string_view dependencies = "dependencies";
-constexpr std::string_view harness = "harness";
-constexpr std::string_view native_sources = "native_sources";
-constexpr std::string_view include_dirs = "include_dirs";
-
-}  // namespace package_syntax
-
 Span package_path(std::string_view source, TSNode value) {
     require(is(value, node_kind::string_literal), value, DiagnosticCode::InvalidPackagePath);
     const auto spelling = source_text(source, span(value));
     const auto path = spelling.substr(1, spelling.size() - 2);
     require(!path.empty() && path.front() != '/' &&
-                path.find_first_of("\"\\\r\n") == std::string_view::npos &&
+                path.find_first_of(package_syntax::invalid_path_characters) == std::string_view::npos &&
                 path.find('\0') == std::string_view::npos,
             value, DiagnosticCode::InvalidPackagePath);
     return {span(value).begin + 1, span(value).end - 1};
@@ -791,7 +1041,15 @@ std::vector<Span> package_paths(std::string_view source, TSNode value) {
     return read_children(value, [&](TSNode element) { return package_path(source, element); });
 }
 
-PackageTarget read_target(std::string_view source, TSNode decl) {
+bool fetch_packages(std::string_view source, TSNode call) {
+    const auto receiver = field(call, field_name::function);
+    return is(call, node_kind::call_expression) && is(receiver, node_kind::member_expression) &&
+           source_text(source, span(field(receiver, field_name::object))) == package_syntax::packages &&
+           source_text(source, span(field(receiver, field_name::property))) == package_syntax::fetch &&
+           ts_node_is_null(field(call, field_name::type_arguments)) && NamedChildren{field(call, field_name::arguments)}.empty();
+}
+
+PackageTarget read_target(std::string_view source, TSNode decl, bool external) {
     const auto name = field(decl, field_name::name);
     const auto call = field(decl, field_name::value);
     const auto constructor = field(call, field_name::function);
@@ -804,14 +1062,18 @@ PackageTarget read_target(std::string_view source, TSNode decl) {
     const auto kind = source_text(source, span(constructor));
     const bool test = kind == package_syntax::test;
     const bool executable = kind == package_syntax::executable;
-    require(test || executable || kind == package_syntax::library, constructor, DiagnosticCode::ExpectedPackageTarget);
+    const bool consumer = test || executable;
+    const bool git = kind == package_syntax::git;
+    require(kind == package_syntax::library || (external ? git : consumer), constructor, DiagnosticCode::ExpectedPackageTarget);
 
-    std::optional<Span> input;
+    std::optional<Span> input, local, url, commit;
+    bool fetch = false;
     std::optional<std::vector<Span>> dependencies;
     std::optional<Span> harness;
     std::optional<Span> header;
     std::optional<std::vector<Span>> native_sources;
     std::optional<std::vector<Span>> include_dirs;
+    std::optional<std::vector<Span>> libraries;
     const auto args = field(call, field_name::arguments);
     for (const auto arg : NamedChildren{args}) {
         require(is(arg, node_kind::named_argument), arg, DiagnosticCode::InvalidPackageArgument);
@@ -819,6 +1081,11 @@ PackageTarget read_target(std::string_view source, TSNode decl) {
         const auto value = field(arg, field_name::value);
         const auto label = source_text(source, span(key));
         if (label == package_syntax::source && !input) input = package_path(source, value);
+        else if (git && label == package_syntax::url && !url) url = package_path(source, value);
+        else if (git && label == package_syntax::commit && !commit) commit = package_path(source, value);
+        else if (external) require(false, key, DiagnosticCode::InvalidPackageArgument);
+        else if (consumer && label == package_syntax::local && !local) local = package_path(source, value);
+        else if (consumer && label == package_syntax::packages && !fetch && fetch_packages(source, value)) fetch = true;
         else if (label == package_syntax::header && !test && !header) header = package_path(source, value);
         else if (label == package_syntax::dependencies && !dependencies) {
             require(is(value, node_kind::array_literal), value, DiagnosticCode::InvalidPackageDependencyList);
@@ -828,29 +1095,41 @@ PackageTarget read_target(std::string_view source, TSNode decl) {
             native_sources = package_paths(source, value);
         } else if (label == package_syntax::include_dirs && !test && !include_dirs) {
             include_dirs = package_paths(source, value);
+        } else if (label == package_syntax::libraries && !libraries) {
+            libraries = package_paths(source, value);
         } else require(false, key, DiagnosticCode::InvalidPackageArgument);
     }
     auto required = std::move(dependencies).value_or(std::vector<Span>{});
-    require(input && (!test || (!required.empty() && harness)), decl, DiagnosticCode::MissingPackageArgument);
+    require(input && (!git || (url && commit)) && (!test || ((!required.empty() || local || fetch) && harness)),
+            decl, DiagnosticCode::MissingPackageArgument);
     const auto target_name = identifier(field(name, field_name::name));
-    if (test) return {target_name, *input, std::move(required), TestTarget{*harness}, {}};
-    NativeInputs native{header, std::move(native_sources).value_or(std::vector<Span>{}),
-                        std::move(include_dirs).value_or(std::vector<Span>{})};
-    if (executable) return {target_name, *input, std::move(required), Executable{}, std::move(native)};
-    return {target_name, *input, std::move(required), StaticLibrary{}, std::move(native)};
+    PackageTarget target{target_name, *input, std::move(required), StaticLibrary{},
+                         {header, std::move(native_sources).value_or(std::vector<Span>{}),
+                          std::move(include_dirs).value_or(std::vector<Span>{}),
+                          std::move(libraries).value_or(std::vector<Span>{})}, local, fetch, {}};
+    if (test) target.kind = TestTarget{*harness};
+    if (executable) target.kind = Executable{};
+    if (git) target.git = GitPackage{*url, *commit};
+    return target;
 }
 
-void append_declaration_tokens(std::vector<std::string_view>& tokens, std::string_view source, TSNode node) {
+void append_declaration_tokens(std::vector<std::string_view>& tokens, std::string_view source, TSNode node,
+                               const TargetScope& target) {
     if (ts_node_is_extra(node) || is(node, node_kind::comma)) return;
+    if (is(node, node_kind::match_expression) || is(node, node_kind::call_expression)) {
+        const auto parent = ts_node_parent(node);
+        if (is(parent, node_kind::import_declaration)) node = target.module(source, node);
+        else if (is(parent, node_kind::braced_variant)) node = target.value(source, node);
+    }
     if (is(node, node_kind::variant_payload)) {
         tokens.push_back(node_kind::colon);
-        append_declaration_tokens(tokens, source, field(node, field_name::type));
+        append_declaration_tokens(tokens, source, field(node, field_name::type), target);
         return;
     }
     const auto count = ts_node_child_count(node);
     if (count == 0) tokens.push_back(source_text(source, span(node)));
     for (std::uint32_t i = 0; i < count; ++i) {
-        append_declaration_tokens(tokens, source, ts_node_child(node, i));
+        append_declaration_tokens(tokens, source, ts_node_child(node, i), target);
     }
 }
 
@@ -889,6 +1168,16 @@ std::size_t add_method(ReadContext& context, ImplDecl& impl, Function function) 
     return index;
 }
 
+Function read_method_signature(const ReadContext& context, TSNode member) {
+    const auto name = field(member, field_name::name);
+    const auto value = field(member, field_name::value);
+    require(is(field(member, field_name::op), node_kind::equals) &&
+                ts_node_is_null(field(name, field_name::type_parameters)) &&
+                ts_node_is_null(field(value, field_name::type_parameters)),
+            member, DiagnosticCode::ExpectedMethodBinding);
+    return read_function_signature(context, name, value, SourceKind::Implementation);
+}
+
 RecordDecl read_record(ReadContext& context, TSNode decl, TSNode body, SourceKind kind,
                        std::vector<FunctionDeclaration>& functions) {
     const auto name = field(decl, field_name::name);
@@ -903,13 +1192,9 @@ RecordDecl read_record(ReadContext& context, TSNode decl, TSNode body, SourceKin
         if (is(value, node_kind::function)) {
             require(kind == SourceKind::Implementation && record.type_parameters.empty(),
                     member, DiagnosticCode::ExpectedMethodBinding);
-            const auto name = field(member, field_name::name);
-            require(is(field(member, field_name::op), node_kind::equals) &&
-                        ts_node_is_null(field(name, field_name::type_parameters)) &&
-                        ts_node_is_null(field(value, field_name::type_parameters)),
-                    member, DiagnosticCode::ExpectedMethodBinding);
-            auto function = read_function_signature(context, name, value, kind);
-            require(!function.exported || (exported && !ast.interface_source), name, DiagnosticCode::HeaderMismatch);
+            auto function = read_method_signature(context, member);
+            require(!function.exported || (exported && !ast.interface_source),
+                    field(member, field_name::name), DiagnosticCode::HeaderMismatch);
             functions.push_back({member, add_method(context, methods, std::move(function))});
             continue;
         }
@@ -962,6 +1247,11 @@ void read_impl(ReadContext& context, TSNode decl, SourceKind kind,
             context.method_signatures.try_emplace(key, index);
             continue;
         }
+        if (kind == SourceKind::Implementation && !ast.interface_source && is(value, node_kind::function) &&
+            (!impl.trait || !ts_node_is_null(field(name, field_name::exported)))) {
+            functions.push_back({member, add_method(context, impl, read_method_signature(context, member))});
+            continue;
+        }
         require(is(field(member, field_name::op), node_kind::equals) &&
                     ts_node_is_null(field(name, field_name::exported)) &&
                     ts_node_is_null(field(name, field_name::type_parameters)),
@@ -984,20 +1274,25 @@ void read_impl(ReadContext& context, TSNode decl, SourceKind kind,
 
 std::vector<FunctionDeclaration> read_declarations(ReadContext& context, TSNode root, SourceKind kind) {
     require_source_file(root);
+    context.target = TargetScope::read(context.source, root, context.target.os);
     auto& ast = context.ast;
     std::vector<FunctionDeclaration> functions;
     for (const auto child : NamedChildren{root}) {
         const auto value = field(child, field_name::value);
         const bool declaration = is(child, node_kind::declaration);
+        if (context.target.is_provider(context.source, child)) continue;
         if (is(child, node_kind::import_declaration)) {
-            auto imported = read_import(child);
-            const auto module = source_text(context.source, imported.module);
+            if (is_builtin_import(child)) continue;
+            auto imported = read_import(context, child);
+            const auto module = imported.scope == ImportScope::Aggregate
+                ? std::string_view{} : source_text(context.source, imported.module);
             const auto [entry, inserted] = context.imports.try_emplace(module, ast.imports.size(), kind);
             if (inserted) {
                 ast.imports.push_back(std::move(imported));
             } else {
                 auto& [index, declared_in] = entry->second;
-                if (declared_in == kind) throw Diagnostic{DiagnosticCode::DuplicateImportedModule, imported.module};
+                if (declared_in == kind || ast.imports[index].scope != imported.scope)
+                    throw Diagnostic{DiagnosticCode::DuplicateImportedModule, imported.module};
                 declared_in = kind;
                 auto& names = ast.imports[index].names;
                 names.insert(names.end(), imported.names.begin(), imported.names.end());
@@ -1010,7 +1305,7 @@ std::vector<FunctionDeclaration> read_declarations(ReadContext& context, TSNode 
                    is(field(child, field_name::op), node_kind::colon) && is(value, node_kind::function_signature)) {
             ast.natives.push_back(read_foreign_signature(ast, child, value));
         } else if (declaration && is(value, node_kind::struct_body)) {
-            if (starts_with_trait_signature(value)) ast.traits.push_back(read_trait(ast, child, value));
+            if (starts_with_trait_signature(value)) ast.traits.push_back(read_trait(context, child, value));
             else {
                 auto record = read_record(context, child, value, kind, functions);
                 auto& records = record.type_parameters.empty() ? ast.records : ast.generic_records;
@@ -1033,7 +1328,7 @@ void read_method_body(const ReadContext& context, const FunctionDeclaration& dec
     const auto node = declaration.node;
     const auto fn = field(node, field_name::value);
     auto& function = context.ast.functions.at(*declaration.method_signature);
-    if (is(node, node_kind::member_declaration)) {
+    if (!context.ast.interface_source || is(node, node_kind::member_declaration)) {
         function.body = read_block(function, context, field(fn, field_name::body));
     } else {
         read_interface_body(context, node, fn, function);
@@ -1061,6 +1356,8 @@ void read_paired_functions(ReadContext& context, TSNode implementation, TSNode c
     std::unordered_map<std::string, std::size_t> signatures;
     for (std::size_t i = 0; i < ast.functions.size(); ++i) {
         const auto& function = ast.functions[i];
+        // A generic definition in the header already has its body.
+        if (function.interface_definition) continue;
         if (!signatures.emplace(function.symbol(context.source), i).second) {
             throw Diagnostic{DiagnosticCode::DuplicateFunction, function.name};
         }
@@ -1090,8 +1387,8 @@ void read_paired_functions(ReadContext& context, TSNode implementation, TSNode c
 }  // namespace
 
 std::string decode_string_literal(std::string_view source, Span span) {
-    constexpr std::string_view triple_quote = "\"\"\"";
     const auto spelling = source_text(source, span);
+    const bool character = spelling.front() == '\'';
     const std::size_t quotes = spelling.substr(0, triple_quote.size()) == triple_quote
         ? triple_quote.size() : 1;
     const auto end = spelling.size() - quotes;
@@ -1110,7 +1407,11 @@ std::string decode_string_literal(std::string_view source, Span span) {
         case 'r': bytes.push_back('\r'); break;
         case 't': bytes.push_back('\t'); break;
         case '0': bytes.push_back('\0'); break;
+        case '\'':
+            if (character) { bytes.push_back('\''); break; }
+            [[fallthrough]];
         default: {
+            if (character) throw Diagnostic{DiagnosticCode::InvalidByteLiteral, span};
             constexpr auto utf8_prefix_mask = 0xc0u;
             constexpr auto utf8_continuation = 0x80u;
             auto escape_end = i + 1;
@@ -1126,37 +1427,62 @@ std::string decode_string_literal(std::string_view source, Span span) {
     return bytes;
 }
 
-std::variant<Ast, Diagnostic> read_ast(std::string&& source, TSNode root, SourceKind kind, TSNode contract) try {
+std::vector<std::string> exported_names(std::string_view source, TSNode root) {
+    std::vector<std::string> names;
+    if (ts_node_has_error(root)) return names;
+    for (const auto decl : NamedChildren{root}) {
+        if (!is(decl, node_kind::declaration)) continue;
+        const auto binding = field(decl, field_name::name);
+        if (!ts_node_is_null(field(binding, field_name::exported)))
+            names.emplace_back(source_text(source, identifier(field(binding, field_name::name))));
+    }
+    return names;
+}
+
+std::variant<Ast, Diagnostic> read_ast(std::string&& source, TSNode root, SourceKind kind, TargetOs target_os, TSNode contract) try {
     Ast ast;
-    ReadContext context{source, ast};
+    ReadContext context{source, ast, {target_os}};
     // Inline exports supply their own signatures. The driver verifies the authored header against them.
     if (!ts_node_is_null(contract) && !declares_exports(root)) {
         read_paired_functions(context, root, contract);
     } else {
         if (kind == SourceKind::Interface) ast.interface_source = span(root);
-        read_functions(context, root, kind);
+        // A package import can supply types without exporting any code.
+        read_functions(context, root, kind == SourceKind::PackageModule ? SourceKind::Implementation : kind);
     }
     if (kind == SourceKind::Implementation) require(!ast.functions.empty(), root, DiagnosticCode::ExpectedFunction);
+    // Each selected package export can belong to a different interface range.
+    const auto aggregate = std::find_if(ast.imports.begin(), ast.imports.end(), [](const auto& entry) {
+        return entry.scope == ImportScope::Aggregate;
+    });
+    if (aggregate != ast.imports.end()) {
+        auto names = std::move(aggregate->names);
+        const auto path = aggregate->path;
+        ast.imports.erase(aggregate);
+        for (const auto name : names) ast.imports.push_back({name, {name}, ImportScope::Aggregate, path});
+    }
     ast.source = std::move(source);
     return ast;
 } catch (const Diagnostic& error) {
     return error;
 }
 
-std::variant<PackageTargets, Diagnostic> read_package(std::string_view source, TSNode root) try {
+std::variant<PackageTargets, Diagnostic> read_package(std::string_view source, TSNode root, bool external) try {
     require_source_file(root);
-    auto targets = read_children(root, [&](TSNode target) { return read_target(source, target); });
+    auto targets = read_children(root, [&](TSNode target) { return read_target(source, target, external); });
     require(!targets.empty(), root, DiagnosticCode::ExpectedPackageTarget);
     return targets;
 } catch (const Diagnostic& error) {
     return error;
 }
 
-std::variant<InterfaceDeclarations, Diagnostic> read_interface_declarations(std::string_view source, TSNode root) try {
+std::variant<InterfaceDeclarations, Diagnostic> read_interface_declarations(std::string_view source, TSNode root, TargetOs os) try {
     require_source_file(root);
+    const auto target = TargetScope::read(source, root, os);
     InterfaceDeclarations declarations;
     for (const auto child : NamedChildren{root}) {
-        append_declaration_tokens(declarations.emplace_back(), source, child);
+        if (is_builtin_import(child) || target.is_provider(source, child)) continue;
+        append_declaration_tokens(declarations.emplace_back(), source, child, target);
     }
     std::sort(declarations.begin(), declarations.end());
     return declarations;

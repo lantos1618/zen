@@ -23,6 +23,13 @@ SENTENCES = dict(BEATS)
 S = 2
 W, H = 1920, 1080
 FPS = 30
+PREVIEW_SUBCOMMAND = "preview"
+SEGMENT_COUNT = 10
+SEGMENT_CRF = 17
+FFMPEG_BASE_OPTIONS = ("-y", "-loglevel", "error")
+RAW_FRAME_PIXEL_FORMAT = "rgb24"
+VIDEO_PIXEL_FORMAT = "yuv420p"
+NARRATION_BITRATE = "192k"
 
 # ---------------------------------------------------------------- palette
 BG = (12, 16, 24)
@@ -1497,21 +1504,41 @@ def render(gt):
     return im
 
 
-def render_segment(args):
-    idx, f0, f1, path = args
+def encode_segment(render_frame, first, last, path, *, fps, crf):
     ff = imageio_ffmpeg.get_ffmpeg_exe()
-    proc = subprocess.Popen([ff, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-                             "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
-                             "-pix_fmt", "yuv420p", path], stdin=subprocess.PIPE)
-    for f in range(f0, f1):
-        proc.stdin.write(render(f / FPS).tobytes())
-    proc.stdin.close()
-    proc.wait()
+    command = [ff, *FFMPEG_BASE_OPTIONS, "-f", "rawvideo", "-pix_fmt", RAW_FRAME_PIXEL_FORMAT, "-s", f"{W}x{H}",
+               "-r", str(fps), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
+               "-pix_fmt", VIDEO_PIXEL_FORMAT, path]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
+        try:
+            with process.stdin as stream:
+                for frame in range(first, last):
+                    stream.write(render_frame(frame).tobytes())
+        except BrokenPipeError:
+            if process.wait() == 0:
+                raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
     return path
 
 
+def render_segment(args):
+    first, last, path = args
+    return encode_segment(lambda frame: render(frame / FPS), first, last, path, fps=FPS, crf=SEGMENT_CRF)
+
+
+def join_segments(paths, segment_dir, narration, output, *, audio_rate=None):
+    playlist = segment_dir / "list.txt"
+    playlist.write_text("".join(f"file '{path}'\n" for path in paths))
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    rate_options = [] if audio_rate is None else ["-ar", str(audio_rate)]
+    subprocess.run([ff, *FFMPEG_BASE_OPTIONS, "-f", "concat", "-safe", "0", "-i", str(playlist), "-i", str(narration),
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", NARRATION_BITRATE, *rate_options,
+                    "-shortest", "-movflags", "+faststart", str(output)], check=True)
+
+
 def main():
-    if sys.argv[1] == "preview":
+    if sys.argv[1] == PREVIEW_SUBCOMMAND:
         out = HERE / "preview"
         out.mkdir(exist_ok=True)
         for s in sys.argv[2:]:
@@ -1522,17 +1549,12 @@ def main():
     nframes = int(total * FPS)
     seg_dir = HERE / "segments"
     seg_dir.mkdir(exist_ok=True)
-    n = 10
-    per = math.ceil(nframes / n)
-    jobs = [(i, i * per, min(nframes, (i + 1) * per), str(seg_dir / f"seg{i:02d}.mp4")) for i in range(n)]
-    with Pool(n) as pool:
+    per = math.ceil(nframes / SEGMENT_COUNT)
+    jobs = [(i * per, min(nframes, (i + 1) * per), str(seg_dir / f"seg{i:02d}.mp4")) for i in range(SEGMENT_COUNT)]
+    with Pool(SEGMENT_COUNT) as pool:
         paths = pool.map(render_segment, jobs)
-    lst = seg_dir / "list.txt"
-    lst.write_text("".join(f"file '{p}'\n" for p in paths))
-    ff = imageio_ffmpeg.get_ffmpeg_exe()
     out = HERE / "zen-sema-and-meta.mp4"
-    subprocess.run([ff, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(HERE / "narration.wav"),
-                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)], check=True)
+    join_segments(paths, seg_dir, HERE / "narration.wav", out)
     print(out)
 
 

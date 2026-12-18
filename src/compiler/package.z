@@ -1,0 +1,773 @@
+{CompileError} = @pkg.local.diagnostic
+{CompilerTextBuffer, compiler_text_buffer, choose_text} = @pkg.local.compiler_text
+{ModuleAst, ModuleRange, ModuleTree, ModuleRanges, build_modules, manifest_declarations} = @pkg.local.ast_module
+{TargetOs} = @pkg.local.build
+{Span} = @pkg.local.syntax
+{DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+
+ManifestWord = {
+    | native_program = "NativeExecutable"
+    | native_library = "NativeLibrary"
+    | library_dirs = "library_dirs"
+    | headers = "headers"
+    | modules = "modules"
+    | interfaces = "interfaces"
+    | registry = "registry"
+    | objects = "objects"
+    | root = "root"
+    | sources = "sources"
+    | library = "StaticLibrary"
+    | executable = "Executable"
+    | test = "Test"
+    | source = "source"
+    | local = "local"
+    | packages = "packages"
+    | fetch = "fetch"
+    | git = "Git"
+    | url = "url"
+    | commit = "commit"
+    | header = "header"
+    | harness = "harness"
+    | dependencies = "dependencies"
+    | native = "native_sources"
+    | libraries = "libraries"
+    | includes = "include_dirs"
+    | assembly = ".S"
+    | c = ".c"
+    | cpp = ".cpp"
+    | cc = ".cc"
+    | cxx = ".cxx"
+}
+
+// Operations have a fixed host ABI. Arguments are NUL-terminated so the driver
+// can call posix_spawn directly, including when paths contain shell characters.
+Op = {
+    | input: usize = 0
+    | directory: usize = 1
+    | native: usize = 2
+    | mkdir: usize = 3
+    | dependency: usize = 4
+    | emit: usize = 5
+    | executable: usize = 6
+    | interface: usize = 7
+    | cc: usize = 8
+    | cxx: usize = 9
+    | archive: usize = 10
+    | link: usize = 11
+    | linkxx: usize = 12
+    | run: usize = 13
+    | project: usize = 14
+    | vendor: usize = 15
+    | git: usize = 16
+    | indirect: usize = 17
+    | batch: usize = 18
+    | system_libraries: usize = 19
+    | native_library: usize = 20
+}
+
+Word = {
+    | empty = ""
+    | packages = "/packages.z"
+    | slash = "/"
+    | objects = "/obj/"
+    | targets = "/targets/"
+    | prefix = "/lib"
+    | archive = ".a"
+    | zen = ".z"
+    | header = ".zh"
+    | object = ".o"
+    | native = ".native."
+    | harness = ".harness"
+    | end = "\0"
+    | compile = "-c\0"
+    | output = "-o\0"
+    | include = "-I\0"
+    | entry = "#include <stdint.h>\nextern uint8_t zen_main(void);\nint main(void) { return zen_main(); }\n\0"
+    | archive_flags = "rcs\0"
+    | c = "-std=c11\0"
+    | cxx = "-std=c++17\0"
+}
+
+PackageProblem* = | None | Target | Argument | Missing | Path | Native | Paths | Dependencies | Duplicate | Unknown | Repeated | Cycle | Unsupported | Fetch | External | Memory | NativeLibrary
+
+package_message* = (problem: PackageProblem) Slice<u8> {
+    problem ?
+        | .None => ""
+        | .Target => "expected a named StaticLibrary, NativeLibrary, Executable, or Test target"
+        | .Argument => "unexpected or repeated target argument"
+        | .Missing => "target needs source; Test also needs a library dependency and harness"
+        | .Path => "expected a relative path in a plain string"
+        | .Native => "native source must be a C, C++ or preprocessed assembly translation unit"
+        | .Paths => "expected an array of package paths"
+        | .Dependencies => "expected an array of package target names"
+        | .Duplicate => "duplicate package target"
+        | .Unknown => "unknown package dependency"
+        | .Repeated => "duplicate package dependency"
+        | .Cycle => "package dependency cycle"
+        | .Unsupported => "package dependencies must be StaticLibrary or NativeLibrary targets"
+        | .Fetch => "packages must be supplied by packages.fetch()"
+        | .External => "expected a named StaticLibrary(source: ...) or Git(url: ..., commit: ..., source: ...) in packages.z"
+        | .Memory => "could not allocate package plan"
+        | .NativeLibrary => "NativeLibrary requires root and nonempty include_dirs, library_dirs, libraries and headers"
+}
+
+failed = (issue: PackageProblem) bool { issue ? | .None => false | _ => true }
+
+PathChar = { | slash: u8 = 0x2f | escape: u8 = 0x5c | quote: u8 = 0x22 | newline: u8 = 0x0a | carriage: u8 = 0x0d }
+Kind = { | library: usize = 1 | executable: usize = 2 | test: usize = 3 | native_library: usize = 4 }
+
+Manifest = { text: Slice<u8>, tree: ModuleAst, root: Slice<u8>, out: Slice<u8> }
+Target = {
+    name: Span, kind: usize, source: usize, header: usize, harness: usize,
+    deps: usize, native: usize, includes: usize, libraries: usize, local: usize, packages: usize,
+    root: usize, library_dirs: usize, headers: usize,
+}
+TargetId = { index: usize }
+DependencyCount = { remaining: usize }
+
+argument_value = (file: Manifest, args: usize, label: Slice<u8>) usize {
+    tree = file.tree;
+    arg ::= tree.first(args);
+    while(arg < tree.after(args), {
+        tree.is_named_argument(arg) && tree.span(tree.name(arg)).matches(file.text, label) ?
+            tree.value(arg)
+        arg = tree.after(arg);
+    });
+    tree.len()
+}
+
+present = (tree: ModuleAst, item: usize) usize {
+    item < tree.len() ? 1
+    0
+}
+
+path_span = (file: Manifest, row: usize) Span {
+    literal = file.tree.span(row);
+    Span(begin: literal.begin + 1, end: literal.end - 1)
+}
+
+plain_string = (file: Manifest, row: usize) bool {
+    !file.tree.is_string(row) ? false
+    path = path_span(file, row);
+    (path.begin == path.end) ? false
+    at ::= path.begin;
+    while(at < path.end, {
+        byte = file.text[at];
+        (byte == 0 || byte == PathChar.escape || byte == PathChar.quote ||
+            byte == PathChar.newline || byte == PathChar.carriage) ? false
+        at = at + 1;
+    });
+    true
+}
+
+valid_path = (file: Manifest, row: usize) bool {
+    plain_string(file, row) && file.text[path_span(file, row).begin] != PathChar.slash
+}
+
+extension = (file: Manifest, row: usize, suffix: Slice<u8>) bool {
+    path = path_span(file, row);
+    !(suffix.len() < path.end - path.begin) ? false
+    Span(begin: path.end - suffix.len(), end: path.end).matches(file.text, suffix)
+}
+
+validate_paths = (file: Manifest, list: usize, native: bool) PackageProblem {
+    tree = file.tree;
+    (list == tree.len()) ? PackageProblem.None()
+    !tree.is_array_literal(list) ? PackageProblem.Paths()
+    item ::= tree.first(list);
+    while(item < tree.after(list), {
+        !valid_path(file, item) ? PackageProblem.Path()
+        (native && !extension(file, item, ManifestWord.c) && !extension(file, item, ManifestWord.assembly) && !extension(file, item, ManifestWord.cpp) &&
+            !extension(file, item, ManifestWord.cc) && !extension(file, item, ManifestWord.cxx)) ? PackageProblem.Native()
+        item = tree.after(item);
+    });
+    PackageProblem.None()
+}
+
+find_target = (file: Manifest, targets: Ptr<Records<Target>>, name: Span) usize {
+    index :: usize = 0;
+    while(index < targets.len(), {
+        name.same_name(file.text, targets.at(index).name) ? index
+        index = index + 1;
+    });
+    targets.len()
+}
+
+target_kind = (file: Manifest, call: usize) usize {
+    tree = file.tree;
+    ctor = tree.callee(call);
+    (!tree.is_call(call) || !tree.is_identifier(ctor) ||
+        tree.type_arguments(call) != tree.len()) ? 0
+    name = tree.span(ctor);
+    name.matches(file.text, ManifestWord.native_library) ? Kind.native_library
+    name.matches(file.text, ManifestWord.library) ? Kind.library
+    name.matches(file.text, ManifestWord.executable) ? Kind.executable
+    name.matches(file.text, ManifestWord.test) ? Kind.test
+    0
+}
+
+fetch_call = (file: Manifest, call: usize) bool {
+    tree = file.tree;
+    method = tree.callee(call);
+    base = tree.first(method);
+    tree.is_call(call) && tree.type_arguments(call) == tree.len() && tree.count(tree.arguments(call)) == 0 &&
+        tree.is_member(method) && tree.is_identifier(base) &&
+        tree.span(base).matches(file.text, ManifestWord.packages) &&
+        tree.span(tree.property(method)).matches(file.text, ManifestWord.fetch)
+}
+
+nonempty_paths = (file: Manifest, list: usize) bool {
+    file.tree.count(list) != 0 && !failed(validate_paths(file, list, false))
+}
+
+read_native_library = (targets: MutPtr<Records<Target>>, file: Manifest, name: Span, args: usize) PackageProblem {
+    root = argument_value(file, args, ManifestWord.root);
+    includes = argument_value(file, args, ManifestWord.includes);
+    dirs = argument_value(file, args, ManifestWord.library_dirs);
+    libraries = argument_value(file, args, ManifestWord.libraries);
+    headers = argument_value(file, args, ManifestWord.headers);
+    absent = file.tree.len();
+    (file.tree.count(args) != 5 || root == absent || !valid_path(file, root) ||
+        !nonempty_paths(file, includes) || !nonempty_paths(file, dirs) ||
+        !nonempty_paths(file, libraries) || !nonempty_paths(file, headers)) ? PackageProblem.NativeLibrary()
+    !targets.push_mut(Target(name: name, kind: Kind.native_library, root: root, includes: includes,
+                             library_dirs: dirs, libraries: libraries, headers: headers, source: absent,
+                             header: absent, harness: absent, deps: absent, native: absent, local: absent, packages: absent)) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+read_target = (targets: MutPtr<Records<Target>>, file: Manifest, decl: usize) PackageProblem {
+    tree = file.tree;
+    binding = tree.name(decl);
+    name = tree.span(tree.name(binding));
+    call = tree.value(decl);
+    kind = target_kind(file, call);
+    (kind == 0 || !tree.is_assignment(tree.operator(decl)) || tree.exported(binding) ||
+        tree.type_parameters(binding) != tree.len()) ? PackageProblem.Target()
+
+    args = tree.arguments(call);
+    kind == Kind.native_library ? read_native_library(targets, file, name, args)
+    source = argument_value(file, args, ManifestWord.source);
+    header = argument_value(file, args, ManifestWord.header);
+    deps = argument_value(file, args, ManifestWord.dependencies);
+    harness = argument_value(file, args, ManifestWord.harness);
+    native = argument_value(file, args, ManifestWord.native);
+    includes = argument_value(file, args, ManifestWord.includes);
+    libraries = argument_value(file, args, ManifestWord.libraries);
+    local = argument_value(file, args, ManifestWord.local);
+    packages = argument_value(file, args, ManifestWord.packages);
+    fetch = packages != tree.len();
+    project = present(tree, local) + present(tree, packages);
+    (kind == Kind.library && project != 0) ? PackageProblem.Argument()
+    (local != tree.len() && !valid_path(file, local)) ? PackageProblem.Path()
+    (fetch && !fetch_call(file, packages)) ? PackageProblem.Fetch()
+    test = kind == Kind.test;
+    allowed = test ?
+        | true => present(tree, harness)
+        | false => present(tree, header) + present(tree, native) + present(tree, includes);
+    (tree.count(args) != allowed + project + present(tree, libraries) + present(tree, source) + present(tree, deps)) ? PackageProblem.Argument()
+    (deps != tree.len() && !tree.is_array_literal(deps)) ? PackageProblem.Dependencies()
+    (source == tree.len() || (test && (harness == tree.len() || (project == 0 && tree.count(deps) == 0)))) ? PackageProblem.Missing()
+    (!valid_path(file, source) || (header != tree.len() && !valid_path(file, header)) ||
+        (test && (!valid_path(file, harness) || !extension(file, harness, ManifestWord.c)))) ? PackageProblem.Path()
+    bad_native = validate_paths(file, native, true);
+    failed(bad_native) ? bad_native
+    bad_dirs = validate_paths(file, includes, false);
+    failed(bad_dirs) ? bad_dirs
+    failed(validate_paths(file, libraries, false)) ? PackageProblem.Paths()
+    !targets.push_mut(Target(name: name, kind: kind, source: source, header: header, harness: harness,
+                             deps: deps, native: native, includes: includes, libraries: libraries, local: local, packages: packages,
+                             root: tree.len(), library_dirs: tree.len(), headers: tree.len())) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+Action = { op: usize, end: usize }
+PackagePlan* = { actions: DynVec<SystemAllocator>, words: DynVec<SystemAllocator>, error*: PackageProblem }
+
+Builder = {
+    order:: Records<TargetId>, pending:: Records<DependencyCount>,
+    libraries:: Records<TargetId>,
+    actions:: Records<Action>,
+    words:: CompilerTextBuffer,
+
+    take = (self: MutPtr<Builder>) CompilerTextBuffer { self.words.take(system_allocator()) },
+
+    add = (self: MutPtr<Builder>, op: usize, words: CompilerTextBuffer) bool {
+        self.words.save(words.append_text(Word.end)) ? .Some(_) => false
+        end = self.words.len();
+        self.actions.push_mut(Action(op: op, end: end))
+    },
+}
+
+validate_dependencies = (targets: Ptr<Records<Target>>, file: Manifest, index: usize) PackageProblem {
+    target = targets.at(index);
+    (find_target(file, targets, target.name) != index) ? PackageProblem.Duplicate()
+    tree = file.tree;
+    first = tree.first(target.deps);
+    dep ::= first;
+    while(dep < tree.after(target.deps), {
+        !tree.is_identifier(dep) ? PackageProblem.Dependencies()
+        name = tree.span(dep);
+        (find_target(file, targets, name) == targets.len()) ? PackageProblem.Unknown()
+        previous ::= first;
+        while(previous < dep, {
+            tree.span(previous).same_name(file.text, name) ? PackageProblem.Repeated()
+            previous = tree.after(previous);
+        });
+        dep = tree.after(dep);
+    });
+    PackageProblem.None()
+}
+
+parse_manifest = (targets: MutPtr<Records<Target>>, file: Manifest) PackageProblem {
+    tree = file.tree;
+    decl ::= tree.first(0);
+    while(decl < tree.len(), {
+        problem = read_target(targets, file, decl);
+        failed(problem) ? problem
+        decl = tree.after(decl);
+    });
+    PackageProblem.None()
+}
+
+depends_on = (file: Manifest, target: Target, name: Span) bool {
+    tree = file.tree;
+    dep ::= tree.first(target.deps);
+    while(dep < tree.after(target.deps), {
+        tree.span(dep).same_name(file.text, name) ? true
+        dep = tree.after(dep);
+    });
+    false
+}
+
+// Queue roots first and release dependents in manifest order. A cycle leaves
+// at least one target with an unmet dependency and no queued provider.
+schedule = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest) PackageProblem {
+    n = targets.len();
+    index :: usize = 0;
+    while(index < n, {
+        issue = validate_dependencies(targets, file, index);
+        failed(issue) ? issue
+        count = file.tree.count(targets.at(index).deps);
+        (!self.pending.push_mut(DependencyCount(remaining: count)) ||
+            (count == 0 && !self.order.push_mut(TargetId(index: index)))) ? PackageProblem.Memory()
+        index = index + 1;
+    });
+    head :: usize = 0;
+    while(head < self.order.len() && self.order.len() < n, {
+        name = targets.at(self.order.at(head).index).name;
+        index = 0;
+        while(index < n, {
+            count = self.pending.at(index).remaining;
+            (count != 0 && depends_on(file, targets.at(index), name) &&
+                (!self.pending.set_mut(index, DependencyCount(remaining: count - 1)) ||
+                 (count == 1 && !self.order.push_mut(TargetId(index: index))))) ? PackageProblem.Memory()
+            index = index + 1;
+        });
+        head = head + 1;
+    });
+    (self.order.len() != n) ? PackageProblem.Cycle()
+    PackageProblem.None()
+}
+
+input = (out: CompilerTextBuffer, file: Manifest, row: usize) CompilerTextBuffer {
+    out.append_text(file.root).append_text(Word.slash).append_span(file.text, path_span(file, row))
+}
+
+directory = (out: CompilerTextBuffer, file: Manifest, name: Span) CompilerTextBuffer {
+    out.append_text(file.out).append_text(Word.targets).append_span(file.text, name)
+}
+
+output = (out: CompilerTextBuffer, file: Manifest, name: Span, suffix: Slice<u8>) CompilerTextBuffer {
+    directory(out, file, name).append_text(Word.slash).append_span(file.text, name).append_text(suffix)
+}
+
+archive = (out: CompilerTextBuffer, file: Manifest, name: Span) CompilerTextBuffer {
+    directory(out, file, name).append_text(Word.prefix).append_span(file.text, name).append_text(Word.archive)
+}
+
+object = (out: CompilerTextBuffer, file: Manifest, target: Target, row: usize, index: usize) CompilerTextBuffer {
+    prefix = out.append_text(file.out).append_text(Word.objects).append_span(file.text, target.name);
+    (row == target.source) ? prefix.append_text(Word.object)
+    (row == target.harness) ? prefix.append_text(Word.harness).append_text(Word.object)
+    prefix.append_text(Word.native).append_unsigned(index).append_text(Word.object)
+}
+
+check_input = (self: MutPtr<Builder>, file: Manifest, row: usize, op: usize) bool {
+    (row == file.tree.len()) ? true
+    path = input(self.take(), file, row);
+    self.add(op, path)
+}
+
+check_target = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
+    tree = file.tree;
+    target.kind == Kind.native_library ? check_input(self, file, target.root, Op.directory)
+    (!check_input(self, file, target.source, Op.input) || !check_input(self, file, target.header, Op.input) ||
+        !check_input(self, file, target.harness, Op.input)) ? false
+    dir ::= tree.first(target.includes);
+    while(dir < tree.after(target.includes), {
+        !check_input(self, file, dir, Op.directory) ? false
+        dir = tree.after(dir);
+    });
+    native ::= tree.first(target.native);
+    !(native < tree.after(target.native)) ? true
+    files ::= input(self.take(), file, native);
+    native = tree.after(native);
+    while(native < tree.after(target.native), {
+        files = input(files.append_text(Word.end), file, native);
+        native = tree.after(native);
+    });
+    self.add(Op.native, files)
+}
+
+emit_module = (self: MutPtr<Builder>, file: Manifest, target: Target, op: usize) bool {
+    // Declaring zen_main first also rejects a private definition or incompatible signature.
+    start = self.take().append_if(Word.entry, op == Op.executable);
+    source = input(start, file, target.source).append_text(Word.end);
+    dir = directory(source, file, target.name).append_text(Word.end);
+    result = output(dir, file, target.name, choose_text(op == Op.interface, Word.header, ManifestWord.c));
+    (target.header == file.tree.len()) ? self.add(op, result)
+    self.add(op, input(result.append_text(Word.end), file, target.header))
+}
+
+compile_object = (self: MutPtr<Builder>, file: Manifest, target: Target, row: usize, index: usize) bool {
+    tree = file.tree;
+    generated = row == target.source;
+    cxx = !generated && !extension(file, row, ManifestWord.c) && !extension(file, row, ManifestWord.assembly);
+    args ::= self.take().append_text(choose_text(cxx, Word.cxx, Word.c));
+    dir ::= tree.first(target.includes);
+    while(dir < tree.after(target.includes), {
+        args = input(args.append_text(Word.include), file, dir).append_text(Word.end);
+        dir = tree.after(dir);
+    });
+    start = args.append_text(Word.compile);
+    source = generated ?
+        | true => output(start, file, target.name, ManifestWord.c)
+        | false => input(start, file, row);
+    objects = object(source.append_text(Word.end).append_text(Word.output), file, target, row, index);
+    op = cxx ? | true => Op.cxx | false => Op.cc;
+    self.add(op, objects)
+}
+
+uses_cxx = (file: Manifest, target: Target) bool {
+    tree = file.tree;
+    row ::= tree.first(target.native);
+    while(row < tree.after(target.native), {
+        !extension(file, row, ManifestWord.c) && !extension(file, row, ManifestWord.assembly) ? true
+        row = tree.after(row);
+    });
+    false
+}
+
+link_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, target: Target) bool {
+    tree = file.tree;
+    library = target.kind == Kind.library;
+    prefix = self.take();
+    base = library ?
+        | true => archive(prefix.append_text(Word.archive_flags), file, target.name).append_text(Word.end)
+        | false => prefix;
+    harness = (target.kind == Kind.test) ?
+        | true => object(base, file, target, target.harness, 0).append_text(Word.end)
+        | false => base;
+    args ::= object(harness, file, target, target.source, 0);
+    index :: usize = 0;
+    row ::= tree.first(target.native);
+    while(row < tree.after(target.native), {
+        args = object(args.append_text(Word.end), file, target, row, index);
+        index = index + 1;
+        row = tree.after(row);
+    });
+    library ? self.add(Op.archive, args)
+    cxx ::= uses_cxx(file, target);
+    index = 0;
+    while(index < self.libraries.len(), {
+        required = targets.at(self.libraries.at(index).index);
+        cxx = cxx || uses_cxx(file, required);
+        args = required.kind == Kind.library ?
+            | true => archive(args.append_text(Word.end), file, required.name)
+            | false => args;
+        index = index + 1;
+    });
+    op = cxx ? | true => Op.linkxx | false => Op.link;
+    self.add(op, output(args.append_text(Word.end).append_text(Word.output), file, target.name, Word.empty))
+}
+
+// Each target gets a distinct scope. Only an explicit fetch reads packages.z.
+open_project = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
+    args = directory(self.take(), file, target.name).append_text(Word.end);
+    root = input(args, file, target.source).append_text(Word.end);
+    local = target.local == file.tree.len() ? | true => root | false => input(root, file, target.local);
+    fetch = target.packages != file.tree.len();
+    names ::= local.append_text(Word.end).append_if(file.root, fetch).append_if(Word.packages, fetch);
+    row ::= file.tree.first(target.native);
+    while(row < file.tree.after(target.native), {
+        names = input(names.append_text(Word.end), file, row);
+        row = file.tree.after(row);
+    });
+    self.add(Op.project, names)
+}
+
+// Visit consumers before providers, once each even for a diamond. Indirect
+// headers support a library's public types without granting a direct import.
+collect_libraries = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest,
+                     target: Target, position: usize) PackageProblem {
+    self.libraries.truncate_mut(0);
+    file.tree.count(target.deps) == 0 ? PackageProblem.None()
+    i ::= position;
+    while(i != 0, {
+        i = i - 1;
+        id = self.order.at(i);
+        required = targets.at(id.index);
+        direct = depends_on(file, target, required.name);
+        included ::= direct;
+        j :: usize = 0;
+        while(!included && j < self.libraries.len(), {
+            included = depends_on(file, targets.at(self.libraries.at(j).index), required.name);
+            j = j + 1;
+        });
+        (included && required.kind != Kind.library && required.kind != Kind.native_library) ? PackageProblem.Unsupported()
+        (included && !self.libraries.push_mut(id)) ? PackageProblem.Memory()
+    });
+    i = 0;
+    while(i < self.libraries.len(), {
+        name = targets.at(self.libraries.at(i).index).name;
+        op = depends_on(file, target, name) ? | true => Op.dependency | false => Op.indirect;
+        original = output(self.take(), file, name, Word.header).append_text(Word.end);
+        !self.add(op, directory(original, file, target.name).append_text(Word.slash).append_span(file.text, name).append_text(Word.header)) ?
+            PackageProblem.Memory()
+        i = i + 1;
+    });
+    PackageProblem.None()
+}
+
+// Start with an empty slot for --pkg. Query all required libraries together
+// in consumer-first order so pkg-config can resolve static link order.
+system_libraries = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, target: Target) bool {
+    names ::= self.take();
+    i :: usize = 0;
+    while(i < self.libraries.len() + 1, {
+        item = i == 0 ? | true => target | false => targets.at(self.libraries.at(i - 1).index);
+        list = item.kind == Kind.native_library ? | true => file.tree.len() | false => item.libraries;
+        row ::= file.tree.first(list);
+        while(row < file.tree.after(list), {
+            names = names.append_text(Word.end).append_span(file.text, path_span(file, row));
+            row = file.tree.after(row);
+        });
+        i = i + 1;
+    });
+    self.add(Op.system_libraries, names)
+}
+
+// Directories start at the declared root. Header and library names stay
+// relative until the host finds the corresponding file in those directories.
+native_paths = (out: CompilerTextBuffer, file: Manifest, root: usize, list: usize) CompilerTextBuffer {
+    row ::= file.tree.first(list);
+    result ::= out;
+    while(row < file.tree.after(list), {
+        prefix = root == file.tree.len() ? | true => result | false => input(result, file, root).append_text(Word.slash);
+        result = prefix.append_span(file.text, path_span(file, row)).append_text(Word.end);
+        row = file.tree.after(row);
+    });
+    result.append_text(Word.end)
+}
+
+plan_native_library = (self: MutPtr<Builder>, file: Manifest, target: Target) PackageProblem {
+    name = target.name;
+    path = directory(self.take(), file, name).append_text(Word.end);
+    source = output(path, file, name, Word.zen).append_text(Word.end);
+    header = output(source, file, name, Word.header).append_text(Word.end);
+    c = output(header, file, name, ManifestWord.c).append_text(Word.end);
+    obj = output(c, file, name, Word.object).append_text(Word.end);
+    includes = native_paths(obj, file, target.root, target.includes);
+    dirs = native_paths(includes, file, target.root, target.library_dirs);
+    headers = native_paths(dirs, file, file.tree.len(), target.headers);
+    !self.add(Op.native_library, native_paths(headers, file, file.tree.len(), target.libraries)) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+plan_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, position: usize) PackageProblem {
+    tree = file.tree;
+    target = targets.at(self.order.at(position).index);
+    dir = directory(self.take(), file, target.name);
+    !self.add(Op.mkdir, dir) ? PackageProblem.Memory()
+    target.kind == Kind.native_library ? plan_native_library(self, file, target)
+    !open_project(self, file, target) ? PackageProblem.Memory()
+    issue = collect_libraries(self, targets, file, target, position);
+    failed(issue) ? issue
+    !system_libraries(self, targets, file, target) ? PackageProblem.Memory()
+    op = (target.kind == Kind.executable) ? | true => Op.executable | false => Op.emit;
+    (!emit_module(self, file, target, op) ||
+        (target.kind == Kind.library && !emit_module(self, file, target, Op.interface)) ||
+        !compile_object(self, file, target, target.source, 0)) ? PackageProblem.Memory()
+    row ::= tree.first(target.native);
+    index :: usize = 0;
+    while(row < tree.after(target.native), {
+        !compile_object(self, file, target, row, index) ? PackageProblem.Memory()
+        index = index + 1;
+        row = tree.after(row);
+    });
+    (target.kind == Kind.test && !compile_object(self, file, target, target.harness, 0)) ? PackageProblem.Memory()
+    !link_target(self, targets, file, target) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+plan = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, testing: bool) PackageProblem {
+    problem = schedule(self, targets, file);
+    failed(problem) ? problem
+    index :: usize = 0;
+    while(index < targets.len(), {
+        !check_target(self, file, targets.at(index)) ? PackageProblem.Memory()
+        index = index + 1;
+    });
+    objects = self.take().append_text(file.out).append_text(Word.objects);
+    !self.add(Op.mkdir, objects) ? PackageProblem.Memory()
+    dirs = self.take().append_text(file.out).append_text(Word.targets);
+    !self.add(Op.mkdir, dirs) ? PackageProblem.Memory()
+    index = 0;
+    while(index < self.order.len(), {
+        issue = plan_target(self, targets, file, index);
+        failed(issue) ? issue
+        index = index + 1;
+    });
+    index = 0;
+    while(testing && index < self.order.len(), {
+        target = targets.at(self.order.at(index).index);
+        (target.kind == Kind.test && !run_test(self, file, target)) ? PackageProblem.Memory()
+        index = index + 1;
+    });
+    PackageProblem.None()
+}
+
+run_test = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
+    path = output(self.take(), file, target.name, Word.empty);
+    self.add(Op.run, path)
+}
+
+// A native batch compiles a module list in one process. Only the list's
+// entries use root. All manifest paths resolve beside build.z.
+native_batch = (file: Manifest) bool {
+    tree = file.tree;
+    decl = tree.first(0);
+    decl == tree.len() ? false
+    call = tree.value(decl);
+    tree.is_call(call) && tree.span(tree.callee(call)).matches(file.text, ManifestWord.native_program)
+}
+
+batch_paths = (prefix: CompilerTextBuffer, file: Manifest, list: usize) CompilerTextBuffer {
+    out ::= prefix;
+    row ::= file.tree.first(list);
+    while(row < file.tree.after(list), {
+        out = input(out, file, row).append_text(Word.end);
+        row = file.tree.after(row);
+    });
+    out.append_text(Word.end)
+}
+
+plan_batch = (self: MutPtr<Builder>, file: Manifest) PackageProblem {
+    tree = file.tree;
+    decl = tree.first(0);
+    binding = tree.name(decl);
+    call = tree.value(decl);
+    (tree.after(decl) != tree.len() || !tree.is_assignment(tree.operator(decl)) ||
+        tree.exported(binding) || tree.type_parameters(binding) != tree.len() ||
+        !tree.is_identifier(tree.callee(call)) || tree.type_arguments(call) != tree.len()) ? PackageProblem.Target()
+    name = tree.span(tree.name(binding));
+    args = tree.arguments(call);
+    root = argument_value(file, args, ManifestWord.root);
+    modules = argument_value(file, args, ManifestWord.modules);
+    interfaces = argument_value(file, args, ManifestWord.interfaces);
+    sources = argument_value(file, args, ManifestWord.sources);
+    registry = argument_value(file, args, ManifestWord.registry);
+    includes = argument_value(file, args, ManifestWord.includes);
+    native = argument_value(file, args, ManifestWord.native);
+    objects = argument_value(file, args, ManifestWord.objects);
+    (!valid_path(file, root) || !valid_path(file, modules) || !valid_path(file, interfaces)) ? PackageProblem.Path()
+    optional = present(tree, sources) + present(tree, registry) + present(tree, includes) +
+               present(tree, native) + present(tree, objects);
+    tree.count(args) != 3 + optional ? PackageProblem.Argument()
+    (registry != tree.len() && tree.count(registry) != 3) ? PackageProblem.Paths()
+    (failed(validate_paths(file, sources, false)) || failed(validate_paths(file, registry, false)) ||
+        failed(validate_paths(file, includes, false)) || failed(validate_paths(file, objects, false)) ||
+        failed(validate_paths(file, native, true))) ? PackageProblem.Paths()
+    start = self.take().append_text(file.out).append_text(Word.slash).append_span(file.text, name);
+    base = input(start.append_text(Word.end), file, root);
+    list = input(base.append_text(Word.end), file, modules);
+    paths = input(list.append_text(Word.end), file, interfaces).append_text(Word.end);
+    extra = batch_paths(paths, file, sources);
+    generated = batch_paths(extra, file, registry);
+    dirs = batch_paths(generated, file, includes);
+    files = batch_paths(dirs, file, native);
+    !self.add(Op.batch, batch_paths(files, file, objects)) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+// packages.z shares the manifest parser but cannot declare executables, native
+// sources or arbitrary steps. A remote entry supplies one pinned source file.
+plan_packages = (self: MutPtr<Builder>, file: Manifest) PackageProblem {
+    tree = file.tree;
+    decl ::= tree.first(0);
+    while(decl < tree.len(), {
+        binding = tree.name(decl);
+        name = tree.span(tree.name(binding));
+        call = tree.value(decl);
+        ctor = tree.callee(call);
+        (!tree.is_assignment(tree.operator(decl)) || tree.exported(binding) ||
+            tree.type_parameters(binding) != tree.len() || !tree.is_identifier(ctor) ||
+            tree.type_arguments(call) != tree.len()) ? PackageProblem.External()
+        args = tree.arguments(call);
+        source = argument_value(file, args, ManifestWord.source);
+        !valid_path(file, source) ? PackageProblem.Path()
+        git = tree.span(ctor).matches(file.text, ManifestWord.git);
+        url = argument_value(file, args, ManifestWord.url);
+        commit = argument_value(file, args, ManifestWord.commit);
+        git && (tree.count(args) != 3 || !plain_string(file, url) || !plain_string(file, commit)) ? PackageProblem.External()
+        !git && (tree.count(args) != 1 || target_kind(file, call) != Kind.library) ? PackageProblem.External()
+        start = self.take().append_span(file.text, name).append_text(Word.end);
+        words = git ?
+            | true => start.append_span(file.text, path_span(file, url)).append_text(Word.end)
+                          .append_span(file.text, path_span(file, commit)).append_text(Word.end)
+                          .append_span(file.text, path_span(file, source))
+            | false => input(start, file, source);
+        op = git ? | true => Op.git | false => Op.vendor;
+        !self.add(op, words) ? PackageProblem.Memory()
+        decl = tree.after(decl);
+    });
+    PackageProblem.None()
+}
+
+package_plan* = (text: Slice<u8>, rows: Slice<u8>, root: Slice<u8>, out: Slice<u8>, testing: bool, external: bool, os: TargetOs) PackagePlan {
+    empty = Word.empty;
+    tree ::= build_modules(system_allocator(), os, text, rows, empty, empty, empty, empty);
+    local = tree.ranges.local;
+    valid = tree.valid && manifest_declarations(rows);
+    entries = tree.take_entries();
+    tree.into_bodies().release();
+    result = from_entries(text, root, out, testing, external, valid, local, entries.slice());
+    entries.release();
+    result
+}
+
+from_entries = (text: Slice<u8>, root: Slice<u8>, out: Slice<u8>, testing: bool, external: bool, valid: bool,
+                local: ModuleRange, entries: Slice<u8>) PackagePlan {
+    mem = system_allocator();
+    file = Manifest(text: text, tree: local.view(entries, Word.empty), root: root, out: out);
+    targets ::= records<Target>(mem);
+    builder ::= Builder(order: records<TargetId>(mem), pending: records<DependencyCount>(mem), libraries: records<TargetId>(mem),
+                        actions: records<Action>(mem), words: compiler_text_buffer(mem));
+    batch = valid && !external && !testing && native_batch(file);
+    parsed = valid && !external && !batch ? | true => parse_manifest(targets, file) | false => PackageProblem.Target();
+    result = failed(parsed) ? | true => parsed | false => plan(builder, targets, file, testing);
+    normal = valid && external ? | true => plan_packages(builder, file) | false => result;
+    issue = batch ? | true => plan_batch(builder, file) | false => normal;
+    targets.release();
+    builder.order.release();
+    builder.pending.release();
+    builder.libraries.release();
+    PackagePlan(actions: builder.actions.into_storage(), words: builder.words.into_bytes(), error: issue)
+}
+
+release_package_plan* = (plan: PackagePlan) () {
+    plan.words.release();
+    plan.actions.release()
+}

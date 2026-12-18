@@ -1,0 +1,19 @@
+{Item, Failure, AdvanceTrait, item_value} = @pkg.local.receiver_api
+
+Counter* = { value*: usize }
+Counter.impl(AdvanceTrait, {
+    duplicate* = (counter: Counter) Counter { counter },
+    next* = (counter: Ptr<Counter>, amount: Ptr<Counter>) Res<Counter, Failure> {
+        Res.Ok(Counter(value: counter.value + amount.value))
+    }
+})
+
+advance* = () usize {
+    item = Item(n: 41);
+    original = Counter(value: item_value(item));
+    current = original.duplicate();
+    step = Counter(value: 1);
+    current.next(step) ?
+        | .Ok(answer) => answer.value
+        | .Err(failure) => failure.code
+}

@@ -1,0 +1,34 @@
+{open, close, read, write, mmap, munmap} = @pkg.std.syscall
+
+expected = (count: Res<usize>, wanted: usize) bool {
+    count ? .Some(value) => value == wanted
+    false
+}
+
+rejected = (count: Res<usize>) bool {
+    count ? .Some(_) => false
+    true
+}
+
+read_device = (path: Slice<u8>, address: usize, wanted: usize) bool {
+    fd = open(path);
+    fd < 0 ? false
+    ok = expected(read(fd, address, 1), wanted);
+    close(fd) && ok && !close(fd)
+}
+
+check_io = (address: usize) bool {
+    ok = read_device("/dev/zero\0", address, 1) && read_device("/dev/null\0", address, 0) &&
+        rejected(read(-1, address, 1));
+    munmap(address, 1) && ok
+}
+
+main* = () u8 {
+    !(open("/dev/null") < 0) || !(open("/dev/null\0suffix\0") < 0) ? 1
+    !rejected(mmap(0)) || !rejected(write(-1, "x", 0)) || !rejected(write(1, "x", 2)) ? 2
+    mapped = mmap(1) ? | .Some(address) => check_io(address) | .None => false;
+    !mapped ? 3
+    bytes = ">direct write\n";
+    !expected(write(1, bytes, 1), bytes.len() - 1) ? 4
+    0
+}

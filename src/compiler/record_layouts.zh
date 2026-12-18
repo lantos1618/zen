@@ -1,5 +1,6 @@
-{CompileError} = diagnostic
-{Vector} = storage
-{SignatureBuilder, CheckedRecordField, RecordLayouts} = signature_table
+{CompileError} = @pkg.local.diagnostic
+{Records} = @pkg.local.storage
+{SignatureBuilder, CheckedRecordField, RecordLayouts} = @pkg.local.signature_table
 
-build_record_layouts*: (entries: Ptr<SignatureBuilder>, fields: Vector<CheckedRecordField>) Res<RecordLayouts, CompileError>
+build_record_layouts*: (entries: Ptr<SignatureBuilder>, fields: Records<CheckedRecordField>,
+                       collected: Res<CompileError>) Res<RecordLayouts, CompileError>

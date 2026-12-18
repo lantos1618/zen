@@ -3,3 +3,4 @@ read_u16_be*: (bytes: Slice<u8>, offset: usize) Res<u16>
 read_u16_le*: (bytes: Slice<u8>, offset: usize) Res<u16>
 
 is_valid_utf8*: (bytes: Slice<u8>) bool
+contains_byte*: (bytes: Slice<u8>, byte: u8) bool

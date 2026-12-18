@@ -1,77 +1,80 @@
-{CompileError, DiagnosticCode, header_error_at} = diagnostic
-{Span, CstLayout, CstField, CstKind, child, child_list, next_child, is_kind, span_at,
- same_name, same_name_in, type_name_is} = syntax
+{CompileError, DiagnosticCode, header_error_at} = @pkg.local.diagnostic
+{TypeSpelling, is_builtin_type_name, read_named_type_application} = @pkg.local.ast_types
+{Span, empty_span} = @pkg.local.syntax
+{ModuleAst} = @pkg.local.ast_module
+
+Keyword = { | implementation = "impl" }
 
 ImplSource* = {
     text*: Slice<u8>,
-    cst*: Slice<u8>,
+    ast*: ModuleAst,
 
-    member_name = (self: Ptr<ImplSource>, member: usize) Span {
-        cst = self.cst;
-        cst.span_at(cst.child(cst.child(member, CstField.name), CstField.name))
-    },
-
-    next_child_of = (self: Ptr<ImplSource>, parent: usize, row: usize) usize {
-        self.cst.next_child(parent, row + CstLayout.row_width, CstField.any)
-    },
-
-    field_matches = (self: Ptr<ImplSource>, row: usize, target: Ptr<ImplSource>, other: usize, field: u8) bool {
-        left = self.cst.span_at(self.cst.child(row, field));
-        right = target.cst.span_at(target.cst.child(other, field));
-        same_name_in(self.text, left, target.text, right)
+    // A bound name creates no dependency in an authored or generated header.
+    bound_parameter* = (self: Ptr<ImplSource>, key: usize) bool {
+        tree = self.ast;
+        owner ::= key;
+        parent ::= tree.parent(owner);
+        while(parent != 0, { owner = parent; parent = tree.parent(owner); });
+        value = tree.value(owner);
+        declaration = tree.is_function(value) ? | true => value | false => tree.name(owner);
+        param ::= tree.first(tree.type_parameters(declaration));
+        while(param < tree.len(), {
+            tree.span(key).same_name(self.text, tree.span(tree.name(param))) ? true
+            param = tree.next(param);
+        });
+        false
     },
 
     find_member = (self: Ptr<ImplSource>, body: usize, spelling: Slice<u8>, name: Span) usize {
-        member ::= self.cst.child(body, CstField.any);
-        while(member < self.cst.len(), {
-            same_name_in(self.text, self.member_name(member), spelling, name) ? member
-            member = self.next_child_of(body, member);
+        member ::= self.ast.first(body);
+        while(member < self.ast.len(), {
+            self.ast.member_name(member).same_name_in(self.text, spelling, name) ? member
+            member = self.ast.next(member);
         });
-        self.cst.len()
+        self.ast.len()
     },
 
     find_impl_method* = (self: Ptr<ImplSource>, target: Ptr<ImplSource>, impl: usize, member: usize) usize {
-        name = self.member_name(member);
-        row ::= target.cst.child(0, CstField.any);
-        while(row < target.cst.len(), {
-            candidate = self.find_matching_member(target, impl, row, name);
-            (candidate < target.cst.len()) ? candidate
-            row = target.next_child_of(0, row);
+        receiver = self.ast.span(self.ast.target(impl));
+        trait = self.ast.span(self.ast.trait(impl));
+        name = self.ast.member_name(member);
+        row ::= target.ast.first(0);
+        while(row < target.ast.len(), {
+            candidate = target.matching_impl(row, self.text, receiver, self.text, trait) ?
+                | true => target.find_member(target.ast.body(row), self.text, name)
+                | false => target.ast.len();
+            (candidate < target.ast.len()) ? candidate
+            row = target.ast.next(row);
         });
-        target.cst.len()
+        target.ast.len()
     },
 
-    find_matching_member = (self: Ptr<ImplSource>, target: Ptr<ImplSource>, impl: usize,
-                            row: usize, name: Span) usize {
-        target.cst.is_kind(row, CstKind.impl) &&
-            self.field_matches(impl, target, row, CstField.target) &&
-            self.field_matches(impl, target, row, CstField.trait) ?
-            target.find_member(target.cst.child(row, CstField.body), self.text, name)
-        target.cst.len()
+    matching_impl = (self: Ptr<ImplSource>, row: usize, spelling: Slice<u8>, receiver: Span,
+                     source: Slice<u8>, trait: Span) bool {
+        ast = self.ast;
+        ast.is_impl(row) && ast.span(ast.target(row)).same_name_in(self.text, spelling, receiver) &&
+            ast.span(ast.trait(row)).same_name_in(self.text, source, trait)
     },
 
     issue = (self: Ptr<ImplSource>, row: usize, code: DiagnosticCode) Res<CompileError> {
-        Res.Some(header_error_at(code, self.cst.span_at(row)))
+        Res.Some(header_error_at(code, self.ast.span(row)))
     },
 
     valid_impl_member* = (self: Ptr<ImplSource>, member: usize, header: bool) bool {
-        cst = self.cst;
-        name = cst.child(member, CstField.name);
-        value = cst.child(member, CstField.value);
-        starred = cst.child(name, CstField.export_marker) != cst.len();
-        signature = starred && cst.is_kind(member, CstKind.impl_signature) && cst.is_kind(value, CstKind.signature);
-        definition = !starred && cst.is_kind(member, CstKind.impl_member) && cst.is_kind(value, CstKind.function) &&
-            cst.is_kind(cst.child(member, CstField.operator), CstKind.assignment);
-        ((header && signature) || (!header && definition)) &&
-            cst.child(name, CstField.type_parameters) == cst.len() &&
-            cst.child(value, CstField.type_parameters) == cst.len()
+        ast = self.ast;
+        name = ast.name(member);
+        value = ast.value(member);
+        (ast.type_parameters(name) != ast.len() || ast.type_parameters(value) != ast.len()) ? false
+        header ? ast.exported(name) && ast.is_impl_signature(member) && ast.is_signature(value)
+        !ast.exported(name) && ast.is_impl_member(member) && ast.is_function(value) &&
+            ast.is_assignment(ast.operator(member))
     },
 
     valid_impl* = (self: Ptr<ImplSource>, row: usize) bool {
-        cst = self.cst;
-        marker = cst.span_at(cst.child(row, CstField.method));
-        self.text.type_name_is(marker, "impl") &&
-            cst.child(cst.child(row, CstField.body), CstField.any) != cst.len()
+        ast = self.ast;
+        marker = ast.span(ast.method(row));
+        marker.matches(self.text, Keyword.implementation) &&
+            ast.first(ast.body(row)) != ast.len()
     },
 
     check_header_member = (self: Ptr<ImplSource>, source: Ptr<ImplSource>, impl: usize,
@@ -80,72 +83,98 @@ ImplSource* = {
             self.issue(member, DiagnosticCode.ExpectedImplMember())
         (self.find_impl_method(self, impl, member) != member) ?
             self.issue(member, DiagnosticCode.DuplicateImplMethod())
-        (self.find_impl_method(source, impl, member) == source.cst.len()) ?
+        (self.find_impl_method(source, impl, member) == source.ast.len()) ?
             self.issue(member, DiagnosticCode.MissingImplBody())
         Res.None()
     },
 
     check_header_methods* = (self: Ptr<ImplSource>, source: Ptr<ImplSource>, impl: usize) Res<CompileError> {
-        cst = self.cst;
+        ast = self.ast;
         !self.valid_impl(impl) ? self.issue(impl, DiagnosticCode.ExpectedImplMember())
-        body = cst.child(impl, CstField.body);
-        member ::= cst.child(body, CstField.any);
-        while(member < cst.len(), {
+        body = ast.body(impl);
+        member ::= ast.first(body);
+        while(member < ast.len(), {
             self.check_header_member(source, impl, member) ? .Some(error) => Res.Some(error)
-            member = self.next_child_of(body, member);
+            member = ast.next(member);
         });
         Res.None()
     },
 
     check_trait_bound* = (self: Ptr<ImplSource>, receiver: Span, trait: Span) Res<CompileError> {
-        cst = self.cst;
+        ast = self.ast;
         declared = self.find_aggregate(trait);
-        (declared == cst.len()) ? Res.Some(header_error_at(DiagnosticCode.UnknownImplTrait(), trait))
-        row ::= cst.child(0, CstField.any);
-        while(row < cst.len(), {
-            cst.is_kind(row, CstKind.impl) &&
-                same_name(self.text, cst.span_at(cst.child(row, CstField.target)), receiver) &&
-                same_name(self.text, cst.span_at(cst.child(row, CstField.trait)), trait) ?
-                self.check_trait_members(self, row, declared, false)
-            row = self.next_child_of(0, row);
+        (declared == ast.len()) ? Res.Some(header_error_at(DiagnosticCode.UnknownImplTrait(), trait))
+        row = self.trait_impl(self.text, receiver, self.text, trait);
+        (row == ast.len()) ? Res.Some(header_error_at(DiagnosticCode.UnsatisfiedTraitBound(), receiver))
+        self.check_trait_members(self, row, declared, false)
+    },
+
+    trait_impl* = (self: Ptr<ImplSource>, spelling: Slice<u8>, receiver: Span, source: Slice<u8>, trait: Span) usize {
+        ast = self.ast;
+        row ::= ast.first(0);
+        while(row < ast.len(), {
+            self.matching_impl(row, spelling, receiver, source, trait) ? row
+            row = ast.next(row);
         });
-        Res.Some(header_error_at(DiagnosticCode.UnsatisfiedTraitBound(), receiver))
+        ast.len()
     },
 
     find_aggregate* = (self: Ptr<ImplSource>, name: Span) usize {
-        cst = self.cst;
-        row ::= cst.child(0, CstField.any);
-        while(row < cst.len(), {
-            declared = cst.child(row, CstField.name);
-            spelling = cst.span_at(cst.child(declared, CstField.name));
-            value = cst.child(row, CstField.value);
-            cst.is_kind(row, CstKind.declaration) && cst.is_kind(value, CstKind.record) &&
-                same_name_in(self.text, spelling, self.text, name) ? row
-            row = self.next_child_of(0, row);
+        self.find_named_aggregate(self.text, name)
+    },
+
+    find_named_aggregate* = (self: Ptr<ImplSource>, source: Slice<u8>, name: Span) usize {
+        ast = self.ast;
+        row ::= ast.first(0);
+        while(row < ast.len(), {
+            ast.is_declaration(row) && ast.is_record(ast.value(row)) &&
+                self.ast.member_name(row).same_name_in(self.text, source, name) ? row
+            row = ast.next(row);
         });
-        cst.len()
+        ast.len()
+    },
+
+    trait_parameter* = (self: Ptr<ImplSource>, declared: usize) Span {
+        ast = self.ast;
+        first = ast.first(ast.type_parameters(ast.name(declared)));
+        (first == ast.len() || ast.next(first) != ast.len() || ast.bound(first) != ast.len()) ? empty_span()
+        name = ast.span(ast.name(first));
+        is_builtin_type_name(self.text, name) ? empty_span()
+        name
+    },
+
+    trait_receiver* = (self: Ptr<ImplSource>, row: usize, parameter: Span) bool {
+        ast = self.ast;
+        text = self.text;
+        ast.is_identifier(row) ? ast.span(row).same_name(text, parameter)
+        read_named_type_application(ast, row) ? .Some(application) =>
+            application.argument.same_name(text, parameter) &&
+            (application.name.matches(text, TypeSpelling.shared) || application.name.matches(text, TypeSpelling.mutable))
+        false
     },
 
     check_trait_members* = (self: Ptr<ImplSource>, contract: Ptr<ImplSource>, impl: usize, declared: usize,
                            imported: bool) Res<CompileError> {
-        cst = self.cst;
-        receiver = cst.span_at(cst.child(impl, CstField.target));
-        body = cst.child(impl, CstField.body);
-        trait = contract.cst.child_list(declared, CstField.value);
-        trait_members = contract.cst.child(declared, CstField.value);
-        member ::= cst.child(body, CstField.any);
-        scope = ContractScope(contract: ImplSource(text: contract.text, cst: contract.cst),
-                              header: ImplSource(text: self.text, cst: self.cst), imported: imported);
+        ast = self.ast;
+        parameter = contract.trait_parameter(declared);
+        (parameter.end == 0) ? self.issue(impl, DiagnosticCode.InvalidTraitParameter())
+        receiver = ast.span(ast.target(impl));
+        body = ast.body(impl);
+        trait_members = contract.ast.value(declared);
+        member ::= ast.first(body);
+        scope = ContractScope(contract: ImplSource(text: contract.text, ast: contract.ast),
+                              header: ImplSource(text: self.text, ast: self.ast), imported: imported,
+                              parameter: parameter, receiver: receiver);
         checked :: usize = 0;
-        while(member < cst.len(), {
-            required = contract.find_member(trait_members, self.text, self.member_name(member));
-            signature = cst.child(member, CstField.value);
-            !scope.same_contract_signature(contract.cst.child(required, CstField.type), signature, receiver) ?
+        while(member < ast.len(), {
+            required = contract.find_member(trait_members, self.text, self.ast.member_name(member));
+            signature = ast.value(member);
+            !scope.same_contract_signature(contract.ast.type_key(required), signature) ?
                 self.issue(member, DiagnosticCode.ImplTraitMismatch())
-            member = self.next_child_of(body, member);
+            member = ast.next(member);
             checked = checked + 1;
         });
-        (checked != trait.count) ? self.issue(impl, DiagnosticCode.ImplTraitMismatch())
+        (checked != contract.ast.count(trait_members)) ? self.issue(impl, DiagnosticCode.ImplTraitMismatch())
         Res.None()
     },
 }
@@ -154,60 +183,61 @@ ContractScope = {
     contract: ImplSource,
     header: ImplSource,
     imported: bool,
+    parameter: Span,
+    receiver: Span,
 
     same_contract_name = (self: Ptr<ContractScope>, expected: Span, actual: Span) bool {
         contract = self.contract;
         header = self.header;
-        !same_name_in(contract.text, expected, header.text, actual) ? false
-        !self.imported || contract.find_aggregate(expected) == contract.cst.len() ||
-            header.find_aggregate(actual) == header.cst.len()
+        !expected.same_name_in(contract.text, header.text, actual) ? false
+        !self.imported || contract.find_aggregate(expected) == contract.ast.len() ||
+            header.find_aggregate(actual) == header.ast.len()
     },
 
-    same_contract_type = (self: Ptr<ContractScope>, expected: usize, actual: usize, receiver: Span) bool {
+    same_contract_type = (self: Ptr<ContractScope>, expected: usize, actual: usize) bool {
         contract = self.contract;
         header = self.header;
-        (expected == contract.cst.len() || actual == header.cst.len()) ? false
-        spelling = header.cst.span_at(actual);
-        contract.cst.is_kind(expected, CstKind.self_type) ? same_name(header.text, receiver, spelling)
-        contract.cst.is_kind(expected, CstKind.generic_type) ? self.same_contract_application(expected, actual, receiver)
-        contract.cst.is_kind(expected, CstKind.unit) ? header.cst.is_kind(actual, CstKind.unit)
-        self.same_contract_name(contract.cst.span_at(expected), spelling)
+        (expected == contract.ast.len() || actual == header.ast.len()) ? false
+        spelling = header.ast.span(actual);
+        contract.ast.is_identifier(expected) && contract.ast.span(expected).same_name(contract.text, self.parameter) ?
+            self.receiver.same_name(header.text, spelling)
+        contract.ast.is_generic_type(expected) ? self.same_contract_application(expected, actual)
+        contract.ast.is_unit(expected) ? header.ast.is_unit(actual)
+        self.same_contract_name(contract.ast.span(expected), spelling)
     },
 
-    same_contract_application = (self: Ptr<ContractScope>, expected: usize, actual: usize, receiver: Span) bool {
+    same_contract_application = (self: Ptr<ContractScope>, expected: usize, actual: usize) bool {
         contract = self.contract;
         header = self.header;
-        cst = header.cst;
-        !cst.is_kind(actual, CstKind.generic_type) ? false
-        expected_name = contract.cst.span_at(contract.cst.child(expected, CstField.name));
-        actual_name = cst.span_at(cst.child(actual, CstField.name));
+        !header.ast.is_generic_type(actual) ? false
+        expected_name = contract.ast.span(contract.ast.name(expected));
+        actual_name = header.ast.span(header.ast.name(actual));
         !self.same_contract_name(expected_name, actual_name) ? false
-        self.compare_type_lists(expected, actual, receiver, CstField.arguments)
+        self.compare_type_lists(contract.ast.arguments(expected), header.ast.arguments(actual), false)
     },
 
-    same_contract_signature = (self: Ptr<ContractScope>, expected: usize, actual: usize, receiver: Span) bool {
-        contract = self.contract.cst;
-        header = self.header.cst;
-        contract.is_kind(expected, CstKind.signature) &&
-            self.same_contract_type(contract.child(expected, CstField.result), header.child(actual, CstField.result), receiver) &&
-            self.compare_type_lists(expected, actual, receiver, CstField.parameters)
+    same_contract_signature = (self: Ptr<ContractScope>, expected: usize, actual: usize) bool {
+        contract = self.contract.ast;
+        header = self.header.ast;
+        first = contract.first(contract.parameters(expected));
+        contract.is_signature(expected) &&
+            self.contract.trait_receiver(contract.type_key(first), self.parameter) &&
+            self.same_contract_type(contract.result(expected), header.result(actual)) &&
+            self.compare_type_lists(contract.parameters(expected), header.parameters(actual), true)
     },
 
-    compare_type_lists = (self: Ptr<ContractScope>, expected: usize, actual: usize, receiver: Span, field: u8) bool {
-        contract = self.contract;
-        header = self.header;
-        left_parent = contract.cst.child(expected, field);
-        right_parent = header.cst.child(actual, field);
-        left ::= contract.cst.child(left_parent, CstField.any);
-        right ::= header.cst.child(right_parent, CstField.any);
-        parameters = field == CstField.parameters;
-        while(left < contract.cst.len() && right < header.cst.len(), {
-            left_type = parameters ? | true => contract.cst.child(left, CstField.type) | false => left;
-            right_type = parameters ? | true => header.cst.child(right, CstField.type) | false => right;
-            !self.same_contract_type(left_type, right_type, receiver) ? false
-            left = contract.next_child_of(left_parent, left);
-            right = header.next_child_of(right_parent, right);
+    compare_type_lists = (self: Ptr<ContractScope>, expected: usize, actual: usize, parameters: bool) bool {
+        contract = self.contract.ast;
+        header = self.header.ast;
+        left ::= contract.first(expected);
+        right ::= header.first(actual);
+        while(left < contract.len() && right < header.len(), {
+            left_type = parameters ? | true => contract.type_key(left) | false => left;
+            right_type = parameters ? | true => header.type_key(right) | false => right;
+            !self.same_contract_type(left_type, right_type) ? false
+            left = contract.next(left);
+            right = header.next(right);
         });
-        left == contract.cst.len() && right == header.cst.len()
+        left == contract.len() && right == header.len()
     },
 }

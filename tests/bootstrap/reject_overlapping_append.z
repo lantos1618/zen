@@ -1,4 +1,4 @@
-{AppendError, DynVec, dyn_vec, system_allocator} = mem
+{AppendError, DynVec, dyn_vec, system_allocator} = @pkg.local.mem
 
 overlapping_append* = () Res<AppendError> {
     vec ::= dyn_vec(system_allocator());

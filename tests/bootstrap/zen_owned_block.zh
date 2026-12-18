@@ -1,9 +1,9 @@
 Block* = { address: Res<OwnedPtr<u8>>, size: usize }
 RejectedBlock* = { block: Block, requested: usize }
 
-BlockInfo* = { size_with: (self: Ptr<@Self>, extra: usize) usize }
+BlockInfoTrait*<B> = { size_with: (block: Ptr<B>, extra: usize) usize }
 
-Block.impl(BlockInfo, {
+Block.impl(BlockInfoTrait, {
     size_with*: (self: Ptr<Block>, extra: usize) usize
 })
 

@@ -1,0 +1,38 @@
+{close_fd} = @pkg.std.os
+
+open_pipe: () u64
+pipe_reader: (pair: u64) i32
+pipe_writer: (pair: u64) i32
+send_word: (writer: i32, value: i32) bool
+read_word: (reader: i32) i32
+
+ffi.bind(open_pipe, c.symbol("mailbox.h", "mailbox_open"))
+ffi.bind(pipe_reader, c.symbol("mailbox.h", "mailbox_reader"))
+ffi.bind(pipe_writer, c.symbol("mailbox.h", "mailbox_writer"))
+ffi.bind(send_word, c.symbol("mailbox.h", "mailbox_send"))
+ffi.bind(read_word, c.symbol("mailbox.h", "mailbox_read"))
+
+mailbox = () Mailbox {
+    pair = open_pipe();
+    Mailbox(reader: pipe_reader(pair), address: Address(id: pipe_writer(pair)))
+}
+
+Address.impl(MessageSenderTrait, {
+    valid = (self: Address) bool { !(self.id < 0) },
+    send = (self: Address, value: i32) bool {
+        self.valid() && !(value < 0) && send_word(self.id, value)
+    },
+    send_address = (self: Address, address: Address) bool { self.send(address.id) }
+})
+
+Mailbox.impl(MessageReceiverTrait, {
+    valid = (self: Mailbox) bool { !(self.reader < 0) },
+    receive = (self: Mailbox) i32 { read_word(self.reader) },
+    receive_address = (self: Mailbox) Address { Address(id: self.receive()) },
+    close = (self: Mailbox) () {
+        !self.valid() ? ()
+        close_fd(self.reader);
+        close_fd(self.address.id);
+        ()
+    }
+})

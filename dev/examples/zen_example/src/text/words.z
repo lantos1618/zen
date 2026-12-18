@@ -1,0 +1,14 @@
+{is_space} = @pkg.local.ascii
+
+count_words* = (text: Slice<u8>) usize {
+    words :: usize = 0;
+    i :: usize = 0;
+    in_word ::= false;
+    while(i < text.len(), {
+        non_space = !is_space(text[i]);
+        words = words + (non_space && !in_word).as_usize();
+        in_word = non_space;
+        i = i + 1;
+    });
+    words
+}

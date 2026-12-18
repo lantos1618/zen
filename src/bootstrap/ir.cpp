@@ -40,8 +40,7 @@ IrModule::Value IrModule::Function::lower_integer_division(Steps& steps, const B
     if (trap_if(equal(op.right, zero), TrapReason::DivisionByZero)) return zero;
     const auto& primitive = scalar_primitive(type);
     if (primitive.kind == ScalarKind::Signed) {
-        const auto min_magnitude = std::uint64_t{1} << (primitive.bits - 1);
-        const auto is_min = equal(op.left, Constant{type, min_magnitude, true});
+        const auto is_min = equal(op.left, Constant{type, signed_min_magnitude(primitive.bits), true});
         const auto is_minus_one = equal(op.right, Constant{type, 1, true});
         const auto overflow = both(is_min, is_minus_one);
         if (op.op == BinaryOp::Divide) {
@@ -337,14 +336,17 @@ IrModule::Function IrModule::Function::lower(const CheckedFunction& fn, const Ch
                         steps.push_back({SetLocal{slot.value(), value}});
                     }
                 },
-                [&](ReturnGuard guard) {
+                [&](const CheckedGuard& guard) {
                     const auto condition = lower_expr(lower_expr, guard.condition, steps);
                     GuardReturn lowered{condition, {}};
                     if (guard.pattern) {
-                        lowered.condition = TaggedCondition{condition, fn.expressions.at(guard.condition).type,
-                                                           lower_binding(*guard.pattern), std::nullopt,
-                                                           guard.pattern->case_index, 1 - guard.pattern->case_index};
+                        const auto& type = fn.expressions.at(guard.condition).type;
+                        const auto index = guard.pattern->case_index;
+                        const auto fallback = guard_fallback(tagged_case_count(type, module.variants), index);
+                        lowered.condition = TaggedCondition{condition, type, lower_binding(*guard.pattern),
+                                                           std::nullopt, index, fallback};
                     }
+                    self(self, guard.body, lowered.when_true.body);
                     lowered.when_true.result = lower_expr(lower_expr, guard.value, lowered.when_true.body);
                     if (guard.pattern && guard.pattern->binding) locals.at(*guard.pattern->binding).reset();
                     steps.push_back({std::move(lowered)});

@@ -1,0 +1,13 @@
+// Linux arm64 and x86-64. These operations bypass libc and do not set errno.
+// A read may be short. Zero means EOF. The caller supplies a writable range.
+read*: (fd: i32, address: usize, length: usize) Res<usize>
+// Write the suffix beginning at start. Advance by the returned count.
+write*: (fd: i32, bytes: Slice<u8>, start: usize) Res<usize>
+
+// Open a NUL-terminated path read-only and close-on-exec. Negative means failure.
+open*: (path: Slice<u8>) i32
+close*: (fd: i32) bool
+
+// Anonymous private read/write storage. Return the full mapping once.
+mmap*: (length: usize) Res<usize>
+munmap*: (address: usize, length: usize) bool

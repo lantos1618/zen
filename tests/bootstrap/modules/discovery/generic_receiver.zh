@@ -1,0 +1,4 @@
+Boxed*<T> = { item*: T }
+
+read_boxed* = <T>(box: Ptr<Boxed<T>>) T { box.item }
+via_box* = <T>(self: T) Boxed<T> { value = self; Boxed<T>(item: value) }

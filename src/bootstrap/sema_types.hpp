@@ -10,10 +10,12 @@ namespace zen::sema_detail {
 
 [[nodiscard]] StorageShape storage_shape(const ValueType& type, const CheckedModule& module);
 
+using TraitNames = std::unordered_map<std::string_view, std::size_t>;
 using TypeBindings = std::unordered_map<std::string_view, GenericType>;
 using RecordApplication = std::pair<std::string_view, std::vector<GenericType>>;
 
 struct RecordNames {
+    TraitNames traits;
     std::unordered_map<std::string_view, RecordType> named;
     std::unordered_map<std::string_view, VariantType> variants;
     std::unordered_map<std::string_view, std::size_t> templates;
@@ -61,8 +63,9 @@ struct PointerSyntax { TypeSyntaxId target; bool writable; };
 [[nodiscard]] NativeParameter native_parameter(const Ast& ast, TypeSyntaxId id);
 [[nodiscard]] ValueType resolve_record_field_type(const Ast& ast, TypeSyntaxId id, const RecordNames& records,
                                                   const TypeBindings& bindings);
+enum class TraitPosition { Receiver, Parameter, Result };
 [[nodiscard]] TraitType resolve_trait_type(const Ast& ast, TypeSyntaxId id,
-                                          const RecordNames& records);
+                                           const RecordNames& records, TraitPosition position);
 [[nodiscard]] CheckedFunction check_signature(const Ast& ast, const Function& declaration,
                                               const RecordNames& records, const TypeBindings* types = nullptr);
 

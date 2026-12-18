@@ -1,0 +1,7 @@
+console = { log: (message: Slice<u8>) () }
+ffi.bind(console, js.import("console"))
+
+println* = (message: Slice<u8>) bool {
+    console.log(message);
+    true
+}

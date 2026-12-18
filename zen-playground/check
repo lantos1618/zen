@@ -1,0 +1,76 @@
+#!/bin/sh
+# Exercise a private instance so a running playground is never disturbed.
+set -eu
+site=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+case $(uname -s) in
+    Darwin) zen=${ZEN:-"$site/../build/mac-arm64/zen-native"} ;;
+    *) zen=${ZEN:-"$site/../build/zen-relinked"} ;;
+esac
+case "$zen" in /*) ;; *) zen="$PWD/$zen" ;; esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/zen-check.XXXXXXXX")
+cleanup() {
+    if [ -n "${launcher:-}" ]; then
+        kill "$launcher" 2>/dev/null || :
+        wait "$launcher" 2>/dev/null || :
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+"$site/run" --port 0 >"$work/url" &
+launcher=$!
+seconds=0
+while [ ! -s "$work/url" ]; do
+    kill -0 "$launcher" 2>/dev/null && [ "$seconds" -lt 30 ] || { echo "Playground did not start" >&2; exit 1; }
+    sleep 1
+    seconds=$((seconds + 1))
+done
+read -r url <"$work/url"
+
+fetch() { curl -q --noproxy '*' -sS --max-time 10 "$@"; }
+for module in project app editor worker; do
+    "$zen" -O2 --emit=js --target-os=web --interfaces "$site/src" "$site/src/$module.z" -o "$work/expected"
+    fetch -f "$url/$module.js" -o "$work/served"
+    cmp "$work/expected" "$work/served"
+done
+
+post() {
+    expected=$1 file=$2
+    shift 2
+    code=$(fetch -o "$work/$file" -w '%{http_code}' "$@" "$url/compile")
+    [ "$code" = "$expected" ] || { echo "Expected HTTP $expected, received $code" >&2; cat "$work/$file" >&2; exit 1; }
+}
+json='Content-Type: application/json'
+compile_pair() {
+    # The two requests deliberately use identical paths with different definitions.
+    post 200 "$1" -H "$json" -H "Origin: $url" -d \
+        '{"files":{"main.z":"{answer} = @pkg.local.helper\nmain* = () usize { answer() }","helper.z":"answer* = () usize { '"$1"' }"},"target":"js","opt":2}'
+    grep -Fq "return ${1}n;" "$work/$1"
+}
+compile_pair 137 & first=$!
+compile_pair 241 & second=$!
+failed=0
+wait "$first" || failed=1
+wait "$second" || failed=1
+[ "$failed" = 0 ]
+
+# A guard block can call a namespaced host function before returning its pixel.
+post 200 guard -H "$json" -d \
+    '{"files":{"main.z":"console = { log: (message: Slice<u8>) () }\nffi.bind(console, js.import(\"console\"))\n'\
+'forest = (x: usize, y: usize) bool { x < y }\npixel* = (x: usize, y: usize, frame: usize) usize {\n'\
+'    forest(x, y) ? { console.log(\"hi\"); 0x18132f }\n    0\n}"},"target":"js","opt":2}'
+grep -Fq "invokeJs(env, 'console', 'log'," "$work/guard"
+grep -Fq "return $((0x18132f))n;" "$work/guard"
+
+post 422 delimiter -H "$json" -d '{"files":{"main.z":"ffi.bind(log, js.import(\"console\", \"log\")\n\n// next declaration\nx = () usize { 1 }"},"target":"js","opt":2}'
+grep -Fq 'main.z:41-41: invalid Zen syntax' "$work/delimiter"
+post 422 diagnostic -H "$json" -d '{"files":{"main.z":"main* = () usize { missing }"},"target":"js","opt":2}'
+grep -Fq 'main.z:19-26: unknown name' "$work/diagnostic"
+post 400 invalid -H "$json" -d '{'
+post 400 invalid -H "$json" -d '{"files":{"../main.z":"x"},"target":"js","opt":0}'
+post 403 invalid -H "$json" -H 'Host: example.invalid' -d '{}'
+post 403 invalid -H "$json" -H 'Origin: https://example.invalid' -d '{}'
+post 413 invalid -H "$json" -H 'Content-Length: 131073' -d '{}'
+post 415 invalid -H 'Content-Type: text/plain' -d '{}'
+echo "Playground checks passed"

@@ -1,0 +1,136 @@
+RegistrySource* = {
+    | no_imports = ""
+    | word_separator = "-"
+    | text_ir = "TextIr"
+    | ir_flag = "ir"
+    | choice_open = "\") ? OutputChoice(known: true, output: CompileOutput."
+    | choice_close = "())\n"
+    | variant = " | "
+    | flag_test = "    name.matches(text, \"--emit="
+    | selector_test = "    name.matches(text, \""
+    | space = " "
+    | escaped_newline = "\\n"
+    | constructor_prefix = "start_"
+    | constructor_signature = " = (table: Ptr<SignatureTable>, scope: EmitScope) Emission<"
+    | constructor_body = "> {\n    emission<"
+    | constructor_call = ">(new_"
+    | constructor_end = "(scope, table), table, scope)\n}\n\n"
+    | dispatch_arm = "        | ."
+    | dispatch_call = " => start_"
+    | dispatch_end = "(table, scope).run(table)\n"
+    | lookup_signature = " = (text: Slice<u8>, name: Span) OutputChoice {\n"
+    | unknown_choice = "    OutputChoice(known: false, output: CompileOutput.C())\n}\n\n"
+    | output_type = "CompileOutput* ="
+    | newline = "\n"
+    | imports = "\n{LoweredBody} = @pkg.local.ir\n{Emission, emission, run} = @pkg.local.emission\n\n"
+    | mode_name = "output_mode"
+    | selector_name = "artifact_output"
+    | inventory_open = "backend_inventory = () Slice<u8> { \""
+    | inventory_end = "\" }\n\n"
+    | render_start = "render = (output: CompileOutput, table: Ptr<SignatureTable>, scope: EmitScope) Res<Artifact, CompileError> {\n    output ?\n"
+    | render_end = "}\n"
+}
+
+// The bootstrap streams to stdout. The compiler retains the same bytes as an artifact.
+RegistrySinkTrait*<W> = {
+    write: (out: MutPtr<W>, text: Slice<u8>) bool
+}
+
+RegistryWriter*<W: RegistrySinkTrait> = { sink:: W, names: Slice<u8> }
+registry_writer* = <W: RegistrySinkTrait>(sink: W, names: Slice<u8>) RegistryWriter<W> {
+    RegistryWriter<W>(sink: sink, names: names)
+}
+into_sink* = <W: RegistrySinkTrait>(out: RegistryWriter<W>) W { out.sink }
+
+RegistryByte* = { value*: u8 }
+RegistrySection* = | Types | Flags | Selectors | Inventory | Constructors | Dispatch
+RegistryAscii* = { | newline: u8 = 10 | upper_a: u8 = 65 | upper_z: u8 = 90 | case_bit: u8 = 32 }
+RegistryName* = { begin*: usize, end*: usize }
+
+put = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, byte: u8) bool {
+    value = RegistryByte(value: byte);
+    out.sink.write(record_bytes<RegistryByte>(value))
+}
+
+identifier = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, name: RegistryName) bool {
+    i ::= name.begin;
+    while(i < name.end, {
+        !out.put(out.names[i]) ? false
+        i = i + 1;
+    });
+    true
+}
+
+flag_byte = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, byte: u8, first: bool) bool {
+    (byte < RegistryAscii.upper_a || RegistryAscii.upper_z < byte) ? out.put(byte)
+    (first || out.sink.write(RegistrySource.word_separator)) && out.put(byte | RegistryAscii.case_bit)
+}
+
+matches = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, name: RegistryName, expected: Slice<u8>) bool {
+    (name.end - name.begin != expected.len()) ? false
+    i :: usize = 0;
+    while(i < expected.len(), {
+        (out.names[name.begin + i] != expected[i]) ? false
+        i = i + 1;
+    });
+    true
+}
+
+flag = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, name: RegistryName) bool {
+    out.matches(name, RegistrySource.text_ir) ? out.sink.write(RegistrySource.ir_flag)
+    i ::= name.begin;
+    while(i < name.end, {
+        !out.flag_byte(out.names[i], i == name.begin) ? false
+        i = i + 1;
+    });
+    true
+}
+
+choice = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, name: RegistryName) bool {
+    out.sink.write(RegistrySource.choice_open) && out.identifier(name) && out.sink.write(RegistrySource.choice_close)
+}
+
+render_name = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, name: RegistryName, section: RegistrySection) bool {
+    section ?
+        | .Types => out.sink.write(RegistrySource.variant) && out.identifier(name)
+        | .Flags => out.sink.write(RegistrySource.flag_test) && out.flag(name) && out.choice(name)
+        | .Selectors => out.sink.write(RegistrySource.selector_test) && out.identifier(name) && out.choice(name)
+        | .Inventory => out.identifier(name) && out.sink.write(RegistrySource.space) && out.flag(name) && out.sink.write(RegistrySource.escaped_newline)
+        | .Constructors => out.sink.write(RegistrySource.constructor_prefix) && out.identifier(name) &&
+            out.sink.write(RegistrySource.constructor_signature) && out.identifier(name) &&
+            out.sink.write(RegistrySource.constructor_body) && out.identifier(name) && out.sink.write(RegistrySource.constructor_call) && out.identifier(name) &&
+            out.sink.write(RegistrySource.constructor_end)
+        | .Dispatch => out.sink.write(RegistrySource.dispatch_arm) && out.identifier(name) && out.sink.write(RegistrySource.dispatch_call) &&
+            out.identifier(name) && out.sink.write(RegistrySource.dispatch_end)
+}
+
+each = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, section: RegistrySection) bool {
+    names = out.names;
+    start :: usize = 0;
+    while(start < names.len(), {
+        end ::= start;
+        while(end < names.len() && names[end] != RegistryAscii.newline, { end = end + 1; });
+        (start == end) ? false
+        name = RegistryName(begin: start, end: end);
+        !out.render_name(name, section) ? false
+        start = end + 1;
+    });
+    names.len() != 0
+}
+
+lookup = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, function: Slice<u8>, section: RegistrySection) bool {
+    out.sink.write(function) && out.sink.write(RegistrySource.lookup_signature) && out.each(section) &&
+        out.sink.write(RegistrySource.unknown_choice)
+}
+
+write_registry* = <W: RegistrySinkTrait>(out: MutPtr<RegistryWriter<W>>, imports: Slice<u8>, header: bool) bool {
+    header ? out.sink.write(RegistrySource.output_type) && out.each(RegistrySection.Types()) && out.sink.write(RegistrySource.newline)
+    out.sink.write(imports) &&
+        out.sink.write(RegistrySource.imports) &&
+        out.lookup(RegistrySource.mode_name, RegistrySection.Flags()) &&
+        out.lookup(RegistrySource.selector_name, RegistrySection.Selectors()) &&
+        out.sink.write(RegistrySource.inventory_open) && out.each(RegistrySection.Inventory()) && out.sink.write(RegistrySource.inventory_end) &&
+        out.each(RegistrySection.Constructors()) &&
+        out.sink.write(RegistrySource.render_start) &&
+        out.each(RegistrySection.Dispatch()) && out.sink.write(RegistrySource.render_end)
+}

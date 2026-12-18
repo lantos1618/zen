@@ -1,0 +1,156 @@
+{argument, launch, monotonic_ns, print_text} = @pkg.local.os
+{SystemAllocator, DynVec, dyn_vec, system_allocator} = @pkg.local.mem
+{Index, new_index} = @pkg.local.index
+{save, report} = @pkg.local.samples
+
+Tool = | Clang | Optimized | Zen
+Mode = | Executable | Objects | Run
+Build = { multi: bool, mode: Mode }
+
+tool = (i: usize) Tool {
+    (i == 0) ? Tool.Clang()
+    (i == 1) ? Tool.Optimized()
+    Tool.Zen()
+}
+
+clang_objects = (multi: bool, optimized: bool) Slice<u8> {
+    multi && optimized ? "clang -O2 -c main.c chunk1.c chunk2.c chunk3.c chunk4.c chunk5.c"
+    multi ? "clang -O0 -c main.c chunk1.c chunk2.c chunk3.c chunk4.c chunk5.c"
+    optimized ? "clang -O2 -c main.c"
+    "clang -O0 -c main.c"
+}
+
+clang_executable = (multi: bool, optimized: bool) Slice<u8> {
+    multi && optimized ? "clang -O2 main.c chunk1.c chunk2.c chunk3.c chunk4.c chunk5.c host.o -o program"
+    multi ? "clang -O0 main.c chunk1.c chunk2.c chunk3.c chunk4.c chunk5.c host.o -o program"
+    optimized ? "clang -O2 main.c host.o -o program"
+    "clang -O0 main.c host.o -o program"
+}
+
+clang_command = (config: Build, optimized: bool) Slice<u8> {
+    config.mode ?
+        | .Objects => clang_objects(config.multi, optimized)
+        | .Executable => clang_executable(config.multi, optimized)
+        | .Run => clang_run(optimized)
+}
+
+clang_run = (optimized: bool) Slice<u8> {
+    optimized ? "./clang-o2"
+    "./clang-o0"
+}
+
+command = (config: Build, compiler: Tool, zen: Slice<u8>) Slice<u8> {
+    compiler ?
+        | .Clang => clang_command(config, false)
+        | .Optimized => clang_command(config, true)
+        | .Zen => zen
+}
+
+// Construct the compiler command once outside timing. Directly spawn the
+// selected compiler so a wrapper process never enters the build measurement.
+append = (task: MutPtr<DynVec<SystemAllocator>>, text: Slice<u8>) bool {
+    task.append_range_into(text, 0, text.len())
+}
+
+compile = (task: MutPtr<DynVec<SystemAllocator>>, prefix: Slice<u8>, level: Slice<u8>, args: Slice<u8>) bool {
+    append(task, prefix) && (level.len() == 0 || (append(task, " ") && append(task, level))) && append(task, args)
+}
+
+zen_objects = (task: MutPtr<DynVec<SystemAllocator>>, multi: bool, level: Slice<u8>) bool {
+    !multi ? compile(task, "./previous", level, " --emit=mac-object main.z -o main.o")
+    compile(task, "./previous --batch-with-headers", level,
+        " --emit=mac-object --interfaces . -- main.z main.o - chunk1.z chunk1.o ./chunk1.zh chunk2.z chunk2.o ./chunk2.zh chunk3.z chunk3.o ./chunk3.zh chunk4.z chunk4.o ./chunk4.zh chunk5.z chunk5.o ./chunk5.zh")
+}
+
+zen_executable = (task: MutPtr<DynVec<SystemAllocator>>, multi: bool, level: Slice<u8>) bool {
+    compile(task, "./previous --build-mac", level, " --memory --interfaces . -o program --objects host.o -- main.z") &&
+        (!multi || append(task, " chunk1.z chunk2.z chunk3.z chunk4.z chunk5.z"))
+}
+
+zen_command = (task: MutPtr<DynVec<SystemAllocator>>, config: Build, level: Slice<u8>) bool {
+    config.mode ?
+        | .Run => append(task, "./zen")
+        | .Objects => zen_objects(task, config.multi, level)
+        | .Executable => zen_executable(task, config.multi, level)
+}
+
+// A warm-up build supplies a checked executable for each toolchain.
+keep = (compiler: Tool) bool {
+    compiler ?
+        | .Clang => launch("mv program clang-o0", false)
+        | .Optimized => launch("mv program clang-o2", false)
+        | .Zen => launch("mv program zen", false)
+}
+
+// Apple's linker can vary the UUID. Execute every result and compare its
+// output with the expected bytes after stopping the clock.
+check = (config: Build, compiler: Tool, warmup: bool) bool {
+    config.mode ?
+        | .Objects => cleanup(config.multi)
+        | .Run => launch("cmp child.out expected", false)
+        | .Executable => check_executable(compiler, warmup)
+}
+
+check_executable = (compiler: Tool, warmup: bool) bool {
+    (!launch("./program", true) || !launch("cmp child.out expected", false)) ? false
+    warmup ? launch("codesign --verify --strict program", false) && keep(compiler)
+    launch("rm program", false)
+}
+
+cleanup = (multi: bool) bool {
+    multi ? launch("rm -f main.o chunk1.o chunk2.o chunk3.o chunk4.o chunk5.o chunk1.zh chunk2.zh chunk3.zh chunk4.zh chunk5.zh", false)
+    launch("rm main.o", false)
+}
+
+rounds = (times: MutPtr<Index>, config: Build, runs: usize, zen: Slice<u8>) bool {
+    round :: usize = 0;
+    while(round < runs + 1, {
+        i :: usize = 0;
+        while(i < 3, {
+            slot = (round + i) % 3;
+            compiler = tool(slot);
+            task = command(config, compiler, zen);
+            start = monotonic_ns();
+            !launch(task, true) ? false
+            elapsed = monotonic_ns() - start;
+            !check(config, compiler, round == 0) ? false
+            round != 0 && !save(times, slot, elapsed) ? false
+            i = i + 1;
+        });
+        round = round + 1;
+    });
+    true
+}
+
+measure = (config: Build, runs: usize, level: Slice<u8>) bool {
+    task ::= dyn_vec<SystemAllocator>(system_allocator());
+    times ::= new_index(system_allocator());
+    ok = zen_command(task, config, level) && rounds(times, config, runs, task.slice()) &&
+        report(times, 0, "  Clang -O0") &&
+        report(times, 1, "  Clang -O2") && report(times, 2, "  Zen");
+    task.release();
+    times.release();
+    ok
+}
+
+benchmark* = (argc: usize) bool {
+    (argc != 3 && argc != 4) ? false
+    text = argument(1);
+    (text.len() == 0 || 4 < text.len()) ? false
+    runs :: usize = 0;
+    i :: usize = 0;
+    while(i < text.len(), {
+        digit = text[i].as_usize();
+        (digit < 48 || 57 < digit) ? false
+        runs = runs * 10 + digit - 48;
+        i = i + 1;
+    });
+    (runs == 0) ? false
+    level = argument(2);
+    print_text("Source to executable\n");
+    !measure(Build(multi: argc == 4, mode: Mode.Executable()), runs, level) ? false
+    print_text("Source to objects\n");
+    !measure(Build(multi: argc == 4, mode: Mode.Objects()), runs, level) ? false
+    print_text("Warm launch through exit (including output)\n");
+    measure(Build(multi: argc == 4, mode: Mode.Run()), runs, level)
+}

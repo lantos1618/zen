@@ -1,0 +1,109 @@
+{Project, same, available} = @pkg.local.project
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{append_text} = @pkg.std.io
+{JsonReader, json_reader} = @pkg.std.json
+{argument, write_file, Run, run_job, environment} = @pkg.std.process
+
+Field = { | files: usize = 1 | target: usize = 2 | opt: usize = 4 }
+Compiler = {
+    | executable = "ZEN_PLAY_COMPILER"
+    | emit = "--emit="
+    | os = "--target-os="
+    | seconds: u32 = 4
+    | output_limit: usize = 2097152
+}
+
+output_limit* = () usize { Compiler.output_limit }
+
+select_target = (args: MutPtr<DynVec<SystemAllocator>>, target: Slice<u8>) bool {
+    !argument(args, Compiler.emit, target) ? false
+    same(target, "mac-arm64") ? argument(args, Compiler.os, "macos")
+    same(target, "js") || same(target, "c") || same(target, "ir") ||
+        same(target, "backend-ir") || same(target, "wat") || same(target, "zh") ? argument(args, Compiler.os, "web")
+    false
+}
+
+Scratch = { text:: DynVec<SystemAllocator> }
+Names = { data:: DynVec<SystemAllocator> }
+
+files = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, names: MutPtr<Names>) bool {
+    !self.take('{') ? false
+    main ::= false;
+    count :: usize = 0;
+    while(count < Project.max_files, {
+        !self.string(scratch.text) || !self.take(':') ? false
+        !available(names.data.slice(), scratch.text.slice()) ? false
+        start = names.data.len();
+        length = scratch.text.len();
+        !append_text(names.data, scratch.text.slice()) ? false
+        main = main || same(scratch.text.slice(), Project.main);
+        !self.string(scratch.text) || !write_file(names.data.slice(), start, length, scratch.text.slice()) ? false
+        self.take('}') ? main
+        !self.take(',') ? false
+        count = count + 1;
+    });
+    false
+}
+
+field = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>) usize {
+    !self.string(scratch.text) || !self.take(':') ? 0
+    field_id(scratch.text.slice())
+}
+
+value = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, field: usize, args: MutPtr<DynVec<SystemAllocator>>) bool {
+    field == Field.opt ? self.level(args)
+    field == Field.target ? self.string(scratch.text) && select_target(args, scratch.text.slice())
+    names ::= Names(data: dyn_vec(system_allocator()));
+    ok = self.files(scratch, names);
+    names.data.release();
+    ok
+}
+
+level = (self: MutPtr<JsonReader>, args: MutPtr<DynVec<SystemAllocator>>) bool {
+    self.skip_space();
+    c = self.next();
+    c == '0' ? argument(args, "", "-O0")
+    c == '1' ? argument(args, "", "-O1")
+    c == '2' && argument(args, "", "-O2")
+}
+
+field_id = (key: Slice<u8>) usize {
+    same(key, "files") ? Field.files
+    same(key, "target") ? Field.target
+    same(key, "opt") ? Field.opt
+    0
+}
+
+parse = (json: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, args: MutPtr<DynVec<SystemAllocator>>) bool {
+    !json.take('{') ? false
+    seen :: usize = 0;
+    while(seen != (Field.files | Field.target | Field.opt), {
+        seen != 0 && !json.take(',') ? false
+        field = json.field(scratch);
+        field == 0 || (seen & field) != 0 || !json.value(scratch, field, args) ? false
+        seen = seen | field;
+    });
+    json.take('}') && json.done()
+}
+
+compile = (valid: bool, args: Slice<u8>) Res<Run> {
+    !valid ? Res.None()
+    Res.Some(run_job(args, Compiler.seconds, Compiler.output_limit))
+}
+
+compile_request = (input: JsonReader, allocator: SystemAllocator) Res<Run> {
+    json ::= input;
+    scratch ::= Scratch(text: dyn_vec(allocator));
+    args ::= dyn_vec<SystemAllocator>(allocator);
+    ok = argument(args, "", environment(Compiler.executable)) && parse(json, scratch, args) && argument(args, "", Project.main);
+    scratch.text.release();
+    result = compile(ok, args.slice());
+    args.release();
+    result
+}
+
+request* = (bytes: Slice<u8>, begin: usize, count: usize) Res<Run> {
+    allocator = system_allocator();
+    json_reader(bytes, begin, count) ? .Some(input) => compile_request(input, allocator)
+    Res.None()
+}

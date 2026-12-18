@@ -1,0 +1,46 @@
+HttpStatus* = {
+    // No response yet. Never sent on the wire.
+    | none: usize = 0
+    | ok: usize = 200
+    | bad_request: usize = 400
+    | forbidden: usize = 403
+    | not_found: usize = 404
+    | method_not_allowed: usize = 405
+    | payload_too_large: usize = 413
+    | unsupported_media_type: usize = 415
+    | unprocessable_content: usize = 422
+    | request_header_fields_too_large: usize = 431
+    | internal_server_error: usize = 500
+    | gateway_timeout: usize = 504
+}
+
+// Unknown codes have no known reason phrase.
+http_reason*: (status: usize) Slice<u8>
+
+// Byte offsets into the supplied request. An absent header has begin == 0.
+HttpField* = { begin*: usize, end*: usize }
+
+HttpFieldTrait*<T> = {
+    equals: (self: T, bytes: Slice<u8>, expected: Slice<u8>) bool,
+    number_is: (self: T, bytes: Slice<u8>, expected: usize) bool,
+    media_is: (self: T, bytes: Slice<u8>, expected: Slice<u8>) bool
+}
+
+HttpField.impl(HttpFieldTrait, {
+    equals*: (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool,
+    number_is*: (self: HttpField, bytes: Slice<u8>, expected: usize) bool,
+    // Match the lower-case type/subtype, ignoring parameters.
+    media_is*: (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool
+})
+
+HttpRequest* = {
+    method*: HttpField, path*: HttpField, host*: HttpField, origin*: HttpField,
+    content_type*: HttpField, body*: usize, has_length*: bool, length*: usize,
+}
+
+HttpParse* = | Incomplete | HeaderTooLarge | BadMethod | DuplicateAuthority | Malformed | Complete: HttpRequest
+
+// Parse an HTTP/1.0 or HTTP/1.1 request head with an origin-form target.
+// Complete gives the body offset even when payload bytes have not arrived yet.
+// Only fixed-length framing is supported, with up to nine Content-Length digits.
+parse_http*: (bytes: Slice<u8>, max_header: usize) HttpParse

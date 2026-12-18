@@ -1,0 +1,710 @@
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{SystemAllocator, DynVec, dyn_vec} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+{CompilerTextBuffer, compiler_text_buffer, choose_text} = @pkg.local.compiler_text
+{MachObject} = @pkg.local.emit_macho_object
+{CheckedSignature, SignatureTable} = @pkg.local.signature_table
+{function_symbol} = @pkg.local.link_name
+{Span, StringByte} = @pkg.local.syntax
+{LoweredBody, LiteralBytes, array_bytes} = @pkg.local.ir
+{ExprId} = @pkg.local.operands
+
+// These instructions have fixed registers in the selector. Keep each binary
+// encoding next to its assembly spelling, outside the IR walk.
+FixedOp* =
+    | StoreIndexedByte | AddDestinationOffset | AddSourceOffset | InvertBoolean | ElementCount
+    | CompareIndex | ElementAddress | LoadIndexedByte | CompareTag | SetEqual
+    | SetDifferent | SetBelow | And | Or | Compare
+    | MultiplyHigh | Multiply | Divide | Quotient | Remainder
+    | Return | RestoreStack | PopFrame | PushFrame | SetFrame
+    | ReserveStack | Break
+    | SetLess | SetFloatLess | SignedAdd | SignedSubtract | SignedProductHigh
+    | CheckProduct | SignedDivide | SignedQuotient | CompareNegativeOne | CheckDivision
+    | Negate | NegateSingle | NegateDouble | CheckByte | CheckHalf | CheckWord
+    | AddSingle | SubSingle | MulSingle | DivSingle | CompareSingle
+    | AddDouble | SubDouble | MulDouble | DivDouble | CompareDouble
+
+Encoding = { text: Slice<u8>, bits: usize }
+opcode = (text: Slice<u8>, bits: usize) Encoding { Encoding(text: text, bits: bits) }
+
+encoding = (op: FixedOp) Encoding {
+    op ?
+        | .StoreIndexedByte => opcode("strb w11, [x9, x10]", 0x382a692b)
+        | .AddDestinationOffset => opcode("add x0, x0, x9", 0x8b090000)
+        | .AddSourceOffset => opcode("add x1, x1, x9", 0x8b090021)
+        | .InvertBoolean => opcode("eor w9, w9, #1", 0x52000129)
+        | .ElementCount => opcode("udiv x9, x9, x11", 0x9acb0929)
+        | .CompareIndex => opcode("cmp x10, x9", 0xeb09015f)
+        | .ElementAddress => opcode("madd x12, x10, x11, x12", 0x9b0b314c)
+        | .LoadIndexedByte => opcode("ldrb w9, [x12, x10]", 0x386a6989)
+        | .CompareTag => opcode("cmp w9, w10", 0x6b0a013f)
+        | .SetEqual => opcode("cset w9, eq", 0x1a9f17e9)
+        | .SetDifferent => opcode("cset w9, ne", 0x1a9f07e9)
+        | .SetBelow => opcode("cset w9, lo", 0x1a9f27e9)
+        | .And => opcode("and x9, x9, x10", 0x8a0a0129)
+        | .Or => opcode("orr x9, x9, x10", 0xaa0a0129)
+        | .Compare => opcode("cmp x9, x10", 0xeb0a013f)
+        | .MultiplyHigh => opcode("umulh x11, x9, x10", 0x9bca7d2b)
+        | .Multiply => opcode("mul x9, x9, x10", 0x9b0a7d29)
+        | .Divide => opcode("udiv x9, x9, x10", 0x9aca0929)
+        | .Quotient => opcode("udiv x11, x9, x10", 0x9aca092b)
+        | .Remainder => opcode("msub x9, x11, x10, x9", 0x9b0aa569)
+        | .Return => opcode("ret", 0xd65f03c0)
+        | .RestoreStack => opcode("mov sp, x29", 0x910003bf)
+        | .PopFrame => opcode("ldp x29, x30, [sp], #16", 0xa8c17bfd)
+        | .PushFrame => opcode("stp x29, x30, [sp, #-16]!", 0xa9bf7bfd)
+        | .SetFrame => opcode("mov x29, sp", 0x910003fd)
+        | .ReserveStack => opcode("sub sp, sp, x9", 0xcb2963ff)
+        | .Break => opcode("brk #1", 0xd4200020)
+        | .SetLess => opcode("cset w9, lt", 0x1a9fa7e9)
+        | .SetFloatLess => opcode("cset w9, mi", 0x1a9f57e9)
+        | .SignedAdd => opcode("adds x9, x9, x10", 0xab0a0129)
+        | .SignedSubtract => opcode("subs x9, x9, x10", 0xeb0a0129)
+        | .SignedProductHigh => opcode("smulh x11, x9, x10", 0x9b4a7d2b)
+        | .CheckProduct => opcode("cmp x11, x9, asr #63", 0xeb89fd7f)
+        | .SignedDivide => opcode("sdiv x9, x9, x10", 0x9aca0d29)
+        | .SignedQuotient => opcode("sdiv x11, x9, x10", 0x9aca0d2b)
+        | .CompareNegativeOne => opcode("cmn x10, #1", 0xb100055f)
+        | .CheckDivision => opcode("ccmp xzr, x9, #0, eq", 0xfa4903e0)
+        | .Negate => opcode("negs x9, x9", 0xeb0903e9)
+        | .NegateSingle => opcode("eor w9, w9, #0x80000000", 0x52010129)
+        | .NegateDouble => opcode("eor x9, x9, #0x8000000000000000", 0xd2410129)
+        | .CheckByte => opcode("cmp x9, w9, sxtb", 0xeb29813f)
+        | .CheckHalf => opcode("cmp x9, w9, sxth", 0xeb29a13f)
+        | .CheckWord => opcode("cmp x9, w9, sxtw", 0xeb29c13f)
+        | .AddSingle => opcode("fadd s16, s16, s17", 0x1e312a10)
+        | .SubSingle => opcode("fsub s16, s16, s17", 0x1e313a10)
+        | .MulSingle => opcode("fmul s16, s16, s17", 0x1e310a10)
+        | .DivSingle => opcode("fdiv s16, s16, s17", 0x1e311a10)
+        | .CompareSingle => opcode("fcmp s16, s17", 0x1e312200)
+        | .AddDouble => opcode("fadd d16, d16, d17", 0x1e712a10)
+        | .SubDouble => opcode("fsub d16, d16, d17", 0x1e713a10)
+        | .MulDouble => opcode("fmul d16, d16, d17", 0x1e710a10)
+        | .DivDouble => opcode("fdiv d16, d16, d17", 0x1e711a10)
+        | .CompareDouble => opcode("fcmp d16, d17", 0x1e712200)
+}
+
+ArmText = {
+    | align_function = ".p2align 2\n"
+    | global = ".globl "
+    | definition_end = ":\n"
+    | label = "L"
+    | label_end = ":"
+    | underscore = "_"
+    | comma = ","
+
+    | literal_section = ".section __TEXT,__const\n"
+    | literal_start = ":\n.byte 0"
+    | page_address = "\n.text\nadrp x9, "
+    | page_add = "@PAGE\nadd x9, x9, "
+    | page_offset = "@PAGEOFF\nadd x9, x9, #1"
+
+    | abort_symbol = "_abort"
+    | copy_symbol = "_memcpy"
+    | move_symbol = "_memmove"
+
+    | stack_pointer = "sp"
+    | register = "x"
+
+    | immediate = "#"
+    | immediate_operand = ", #"
+    | wide_offset = ", x15"
+    | shift_operand = ", lsl #"
+    | address_open = ", ["
+    | address_close = "]"
+    | pair_registers = " x10, x11, ["
+
+    | float_move = "fmov "
+    | single = "s"
+    | double = "d"
+    | narrow = "w"
+    | extend_byte = "sxtb "
+    | extend_half = "sxth "
+    | extend_word = "sxtw "
+
+    | call = "bl "
+    | move = "mov "
+    | move_keep = "movk "
+    | add = "add "
+    | test_mask = "tst "
+    | select = "csel "
+    | shift_left = "lsl x9, x9, #"
+    | shift_right = "lsr x10, x9, #"
+
+    | load = "ldr"
+    | store = "str"
+    | load_pair = "ldp"
+    | store_pair = "stp"
+}
+
+Register* = {
+    | sp: usize = 31
+    | fp: usize = 29
+    | address: usize = 12
+}
+Access* = | Load | Store
+SelectCondition = | Equal | Different
+ArithmeticKind = | Add | Subtract
+WordSelect = { dst: usize, yes: usize, no: usize, condition: SelectCondition }
+ArithmeticOperand* = | Immediate: usize | Register: usize
+Branch* = | Always | Equal | Different | Overflow | Carry | Borrow | Zero: usize | Nonzero: usize | False | True
+RuntimeCall* = | Abort | Copy | Move
+SymbolUse = | Call | Definition: bool
+TargetLabel* = {
+    | exit: usize = 0
+    | trap: usize = 1
+}
+
+// Keep each width's register spelling and store instruction together.
+// The corresponding load differs only by bit 22.
+access_encoding = (size: usize) Encoding {
+    (size == 8) ? opcode(" x", 0xf9000000)
+    (size == 1) ? opcode("b w", 0x39000000)
+    (size == 2) ? opcode("h w", 0x79000000)
+    opcode(" w", 0xb9000000)
+}
+
+select_encoding = (condition: SelectCondition) Encoding {
+    condition ?
+        | .Equal => opcode(", eq", 0x9a800000)
+        | .Different => opcode(", ne", 0x9a801000)
+}
+
+arithmetic_encoding = (kind: ArithmeticKind) Encoding {
+    // ADDS and SUBS share the operand layout. Bit 30 selects subtraction.
+    kind ?
+        | .Add => opcode("adds ", 0)
+        | .Subtract => opcode("subs ", 1 << 30)
+}
+
+is_load = (op: Access) bool { op ? | .Load => true | .Store => false }
+
+branch_encoding = (op: Branch) Encoding {
+    op ?
+        | .Always => opcode("b", 0x14000000)
+        | .Equal => opcode("b.eq", 0x54000000)
+        | .Different => opcode("b.ne", 0x54000001)
+        | .Overflow => opcode("b.vs", 0x54000006)
+        | .Carry => opcode("b.cs", 0x54000002)
+        | .Borrow => opcode("b.cc", 0x54000003)
+        | .Zero(reg) => opcode("cbz x", 0xb4000000 + reg)
+        | .Nonzero(reg) => opcode("cbnz x", 0xb5000000 + reg)
+        | .False => opcode("cbz w9,", 0x34000009)
+        | .True => opcode("cbnz w9,", 0x35000009)
+}
+
+// The writer resolves symbol and literal IDs while the selected function's
+// signature table and body are still live. No instruction owns either one.
+FixedInstruction = { op: FixedOp }
+RuntimeSymbol = { call: RuntimeCall }
+LocalJump = { condition: Branch, pc: usize, label: usize }
+LiteralAddress = { id: ExprId, label: usize }
+SignExtend = { reg: usize, width: usize }
+FloatMove = { fp: usize, gp: usize, wide: usize, to_float: usize }
+Registers = { dst: usize, src: usize }
+TestMask = { reg: usize, mask: usize }
+Arithmetic = { dst: usize, lhs: usize, rhs: ArithmeticOperand, kind: ArithmeticKind }
+HalfWord = { reg: usize, value: usize, part: usize }
+Offset = { reg: usize, base: usize, offset: usize }
+MemoryAccess = { op: Access, reg: usize, base: usize, offset: usize, size: usize }
+PairedAccess = { op: Access, base: usize, offset: usize }
+ArmOp =
+    | Fixed: FixedInstruction
+    | Label: usize
+    | Source: usize
+    | Jump: LocalJump
+    | Call: usize
+    | Runtime: RuntimeSymbol
+    | Literal: LiteralAddress
+    | FloatMove: FloatMove
+    | SignExtend: SignExtend
+    | Move: Registers
+    | Test: TestMask
+    | Select: WordSelect
+    | Arithmetic: Arithmetic
+    | Half: HalfWord
+    | Address: Offset
+    | WideAddress: Registers
+    | Access: MemoryAccess
+    | Pair: PairedAccess
+    | ShiftLeft: usize
+    | ShiftRight: usize
+
+// Labels and source markers occupy no words. Literal addresses occupy three.
+// Count in words for branch displacement, independently of the storage layout.
+instruction_width = (op: ArmOp) usize {
+    op ? | .Label(_) => 0 | .Source(_) => 0 | .Literal(_) => 3 | _ => 1
+}
+
+Instruction = { op: ArmOp }
+Word* = { value: usize }
+CodeStatus* = { failed: bool, trap: bool, pc: usize }
+
+arm_code* = (mem: SystemAllocator, id: usize) ArmCode {
+    ArmCode(id: id, instructions: dyn_vec(mem), labels: records<Word>(mem),
+        status: CodeStatus(failed: false, trap: false, pc: 0))
+}
+
+ArmCode* = {
+    id: usize, instructions:: DynVec<SystemAllocator>, labels:: Records<Word>, status:: CodeStatus,
+
+    release = (self: ArmCode) () {
+        self.instructions.release();
+        self.labels.release()
+    },
+
+    failed* = (self: Ptr<ArmCode>) bool { self.status.failed },
+    fail* = (self: MutPtr<ArmCode>) () {
+        self.status.replace(CodeStatus(failed: true, trap: self.status.trap, pc: self.status.pc));
+        ()
+    },
+
+    append = (self: MutPtr<ArmCode>, op: ArmOp) () {
+        item = Instruction(op: op);
+        self.instructions.append(record_bytes<Instruction>(item)) ? .Some(_) => self.fail()
+        self.status.replace(CodeStatus(failed: self.status.failed, trap: self.status.trap, pc: self.status.pc + instruction_width(op)));
+        ()
+    },
+
+    count = (self: Ptr<ArmCode>) usize {
+        sample = Instruction(op: ArmOp.Label(0));
+        self.instructions.len() / record_bytes<Instruction>(sample).len()
+    },
+
+    fixed* = (self: MutPtr<ArmCode>, op: FixedOp) () {
+        self.append(ArmOp.Fixed(FixedInstruction(op: op)))
+    },
+
+    fresh* = (self: MutPtr<ArmCode>) usize {
+        id = self.labels.len();
+        !self.labels.push_mut(Word(value: 0)) ? self.missing()
+        id
+    },
+
+    missing = (self: MutPtr<ArmCode>) usize { self.fail(); 0 },
+
+    source_position* = (self: MutPtr<ArmCode>, offset: usize) () { self.append(ArmOp.Source(offset)) },
+
+    label* = (self: MutPtr<ArmCode>, label: usize) () {
+        // Label positions are one-based so zero still means unbound.
+        !self.labels.set_mut(label, Word(value: self.status.pc + 1)) ? self.fail()
+        self.append(ArmOp.Label(label))
+    },
+
+    jump* = (self: MutPtr<ArmCode>, op: Branch, label: usize) () {
+        self.append(ArmOp.Jump(LocalJump(condition: op, pc: self.status.pc, label: label)))
+    },
+
+    trap* = (self: MutPtr<ArmCode>, op: Branch) () {
+        self.status.replace(CodeStatus(failed: self.status.failed, trap: true, pc: self.status.pc));
+        self.jump(op, TargetLabel.trap)
+    },
+
+    // Function-local traps keep short branches independent of module size.
+    end* = (self: MutPtr<ArmCode>) () {
+        !self.status.trap ? ()
+        self.label(TargetLabel.trap);
+        self.runtime(RuntimeCall.Abort());
+        self.fixed(FixedOp.Break())
+    },
+
+    call* = (self: MutPtr<ArmCode>, index: usize) () { self.append(ArmOp.Call(index)) },
+
+    runtime* = (self: MutPtr<ArmCode>, callee: RuntimeCall) () {
+        self.append(ArmOp.Runtime(RuntimeSymbol(call: callee)))
+    },
+
+    sign_extend* = (self: MutPtr<ArmCode>, reg: usize, width: usize) () {
+        width == 64 ? ()
+        self.append(ArmOp.SignExtend(SignExtend(reg: reg, width: width)))
+    },
+
+    to_float* = (self: MutPtr<ArmCode>, fp: usize, gp: usize, wide: bool) () {
+        self.append(ArmOp.FloatMove(FloatMove(fp: fp, gp: gp, wide: wide.as_usize(), to_float: 1)))
+    },
+
+    from_float* = (self: MutPtr<ArmCode>, gp: usize, fp: usize, wide: bool) () {
+        self.append(ArmOp.FloatMove(FloatMove(fp: fp, gp: gp, wide: wide.as_usize(), to_float: 0)))
+    },
+
+    move_register* = (self: MutPtr<ArmCode>, dst: usize, src: usize) () {
+        (dst == src) ? ()
+        self.append(ArmOp.Move(Registers(dst: dst, src: src)))
+    },
+
+    test_word* = (self: MutPtr<ArmCode>, reg: usize, mask: usize) () {
+        self.append(ArmOp.Test(TestMask(reg: reg, mask: mask)))
+    },
+
+    select_word* = (self: MutPtr<ArmCode>, dst: usize, yes: usize, no: usize, equal: bool) () {
+        condition = equal ? | true => SelectCondition.Equal() | false => SelectCondition.Different();
+        self.append(ArmOp.Select(WordSelect(dst: dst, yes: yes, no: no, condition: condition)))
+    },
+
+    checked_arithmetic* = (self: MutPtr<ArmCode>, dst: usize, lhs: usize, rhs: ArithmeticOperand, subtract: bool) () {
+        kind = subtract ? | true => ArithmeticKind.Subtract() | false => ArithmeticKind.Add();
+        value = Arithmetic(dst: dst, lhs: lhs, rhs: rhs, kind: kind);
+        self.append(ArmOp.Arithmetic(value));
+        condition = subtract ? | true => Branch.Borrow() | false => Branch.Carry();
+        self.trap(condition)
+    },
+
+    constant* = (self: MutPtr<ArmCode>, reg: usize, value: usize) () {
+        part :: usize = 0;
+        remaining ::= value;
+        while(part == 0 || remaining != 0, {
+            self.append(ArmOp.Half(HalfWord(reg: reg, value: remaining % 65536, part: part)));
+            remaining = remaining / 65536;
+            part = part + 1;
+        });
+        ()
+    },
+
+    address* = (self: MutPtr<ArmCode>, reg: usize, base: usize, offset: usize) () {
+        (offset < 4096) ? self.append(ArmOp.Address(Offset(reg: reg, base: base, offset: offset)))
+        self.constant(15, offset);
+        self.append(ArmOp.WideAddress(Registers(dst: reg, src: base)))
+    },
+
+    access* = (self: MutPtr<ArmCode>, op: Access, reg: usize, base: usize, at: usize, size: usize) () {
+        (at % size == 0 && at < 4096 * size) ? self.direct(op, reg, base, at, size)
+        self.address(14, base, at);
+        self.direct(op, reg, 14, 0, size)
+    },
+
+    direct = (self: MutPtr<ArmCode>, op: Access, reg: usize, base: usize, at: usize, size: usize) () {
+        value = MemoryAccess(op: op, reg: reg, base: base, offset: at, size: size);
+        self.append(ArmOp.Access(value))
+    },
+
+    pair* = (self: MutPtr<ArmCode>, op: Access, base: usize, offset: usize) () {
+        self.append(ArmOp.Pair(PairedAccess(op: op, base: base, offset: offset)))
+    },
+
+    left* = (self: MutPtr<ArmCode>, count: usize) () {
+        count == 0 ? ()
+        self.append(ArmOp.ShiftLeft(count))
+    },
+
+    high_bits* = (self: MutPtr<ArmCode>, count: usize) () { self.append(ArmOp.ShiftRight(count)) },
+
+    literal* = (self: MutPtr<ArmCode>, id: ExprId) () {
+        // ADRP and ADD get page relocations. A final ADD skips the leading zero.
+        label = self.fresh();
+        self.append(ArmOp.Literal(LiteralAddress(id: id, label: label)))
+    },
+}
+
+// The frame size is known only after selecting the body. Keep its prologue
+// separate so neither writer has to move instructions or rebase labels.
+FunctionCode* = {
+    header: ArmCode, body: ArmCode,
+    release = (self: FunctionCode) () { self.header.release(); self.body.release() },
+}
+
+function_code* = (header: ArmCode, body: ArmCode) FunctionCode { FunctionCode(header: header, body: body) }
+
+write_assembly* = (writer: MutPtr<CompilerTextBuffer>, code: FunctionCode,
+                   body: Ptr<LoweredBody>, exported: bool) Res<CompileError> {
+    text = writer.take(body.table.mem());
+    label = assembly_symbol(text, body.table, code.body.id, exported);
+    prefix = assembly_instructions(label, code.header, body);
+    result = assembly_instructions(prefix, code.body, body);
+    code.release();
+    writer.save(result)
+}
+
+local_source = (fn: CheckedSignature) bool { !fn.is_header_template() && !fn.is_interface_template() }
+
+write_object_code* = (object: MutPtr<MachObject>, code: FunctionCode,
+                      body: Ptr<LoweredBody>, exported: bool) Res<CompileError> {
+    index = code.body.id;
+    fn = body.table.at(index);
+    size = (code.header.status.pc + code.body.status.pc) * 4;
+    ok = reference_symbol(object, body.table, index, SymbolUse.Definition(exported)) &&
+        object.begin_function(body.source, fn.name, size, local_source(fn)) &&
+        object_instructions(object, code.header, body) && object_instructions(object, code.body, body);
+    code.release();
+    ok ? Res.None()
+    Res.Some(error_at(DiagnosticCode.ObjectEmissionFailed(), body.table.at(index).name))
+}
+
+assembly_symbol = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, index: usize, exported: bool) CompilerTextBuffer {
+    fn = table.at(index);
+    aligned = writer.append_text(ArmText.align_function);
+    prefix = exported ?
+        | true => arm_symbol(aligned.append_text(ArmText.global), table, fn).newline()
+        | false => aligned;
+    arm_symbol(prefix, table, fn).append_text(ArmText.definition_end)
+}
+
+arm_symbol = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, fn: CheckedSignature) CompilerTextBuffer {
+    name = writer.append_text(ArmText.underscore);
+    (fn.native.symbol.end == 0) ? function_symbol(name, table, fn)
+    name.append_span(table.declaration_source(fn), fn.native.symbol.quoted_content())
+}
+
+runtime_name = (callee: RuntimeCall) Slice<u8> {
+    callee ? | .Abort => ArmText.abort_symbol | .Copy => ArmText.copy_symbol | .Move => ArmText.move_symbol
+}
+
+register = (writer: CompilerTextBuffer, reg: usize) CompilerTextBuffer {
+    (reg == Register.sp) ? writer.append_text(ArmText.stack_pointer)
+    writer.append_number(ArmText.register, reg)
+}
+
+branch_text = (writer: CompilerTextBuffer, op: Branch) CompilerTextBuffer {
+    head = writer.append_text(branch_encoding(op).text);
+    op ?
+        | .Zero(reg) => head.append_unsigned(reg).append_text(ArmText.comma)
+        | .Nonzero(reg) => head.append_unsigned(reg).append_text(ArmText.comma)
+        | _ => head
+}
+
+label_name = (writer: CompilerTextBuffer, id: usize, label: usize) CompilerTextBuffer {
+    writer.append_number(ArmText.label, id).append_number(ArmText.underscore, label)
+}
+
+// The assembly writer resolves labels and symbols only after selection.
+assembly_instructions = (writer: CompilerTextBuffer, code: Ptr<ArmCode>, body: Ptr<LoweredBody>) CompilerTextBuffer {
+    code.failed() ? writer.fail()
+    out ::= writer;
+    index :: usize = 0;
+    count = code.count();
+    while(index < count && !out.failed, {
+        instruction = record_at<Instruction>(code.instructions.slice(), index);
+        out = assembly_instruction(out, code.id, body, instruction.op).newline();
+        index = index + 1;
+    });
+    out
+}
+
+extend_text = (width: usize) Slice<u8> {
+    width == 8 ? ArmText.extend_byte
+    width == 16 ? ArmText.extend_half
+    ArmText.extend_word
+}
+
+// FP values live as raw bits in ordinary homes. FMOV bridges the two register banks.
+assembly_float_move = (writer: CompilerTextBuffer, move: FloatMove) CompilerTextBuffer {
+    fp = choose_text(move.wide != 0, ArmText.double, ArmText.single);
+    gp = choose_text(move.wide != 0, ArmText.register, ArmText.narrow);
+    start = writer.append_text(ArmText.float_move);
+    move.to_float != 0 ? start.append_number(fp, move.fp).comma_space().append_number(gp, move.gp)
+    start.append_number(gp, move.gp).comma_space().append_number(fp, move.fp)
+}
+
+float_move_bits = (move: FloatMove) usize {
+    base :: usize = move.wide != 0 ? | true => 0x9e660000 | false => 0x1e260000;
+    move.to_float != 0 ? base | (1 << 16) | (move.gp << 5) | move.fp
+    base | (move.fp << 5) | move.gp
+}
+
+assembly_instruction = (writer: CompilerTextBuffer, id: usize, body: Ptr<LoweredBody>,
+                        op: ArmOp) CompilerTextBuffer {
+    op ?
+        | .Fixed(item) => writer.append_text(encoding(item.op).text)
+        | .Source(_) => writer
+        | .Label(label) => label_name(writer, id, label).append_text(ArmText.label_end)
+        | .Jump(jump) => label_name(branch_text(writer, jump.condition).space(), id, jump.label)
+        | .Call(index) => arm_symbol(writer.append_text(ArmText.call), body.table, body.table.at(index))
+        | .Runtime(target) => writer.append_text(ArmText.call).append_text(runtime_name(target.call))
+        | .Literal(value) => assembly_literal(writer, body, id, value)
+        | .FloatMove(move) => assembly_float_move(writer, move)
+        | .SignExtend(ext) => register(writer.append_text(extend_text(ext.width)), ext.reg)
+            .comma_space().append_number(ArmText.narrow, ext.reg)
+        | .Move(move) => register_pair(writer.append_text(ArmText.move), move.dst, move.src)
+        | .Test(test) => assembly_test(writer, test)
+        | .Select(choice) => assembly_select(writer, choice)
+        | .Arithmetic(value) => assembly_arithmetic(writer, value)
+        | .Half(half) => assembly_half(writer, half)
+        | .Address(addr) => register_pair(writer.append_text(ArmText.add), addr.reg, addr.base)
+            .append_number(ArmText.immediate_operand, addr.offset)
+        | .WideAddress(addr) => register_pair(writer.append_text(ArmText.add), addr.dst, addr.src).append_text(ArmText.wide_offset)
+        | .Access(item) => register(writer.append_choice(is_load(item.op), ArmText.load, ArmText.store)
+            .append_text(access_encoding(item.size).text)
+            .append_unsigned(item.reg).append_text(ArmText.address_open), item.base)
+            .append_number(ArmText.immediate_operand, item.offset).append_text(ArmText.address_close)
+        | .Pair(pair) => register(writer.append_choice(is_load(pair.op), ArmText.load_pair, ArmText.store_pair)
+            .append_text(ArmText.pair_registers), pair.base)
+            .append_number(ArmText.immediate_operand, pair.offset).append_text(ArmText.address_close)
+        | .ShiftLeft(count) => writer.append_number(ArmText.shift_left, count)
+        | .ShiftRight(count) => writer.append_number(ArmText.shift_right, count)
+}
+
+assembly_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                    id: usize, literal: LiteralAddress) CompilerTextBuffer {
+    start = label_name(writer.append_text(ArmText.literal_section), id, literal.label).append_text(ArmText.literal_start);
+    bytes = assembly_bytes(start, body, literal.id);
+    page = label_name(bytes.append_text(ArmText.page_address), id, literal.label);
+    offset = label_name(page.append_text(ArmText.page_add), id, literal.label);
+    offset.append_text(ArmText.page_offset)
+}
+
+assembly_test = (writer: CompilerTextBuffer, test: TestMask) CompilerTextBuffer {
+    head = register(writer.append_text(ArmText.test_mask), test.reg).comma_space();
+    (test.mask == 0) ? register(head, test.reg)
+    head.append_number(ArmText.immediate, test.mask)
+}
+
+assembly_select = (writer: CompilerTextBuffer, choice: WordSelect) CompilerTextBuffer {
+    head = register(writer.append_text(ArmText.select), choice.dst).comma_space();
+    register_pair(head, choice.yes, choice.no).append_text(select_encoding(choice.condition).text)
+}
+
+assembly_half = (writer: CompilerTextBuffer, half: HalfWord) CompilerTextBuffer {
+    op = choose_text(half.part == 0, ArmText.move, ArmText.move_keep);
+    head = register(writer.append_text(op), half.reg).append_number(ArmText.immediate_operand, half.value);
+    (half.part == 0) ? head
+    head.append_number(ArmText.shift_operand, half.part * 16)
+}
+
+assembly_arithmetic = (writer: CompilerTextBuffer, value: Arithmetic) CompilerTextBuffer {
+    op = writer.append_text(arithmetic_encoding(value.kind).text);
+    head = register_pair(op, value.dst, value.lhs);
+    value.rhs ?
+        | .Immediate(n) => head.append_number(ArmText.immediate_operand, n)
+        | .Register(reg) => register(head.comma_space(), reg)
+}
+
+register_pair = (writer: CompilerTextBuffer, first: usize, second: usize) CompilerTextBuffer {
+    register(register(writer, first).comma_space(), second)
+}
+
+// Labels are bound during selection. The binary writer can therefore resolve
+// branches in a single pass and stream every word directly into the object.
+object_instructions = (object: MutPtr<MachObject>, code: Ptr<ArmCode>, body: Ptr<LoweredBody>) bool {
+    code.failed() ? false
+    index :: usize = 0;
+    count = code.count();
+    while(index < count, {
+        instruction = record_at<Instruction>(code.instructions.slice(), index);
+        !encode_instruction(object, code, body, instruction.op) ? false
+        index = index + 1;
+    });
+    true
+}
+
+encode_instruction = (object: MutPtr<MachObject>, code: Ptr<ArmCode>, body: Ptr<LoweredBody>,
+                      op: ArmOp) bool {
+    op ?
+        | .Fixed(item) => object.word(encoding(item.op).bits)
+        | .Source(offset) => !local_source(body.table.at(code.id)) || object.source_position(body.source, offset)
+        | .Label(_) => true
+        | .Jump(jump) => branch_word(object, code, jump)
+        | .Call(index) => reference_symbol(object, body.table, index, SymbolUse.Call()) && object.word(0x94000000)
+        | .Runtime(target) => object.call(runtime_name(target.call)) && object.word(0x94000000)
+        | .Literal(value) => object_literal(object, body, value.id) &&
+            object.word(0x90000009) && object.word(0x91000129) && object.word(0x91000529)
+        | .FloatMove(move) => object.word(float_move_bits(move))
+        | .SignExtend(ext) => object.word(0x93400000 | ((ext.width - 1) << 10) | (ext.reg << 5) | ext.reg)
+        | .Move(move) => object.word(0xaa0003e0 | (move.src << 16) | move.dst)
+        | .Test(test) => object.word(test_bits(test))
+        | .Select(choice) => object.word(select_encoding(choice.condition).bits | (choice.no << 16) |
+            (choice.yes << 5) | choice.dst)
+        | .Arithmetic(add) => object.word(arithmetic_bits(add))
+        | .Half(half) => object.word(half_bits(half))
+        | .Address(addr) => object.word(0x91000000 | (addr.offset << 10) | (addr.base << 5) | addr.reg)
+        | .WideAddress(addr) => object.word(wide_address_bits(addr))
+        | .Access(item) => object.word(access_encoding(item.size).bits | (is_load(item.op).as_usize() << 22) |
+            ((item.offset / item.size) << 10) | (item.base << 5) | item.reg)
+        | .Pair(pair) => object.word(0xa9002c0a | (is_load(pair.op).as_usize() << 22) | ((pair.offset / 8) << 15) | (pair.base << 5))
+        | .ShiftLeft(count) => object.word(0xd3400129 | ((64 - count) << 16) | ((63 - count) << 10))
+        | .ShiftRight(count) => object.word(0xd340fd2a | (count << 16))
+}
+
+// A single set bit is the 64-bit logical immediate 1 rotated right.
+// A plain zero comparison uses the register as its own mask.
+test_bits = (test: TestMask) usize {
+    (test.mask == 0) ? 0xea00001f | (test.reg << 16) | (test.reg << 5)
+    bit :: usize = 0;
+    remaining ::= test.mask;
+    while(1 < remaining, {
+        remaining = remaining / 2;
+        bit = bit + 1;
+    });
+    0xf240001f | (((64 - bit) % 64) << 16) | (test.reg << 5)
+}
+
+arithmetic_bits = (value: Arithmetic) usize {
+    operand = arithmetic_operand(value.rhs);
+    operand | arithmetic_encoding(value.kind).bits | (value.lhs << 5) | value.dst
+}
+
+arithmetic_operand = (rhs: ArithmeticOperand) usize {
+    rhs ?
+        | .Immediate(n) => (0xb1000000 | (n << 10))
+        | .Register(reg) => (0xab000000 | (reg << 16))
+}
+
+half_bits = (half: HalfWord) usize {
+    base :: usize = half.part == 0 ? | true => 0xd2800000 | false => 0xf2800000;
+    base | (half.part << 21) | (half.value << 5) | half.reg
+}
+
+wide_address_bits = (addr: Registers) usize {
+    // SP requires extended-register ADD. Ordinary registers use shifted ADD.
+    op :: usize = addr.src == Register.sp ? | true => 0x8b2f6000 | false => 0x8b0f0000;
+    op | (addr.src << 5) | addr.dst
+}
+
+branch_word = (object: MutPtr<MachObject>, code: Ptr<ArmCode>, jump: LocalJump) bool {
+    !(jump.label < code.labels.len()) ? false
+    target = code.labels.at(jump.label).value;
+    (target == 0) ? false
+    // B has a signed imm26. B.cond and CB[N]Z have a signed imm19.
+    pc = jump.pc;
+    bits = branch_encoding(jump.condition).bits;
+    plain = bits == branch_encoding(Branch.Always()).bits;
+    limit :: usize = plain ? | true => 0x2000000 | false => 0x40000;
+    dest = target - 1;
+    (dest + limit < pc || !(dest < pc + limit)) ? false
+    delta = (dest + limit * 2 - pc) % (limit * 2);
+    plain ? object.word(bits | delta)
+    object.word(bits | (delta << 5))
+}
+
+reference_symbol = (object: MutPtr<MachObject>, table: Ptr<SignatureTable>, index: usize, use: SymbolUse) bool {
+    object.function(index) ? .Some(id) => symbol(object, id, use)
+    name = arm_symbol(compiler_text_buffer(table.mem()), table, table.at(index));
+    failed = name.failed;
+    bytes = name.into_bytes();
+    target = object.intern(index, bytes.slice());
+    bytes.release();
+    failed ? false
+    target ? .Some(id) => symbol(object, id, use)
+    false
+}
+
+symbol = (object: MutPtr<MachObject>, id: usize, use: SymbolUse) bool {
+    use ?
+        | .Call => object.call_symbol(id)
+        | .Definition(exported) => object.bind(id, exported)
+}
+
+assembly_bytes = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    body.expr(id).node ?
+        | .ByteArray(span) => writer.append_if(ArmText.comma, span.begin != span.end)
+            .append_literal(body, array_bytes(span), ArmText.comma)
+        | .StaticBytes(bytes) => writer.append_if(ArmText.comma, bytes.literal.length != 0)
+            .append_literal(body, body.string_bytes(bytes), ArmText.comma)
+        | _ => writer.fail()
+}
+
+object_literal = (object: MutPtr<MachObject>, body: Ptr<LoweredBody>, id: ExprId) bool {
+    !object.begin_literal() ? false
+    body.expr(id).node ?
+        | .ByteArray(span) => write_bytes(object, body, array_bytes(span))
+        | .StaticBytes(bytes) => write_bytes(object, body, body.string_bytes(bytes))
+        | _ => false
+}
+
+write_bytes = (object: MutPtr<MachObject>, body: Ptr<LoweredBody>, bytes: LiteralBytes) bool {
+    index ::= bytes.span.begin;
+    while(index < bytes.span.end, {
+        byte = bytes.read(body, index);
+        (byte.width == 0 || !object.literal_byte(byte.value)) ? false
+        index = index + byte.width;
+    });
+    true
+}

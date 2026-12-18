@@ -1,0 +1,215 @@
+{DynVec, SystemAllocator, dyn_vec} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+{SignatureTable, CheckedSignature, ResultCases} = @pkg.local.signature_table
+{TypeId, TypeCode} = @pkg.local.primitives
+
+// Darwin arm64. Records follow C layout, including homogeneous floating-point aggregates.
+align_up* = (size: usize, alignment: usize) usize {
+    (size + alignment - 1) / alignment * alignment
+}
+
+maximum = (left: usize, right: usize) usize { (left < right) ? | true => right | false => left }
+
+FieldOffset = { bytes: usize }
+Shape* = {
+    size*: usize, alignment*: usize, tag_size*: usize, payload*: usize, first_field*: usize, fp_width*: usize,
+
+    representable* = (self: Shape) bool { self.alignment != 0 },
+    indirect* = (self: Shape) bool { 16 < self.size && self.fp_width == 0 },
+    argument* = (self: Shape) Shape { self.indirect() ? | true => scalar(8) | false => self },
+    registers* = (self: Shape) usize {
+        self.fp_width != 0 ? self.size / self.fp_width
+        (self.size + 7) / 8
+    },
+}
+
+plain = (size: usize, alignment: usize) Shape {
+    Shape(size: size, alignment: alignment, tag_size: 0, payload: 0, first_field: 0, fp_width: 0)
+}
+
+scalar = (width: usize) Shape { plain(width, width) }
+
+// Alignment zero marks a layout too large for an address. A module may
+// declare one without ever materializing a value of that type.
+unrepresentable = () Shape { plain(0, 0) }
+
+append_field = (offset: usize, field: Shape) Shape {
+    !field.representable() ? field
+    remaining = 0xffffffffffffffff - offset;
+    padding = (field.alignment - offset % field.alignment) % field.alignment;
+    (remaining < padding || remaining - padding < field.size) ? unrepresentable()
+    plain(offset + padding + field.size, field.alignment)
+}
+
+tagged = (width: usize, size: usize, alignment: usize) Shape {
+    alignment == 0 ? unrepresentable()
+    boundary = maximum(width, alignment);
+    start = align_up(width, boundary);
+    payload = append_field(start, plain(size, alignment));
+    !payload.representable() ? payload
+    total = append_field(payload.size, plain(0, boundary));
+    Shape(size: total.size, alignment: total.alignment, tag_size: width, payload: start, first_field: 0, fp_width: 0)
+}
+
+result_layout = (shapes: Ptr<Records<Shape>>, table: Ptr<SignatureTable>, cases: ResultCases) Shape {
+    ok = lookup_layout(shapes, table, cases.ok);
+    error = lookup_layout(shapes, table, cases.error);
+    (!ok.representable() || !error.representable()) ? unrepresentable()
+    tagged(1, maximum(ok.size, error.size), maximum(ok.alignment, error.alignment))
+}
+
+LayoutBuilder = { shapes:: Records<Shape>, offsets:: Records<FieldOffset> }
+
+record_layout = (builder: MutPtr<LayoutBuilder>, table: Ptr<SignatureTable>, record: CheckedSignature) bool {
+    variant = record.is_variant();
+    id = record.result_type.index;
+    first = builder.offsets.len();
+    size :: usize = 0;
+    alignment :: usize = 1;
+    fp_width :: usize = 0;
+    slot :: usize = 0;
+    while(slot < record.record.count, {
+        field = lookup_layout(builder.shapes, table, table.field(record.record, slot).type_id);
+        // Nested HFAs flatten into one to four lanes of a single base type.
+        fp_width = slot == 0 || fp_width == field.fp_width ? | true => field.fp_width | false => 0;
+        next = variant ? | true => field | false => append_field(size, field);
+        !next.representable() ? builder.shapes.set_mut(id, next)
+        !variant && !builder.offsets.push_mut(FieldOffset(bytes: next.size - field.size)) ? false
+        alignment = maximum(alignment, next.alignment);
+        size = maximum(size, next.size);
+        slot = slot + 1;
+    });
+    (variant && table.compact_variant_tag(record) < record.constants.count) ? builder.shapes.set_mut(id, tagged(1, size, alignment))
+    variant ? builder.shapes.set_mut(id, tagged(4, size, alignment))
+    total = append_field(size, plain(0, alignment));
+    lane_width :: usize = 4 * fp_width < total.size ? | true => 0 | false => fp_width;
+    builder.shapes.set_mut(id, Shape(size: total.size, alignment: total.alignment, tag_size: 0,
+        payload: 0, first_field: first, fp_width: lane_width))
+}
+
+scalar_layout = (id: TypeId) Shape {
+    width = id.scalar_bits() / 8;
+    !id.is_float() ? scalar(width)
+    Shape(size: width, alignment: width, tag_size: 0, payload: 0, first_field: 0, fp_width: width)
+}
+
+lookup_layout = (shapes: Ptr<Records<Shape>>, table: Ptr<SignatureTable>, id: TypeId) Shape {
+    (id.index < shapes.len()) ? shapes.at(id.index)
+    (id.index == 0 || id.index == TypeCode.unit) ? plain(0, 1)
+    (id.index < TypeCode.slice) ? scalar_layout(id)
+    (id.index == TypeCode.slice) ? plain(16, 8)
+    (id.index < TypeCode.first_arena_type || id.index == TypeCode.optional_address || table.is_record_borrow(id)) ? scalar(8)
+    table.result_cases(id) ? .Some(cases) => result_layout(shapes, table, cases)
+    payload = table.optional_payload_type(id);
+    (payload.index != 0) ? optional_layout(lookup_layout(shapes, table, payload))
+    plain(0, 1)
+}
+
+// Nominal types are built in dependency order. Their offsets follow declaration
+// order within each record, regardless of the order of arguments at a call site.
+Layouts* = {
+    data:: DynVec<SystemAllocator>, offsets: DynVec<SystemAllocator>, all_representable*: bool,
+    shape* = (self: Ptr<Layouts>, id: TypeId) Shape {
+        index = id.index;
+        record_at<Shape>(self.data.slice(), index)
+    },
+    offset* = (self: Ptr<Layouts>, shape: Shape, slot: usize) usize {
+        field_offset(self.offsets.slice(), shape, slot)
+    },
+    empty* = (self: Ptr<Layouts>) bool { self.data.len() == 0 },
+    take_shapes* = (self: MutPtr<Layouts>) DynVec<SystemAllocator> {
+        self.data.replace(self.data.empty_like())
+    },
+    into_offsets* = (self: Layouts) DynVec<SystemAllocator> { self.data.release(); self.offsets },
+    release* = (self: Layouts) () { self.data.release(); self.offsets.release() },
+}
+
+type_layouts* = (table: Ptr<SignatureTable>) Layouts {
+    all_representable ::= true;
+    mem = table.mem();
+    builder ::= LayoutBuilder(shapes: records<Shape>(mem), offsets: records<FieldOffset>(mem));
+    count = table.record_count();
+    while(builder.shapes.len() < TypeCode.first_record, {
+        id = TypeId(index: builder.shapes.len());
+        shape = lookup_layout(builder.shapes, table, id);
+        !builder.shapes.push_mut(shape) ? discard_layouts(builder, mem)
+    });
+    !builder.shapes.fill_to_mut(TypeCode.first_record + count, plain(0, 1)) ? discard_layouts(builder, mem)
+    index :: usize = 0;
+    while(index < count, {
+        record = table.ordered_record(index);
+        !record_layout(builder, table, record) ? discard_layouts(builder, mem)
+        all_representable = all_representable && builder.shapes.at(record.result_type.index).representable();
+        index = index + 1;
+    });
+    limit = TypeCode.first_arena_type + table.type_slot_count();
+    while(builder.shapes.len() < limit, {
+        id = TypeId(index: builder.shapes.len());
+        shape = lookup_layout(builder.shapes, table, id);
+        all_representable = all_representable && shape.representable();
+        !builder.shapes.push_mut(shape) ? discard_layouts(builder, mem)
+    });
+    Layouts(data: builder.shapes.into_storage(), offsets: builder.offsets.into_storage(), all_representable: all_representable)
+}
+
+discard_layouts = (builder: LayoutBuilder, mem: SystemAllocator) Layouts {
+    builder.shapes.release();
+    builder.offsets.release();
+    empty_layouts(mem)
+}
+
+empty_layouts* = (mem: SystemAllocator) Layouts {
+    Layouts(data: dyn_vec(mem), offsets: dyn_vec(mem), all_representable: false)
+}
+
+optional_layout = (payload: Shape) Shape { tagged(1, payload.size, payload.alignment) }
+
+field_offset* = (offsets: Slice<u8>, shape: Shape, slot: usize) usize {
+    record_at<FieldOffset>(offsets, shape.first_field + slot).bytes
+}
+
+variant_tag* = (table: Ptr<SignatureTable>, record: CheckedSignature, tag: usize) usize {
+    present = table.compact_variant_tag(record);
+    (present < record.constants.count) ? (tag == present).as_usize()
+    tag
+}
+
+// Darwin packs scalars and homogeneous float aggregates on the stack.
+// Other records occupy whole words even when the record is only one byte.
+ArgumentsAbi* = {
+    reg*: usize, fp: usize, stack*: usize,
+
+    in_registers* = (self: ArgumentsAbi) bool { self.reg < 8 },
+
+    // Integer and FP arguments have independent register banks and share a stack.
+    take* = (self: MutPtr<ArgumentsAbi>, id: TypeId, shape: Shape, foreign: bool) ArgumentsAbi {
+        arg = shape.argument();
+        // C bindings expand a slice into independent pointer and length
+        // arguments. Only this boundary differs from passing a Zen record.
+        foreign && id.index == TypeCode.slice && self.reg == 7 ? self.split_slice()
+        floating = arg.fp_width != 0;
+        current = floating ? | true => self.fp | false => self.reg;
+        end = current + arg.registers();
+        in_bank = end < 9;
+        next :: usize = in_bank ? | true => end | false => 8;
+        general = floating ? | true => self.reg | false => next;
+        fp = floating ? | true => next | false => self.fp;
+        offset = self.stack;
+        in_bank ? self.advance(general, fp, offset, current, offset)
+        alignment :: usize = floating || id.index < TypeCode.slice ? | true => arg.alignment | false => 8;
+        aligned = align_up(offset, alignment);
+        self.advance(general, fp, aligned + align_up(arg.size, alignment), 8, aligned)
+    },
+
+    split_slice = (self: MutPtr<ArgumentsAbi>) ArgumentsAbi {
+        offset = align_up(self.stack, 8);
+        self.advance(8, self.fp, offset + 8, 7, offset)
+    },
+
+    advance = (self: MutPtr<ArgumentsAbi>, gp: usize, fp: usize, size: usize, reg: usize, offset: usize) ArgumentsAbi {
+        self.replace(ArgumentsAbi(reg: gp, fp: fp, stack: size));
+        ArgumentsAbi(reg: reg, fp: 0, stack: offset)
+    },
+}
+
+first_argument* = () ArgumentsAbi { ArgumentsAbi(reg: 0, fp: 0, stack: 0) }

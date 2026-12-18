@@ -94,14 +94,17 @@ private:
     CheckedStmt check_mutable_let(const LetStmt& local, const ValueType& inferred);
     CheckedStmt check_loop(const LoopStmt& loop, const ValueType& result, ScalarType default_integer);
     void check_return(ExprId value, const ValueType& result);
+    Span slice_origin(ExprId value) const;
 
     void check_through(ExprId root);
     PendingExpr check_expr(const Expr& expr);
     PendingExpr check_name(Span name, NameUse use) const;
+    PendingExpr trait_implementations(Span name) const;
     PendingExpr check_binary(const BinaryExpr& binary, Span span);
     PendingExpr check_tagged_value(TaggedValue value);
     PendingExpr check_try(TryResult attempt, Span span) const;
     PendingExpr check_qualified_call(const QualifiedCall& call, Span span);
+    FunctionId infer_call(std::size_t generic, ArgumentRange arguments, Span use);
     PendingExpr check_function_call(FunctionId target, ArgumentRange arguments, Span span);
     struct ArgumentEffects { bool borrows_local = false; bool propagates = false; };
     ArgumentEffects check_call_arguments(ArgumentRange arguments, const CheckedFunction& callee, Span span);

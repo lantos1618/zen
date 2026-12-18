@@ -232,12 +232,12 @@ The graph grows: start → (ToggleInner) inner open; start → (ToggleOuter) out
 **On screen:**
 
 ```zen
-ByteCounter* = {
-    count = (self: @Self, needle: u8) Res<usize>
+ByteCounter*<Reader> = {
+    count: (reader: Reader, needle: u8) Res<usize>
 }
 ```
 
-> A trait is a struct of signatures. @Self stands for whichever record implements it.
+> A trait lists the methods it requires. Reader names the type that implements ByteCounter.
 
 ```zen
 FileReader = { fd: usize }
@@ -248,11 +248,13 @@ FileReader.impl(ByteCounter, {
 
 > FileReader says it implements ByteCounter, and names the function that does it.
 
-In the *required* signature, `@Self` becomes `FileReader`. It's checked part by part against the *provided* one:
-`count = (self: FileReader, needle: u8) Res<usize>`
+The checker compares the required signature with the implementation.
+
+`count: (reader: FileReader, needle: u8) Res<usize>`
+
 `count_from_file = (self: FileReader, needle: u8) Res<usize>`
 
-> The checker substitutes FileReader for @Self and checks every signature the trait requires.
+> The checker substitutes FileReader for Reader and checks every signature the trait requires.
 >
 > Inside the module, FileReader.count(...) is a plain direct call: no vtable, no lookup.
 
@@ -260,12 +262,11 @@ In the *required* signature, `@Self` becomes `FileReader`. It's checked part by 
 
 | Source | Parsed as | Meaning |
 | --- | --- | --- |
-| `@Self` | `self_type` | runs today: traits |
 | `@meta(value)` | `meta_expression` | reflect on a value |
 | `@meta(name: Type)` | `meta_expression · typed_meta_argument` | reflect on a typed name |
 | `@scope` | `scope_expression` | the enclosing scope |
 
-> The parser already reads reflection and scope access, and @Self works today.
+> The parser already reads reflection and scope access.
 >
 > So what does a meta function look like?
 

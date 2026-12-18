@@ -1,87 +1,75 @@
-{TypeCode, TypeId} = primitives
-{DiagnosticCode, error_at} = diagnostic
-{new_dyn_vec, push_mut} = storage
-{RecordId, CheckedSignature, StorageProperty, compact_tag, is_variant_signature, declaration_error,
- scalar_storage_properties, make_record_layouts, find_record_layout} = signature_table
-{empty_span} = syntax
+{TypeCode, TypeId} = @pkg.local.primitives
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{records} = @pkg.local.storage
+{RecordId, CheckedSignature, StorageProperty, compact_tag, declaration_error, scalar_storage_properties,
+ make_record_layouts, LayoutFlags, NominalType} = @pkg.local.signature_table
+{empty_span} = @pkg.local.syntax
 
-layout_contains = (order: Ptr<Vector<RecordId>>, signature_index: usize) bool {
-    find_record_layout(order, signature_index) ? .Some(_) => true
-    false
-}
-
-LayoutProperty = { | unresolved: u8 = 0x80 }
-
-field_storage_properties = (entries: Ptr<SignatureBuilder>, order: Ptr<Vector<RecordId>>, type_id: TypeId) u8 {
+field_storage_properties = (flags: Ptr<Records<LayoutFlags>>, type_id: TypeId) u8 {
     (type_id.index < TypeCode.first_record) ? scalar_storage_properties(type_id)
-    find_type_layout(entries, order, type_id) ? .Some(layout) => layout.storage_properties
-    LayoutProperty.unresolved
+    flags.get(type_id.index - TypeCode.first_record) ? .Some(layout) => layout.bits
+    StorageProperty.unresolved
 }
 
-find_type_layout = (entries: Ptr<SignatureBuilder>, order: Ptr<Vector<RecordId>>, type_id: TypeId) Res<RecordId> {
-    entries.find_record_type(type_id) ? .Some(record) => find_record_layout(order, record.signature_index)
-    Res.None()
-}
-
-pending_layout = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
-                   order: Ptr<Vector<RecordId>>, record: CheckedSignature, index: usize) u8 {
-    layout_contains(order, index) ? LayoutProperty.unresolved
+pending_layout = (flags: Ptr<Records<LayoutFlags>>, fields: Ptr<Records<CheckedRecordField>>, record: CheckedSignature) u8 {
     properties :: u8 = 0;
     slot :: usize = 0;
     while(slot < record.record.count, {
         type_id = fields.at(record.record.start + slot).type_id;
-        field = field_storage_properties(entries, order, type_id);
-        (field == LayoutProperty.unresolved) ? field
-        properties = properties | field;
+        field = field_storage_properties(flags, type_id);
+        (field == StorageProperty.unresolved) ? field
+        // A nested record is never a direct usize field, even when all its children are.
+        kind = (type_id.index == TypeCode.usize) ? | true => 0 | false => StorageProperty.non_usize_field;
+        properties = properties | field | kind;
         slot = slot + 1;
     });
     properties
 }
 
-add_layout = (order: MutPtr<Vector<RecordId>>, index: usize, properties: u8) bool {
-    order.push_mut(RecordId(signature_index: index, storage_properties: properties)) ? .Some(_) => false
-    true
-}
+// Flags use nominal type order. Emission order still follows dependencies.
+LayoutOrder = {
+    entries:: Records<RecordId>, flags:: Records<LayoutFlags>,
 
-discard_layout_order = (order: Vector<RecordId>, error: CompileError) Res<Vector<RecordId>, CompileError> {
-    order.release();
-    Res.Err(error)
-}
-
-nominal_entry_index = (entries: Ptr<SignatureBuilder>, slot: usize) usize {
-    entries.nominal_at(slot) ? .Some(record) => record.signature_index
-    entries.len()
-}
-
-order_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>) Res<Vector<RecordId>, CompileError> {
-    count = entries.nominal_count();
-    order ::= new_dyn_vec<RecordId>();
-    while(order.len() < count, {
-        before = order.len();
-        slot :: usize = 0;
-        while(slot < count, {
-            index = nominal_entry_index(entries, slot);
-            (index == entries.len()) ? discard_layout_order(order, error_at(DiagnosticCode.InvalidCheckedBody(), empty_span()))
-            record = entries.at(index);
-            properties = pending_layout(entries, fields, order, record, index);
-            ready = properties != LayoutProperty.unresolved;
-            borrowed_or_owned = StorageProperty.owns | StorageProperty.borrows_bytes;
-            variant = is_variant_signature(record);
-            ready && variant && (properties & borrowed_or_owned) != 0 ?
-                discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.UnsupportedVariantPayload(), record.name))
-            flags = properties | variant_storage_flags(fields, record, variant && ready);
-            ready && !add_layout(order, index, flags) ?
-                discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.AllocationFailed(), record.name))
-            slot = slot + 1;
+    build = (self: MutPtr<LayoutOrder>, entries: Ptr<SignatureBuilder>, fields: Ptr<Records<CheckedRecordField>>,
+             collected: Res<CompileError>) Res<CompileError> {
+        collected ? .Some(error) => Res.Some(error)
+        count = entries.nominal_count();
+        !self.flags.fill_to_mut(count, LayoutFlags(bits: StorageProperty.unresolved)) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+        while(self.entries.len() < count, {
+            before = self.entries.len();
+            slot :: usize = 0;
+            while(slot < count, {
+                result = entries.nominal_at(slot) ?
+                    | .Some(record) => self.resolve(entries, fields, slot, record)
+                    | .None => Res.Some(error_at(DiagnosticCode.InvalidCheckedBody(), empty_span()));
+                result ? .Some(error) => Res.Some(error)
+                slot = slot + 1;
+            });
+            (self.entries.len() == before) ? report_recursive_layout(entries, self.flags)
         });
-        (order.len() == before) ? report_recursive_layout(entries, order)
-    });
-    Res.Ok(order)
+        Res.None()
+    },
+
+    resolve = (self: MutPtr<LayoutOrder>, entries: Ptr<SignatureBuilder>, fields: Ptr<Records<CheckedRecordField>>,
+               slot: usize, nominal: NominalType) Res<CompileError> {
+        (self.flags.at(slot).bits != StorageProperty.unresolved) ? Res.None()
+        record = entries.at(nominal.signature_index);
+        properties = pending_layout(self.flags, fields, record);
+        (properties == StorageProperty.unresolved) ? Res.None()
+        variant = record.is_variant();
+        variant && (properties & (StorageProperty.owns | StorageProperty.borrows_bytes)) != 0 ?
+            Res.Some(declaration_error(record.origin, DiagnosticCode.UnsupportedVariantPayload(), record.name))
+        flags = properties | variant_storage_flags(fields, record, variant);
+        (!self.flags.set_mut(slot, LayoutFlags(bits: flags)) || !self.entries.push_mut(RecordId(signature_index: nominal.signature_index))) ?
+            Res.Some(declaration_error(record.origin, DiagnosticCode.AllocationFailed(), record.name))
+        Res.None()
+    },
 }
 
-variant_storage_flags = (fields: Ptr<Vector<CheckedRecordField>>, entry: CheckedSignature, variant: bool) u8 {
+variant_storage_flags = (fields: Ptr<Records<CheckedRecordField>>, entry: CheckedSignature, variant: bool) u8 {
     !variant ? 0
-    count = entry.constants.count;
+    // Payload-free variants have no field slots, even with two cases.
+    count = entry.record.count;
     (count != 2) ? StorageProperty.checks_tag
     first = fields.at(entry.record.start).type_id;
     second = fields.at(entry.record.start + 1).type_id;
@@ -89,21 +77,22 @@ variant_storage_flags = (fields: Ptr<Vector<CheckedRecordField>>, entry: Checked
     StorageProperty.checks_tag
 }
 
-report_recursive_layout = (entries: Ptr<SignatureBuilder>, order: Vector<RecordId>) Res<Vector<RecordId>, CompileError> {
+report_recursive_layout = (entries: Ptr<SignatureBuilder>, flags: Ptr<Records<LayoutFlags>>) Res<CompileError> {
     slot :: usize = 0;
-    while(layout_contains(order, nominal_entry_index(entries, slot)), { slot = slot + 1; });
-    record = entries.at(nominal_entry_index(entries, slot));
-    discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.RecursiveRecordLayout(), record.name))
+    while(flags.at(slot).bits != StorageProperty.unresolved, { slot = slot + 1; });
+    entries.nominal_at(slot) ? .Some(record) => recursive_record(entries.at(record.signature_index))
+    Res.Some(error_at(DiagnosticCode.InvalidCheckedBody(), empty_span()))
 }
 
-build_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Vector<CheckedRecordField>) Res<RecordLayouts, CompileError> {
-    order = order_record_layouts(entries, fields);
-    order ?
-        | .Ok(ordered) => Res.Ok(make_record_layouts(fields, ordered))
-        | .Err(error) => discard_layout_fields(fields, error)
+recursive_record = (record: CheckedSignature) Res<CompileError> {
+    Res.Some(declaration_error(record.origin, DiagnosticCode.RecursiveRecordLayout(), record.name))
 }
 
-discard_layout_fields = (fields: Vector<CheckedRecordField>, error: CompileError) Res<RecordLayouts, CompileError> {
-    fields.release();
-    Res.Err(error)
+build_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Records<CheckedRecordField>,
+                       collected: Res<CompileError>) Res<RecordLayouts, CompileError> {
+    order ::= LayoutOrder(entries: records<RecordId>(entries.mem), flags: records<LayoutFlags>(entries.mem));
+    result = order.build(entries, fields, collected);
+    layouts = make_record_layouts(fields, order.entries, order.flags);
+    result ? .Some(error) => layouts.reject(error)
+    Res.Ok(layouts)
 }

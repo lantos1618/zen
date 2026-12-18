@@ -10,10 +10,6 @@
 namespace zen {
 namespace {
 
-constexpr bool is_identifier_start(char ch) {
-    return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-}
-
 constexpr unsigned linux_arm64_pointer_bits = 64;
 
 constexpr std::array scalar_primitives{
@@ -75,7 +71,12 @@ constexpr std::array builtin_primitives{
     BuiltinPrimitive{BuiltinKind::Function, Builtin::RecordBytes, "record_bytes"},
     BuiltinPrimitive{BuiltinKind::Function, Builtin::ReadRecord, "read_record"},
     BuiltinPrimitive{BuiltinKind::Function, Builtin::RecordAt, "record_at"},
+    BuiltinPrimitive{BuiltinKind::MetaMethod, Builtin::Implementations, "implementations"},
 };
+
+constexpr bool is_identifier_start(char ch) {
+    return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
 
 template <typename Entries, typename Key>
 constexpr bool ordered_ids(const Entries& entries, Key id) {

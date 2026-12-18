@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-/* Return bytes read + 1. A return of 1 means EOF and 0 means failure. */
+/* The byte count is biased by one so an empty read differs from failure. */
+enum { ZEN_READ_FAILED = 0, ZEN_READ_BIAS = 1, ZEN_READ_EOF = ZEN_READ_BIAS };
 size_t zen_host_read_chunk(size_t fd, uint8_t *dst, size_t capacity);
 
 /* Return bytes read + 1 on EOF. Return 0 on failure or after reading a byte beyond capacity. */

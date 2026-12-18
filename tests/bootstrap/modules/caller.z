@@ -1,4 +1,4 @@
-{mask} = masks
+{mask} = @pkg.local.masks
 
 low_four_generic_2 = (value: u8) u8 { mask(value) }
 

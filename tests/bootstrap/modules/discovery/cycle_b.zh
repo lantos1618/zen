@@ -1,2 +1,2 @@
-{CycleA} = alias_a
+{CycleA} = @pkg.local.alias_a
 CycleB* = { value*: CycleA }

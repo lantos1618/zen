@@ -1,0 +1,33 @@
+{target, Module} = @pkg.builtin
+{platform_digest} = crypto_provider()
+
+free: (hash: OwnedPtr<u8>) ()
+ffi.bind(free, c.symbol("stdlib.h", "free"))
+
+crypto_provider = () Module {
+    target.os ?
+        | .MacOS => @pkg.local.sha256_macos
+        | .Linux => @pkg.local.sha256_linux
+        | _ => @pkg.local.sha256_posix
+}
+
+Digest = {
+    address: Res<OwnedPtr<u8>>,
+    release = (self: Digest) () {
+        self.address ? .Some(address) => free(address)
+        ()
+    },
+    bytes = (self: Ptr<Digest>) Slice<u8> { self.address.slice_unchecked(HashSize.sha256) },
+}
+
+sha256 = (out: MutPtr<MachBytes>, bytes: Slice<u8>, offset: usize, length: usize) bool {
+    (bytes.len() < offset || bytes.len() - offset < length || HashSize.max_input < length) ? false
+    platform_digest(bytes, offset, length) ? .Some(address) => append_digest(out, Digest(address: Res.Some(address)))
+    false
+}
+
+append_digest = (out: MutPtr<MachBytes>, hash: Digest) bool {
+    ok = out.write(hash.bytes());
+    hash.release();
+    ok
+}

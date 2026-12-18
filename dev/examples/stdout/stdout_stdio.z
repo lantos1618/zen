@@ -1,0 +1,14 @@
+put: (byte: u8) usize
+ffi.bind(put, c.symbol("stdio.h", "putchar"))
+
+write_byte = (byte: u8) bool { put(byte) == byte.as_usize() }
+
+println* = (message: Slice<u8>) bool {
+    offset :: usize = 0;
+    while(offset < message.len(), {
+        !write_byte(message[offset]) ? false
+        offset = offset + 1;
+    });
+    newline = "\n";
+    write_byte(newline[0])
+}

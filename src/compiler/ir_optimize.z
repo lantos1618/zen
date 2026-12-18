@@ -1,0 +1,171 @@
+{Binary, LocalRef, Shift, ExprId, BindingKey} = @pkg.local.operands
+{TypeCode, TypeId, BinaryOp} = @pkg.local.primitives
+{IrValue, IrBranch, IrSelection, IrTest, binding_key, indexed_body} = @pkg.local.ir
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{empty_span} = @pkg.local.syntax
+{Index, new_index} = @pkg.local.index
+
+// Only substitute values already proven constant. Every checked operation
+// that would trap stays in its original lazy region and executes at runtime.
+Scalar = {
+    known: bool, value: usize,
+
+    optional = (self: Scalar) Res<usize> {
+        self.known ? Res.Some(self.value)
+        Res.None()
+    },
+}
+
+constant = (body: Ptr<VerifiedBody>, id: ExprId) Scalar {
+    body.expr(id).node ?
+        | .Integer(value) => Scalar(known: true, value: value)
+        | _ => Scalar(known: false, value: 0)
+}
+
+propagate = (body: Ptr<VerifiedBody>, local: LocalRef, enabled: bool) Res<usize> {
+    !enabled ? Res.None()
+    (local.writable != 0 || local.initializer.index == 0) ? Res.None()
+    constant(body, local.initializer).optional()
+}
+
+sum = (left: usize, right: usize, limit: usize) Res<usize> {
+    (limit - left < right) ? Res.None()
+    Res.Some(left + right)
+}
+
+difference = (left: usize, right: usize) Res<usize> {
+    (left < right) ? Res.None()
+    Res.Some(left - right)
+}
+
+product = (left: usize, right: usize, limit: usize) Res<usize> {
+    (right != 0 && limit / right < left) ? Res.None()
+    Res.Some(left * right)
+}
+
+quotient = (left: usize, right: usize, remainder: bool) Res<usize> {
+    (right == 0) ? Res.None()
+    remainder ? Res.Some(left % right)
+    Res.Some(left / right)
+}
+
+evaluate = (op: BinaryOp, left: usize, right: usize, limit: usize) Res<usize> {
+    op ?
+        | .Equal => Res.Some((left == right).as_usize())
+        | .NotEqual => Res.Some((left != right).as_usize())
+        | .LessThan => Res.Some((left < right).as_usize())
+        | .BitAnd => Res.Some(left & right)
+        | .BitOr => Res.Some(left | right)
+        | .Add => sum(left, right, limit)
+        | .Subtract => difference(left, right)
+        | .Multiply => product(left, right, limit)
+        | .Divide => quotient(left, right, false)
+        | .Remainder => quotient(left, right, true)
+}
+
+binary = (body: Ptr<VerifiedBody>, op: Binary) Res<usize> {
+    left = constant(body, op.left);
+    !left.known ? Res.None()
+    right = constant(body, op.right);
+    !right.known ? Res.None()
+    body.type_of(op.left).is_signed() ? Res.None()
+    evaluate(op.op, left.value, right.value, body.type_of(op.left).integer_limit())
+}
+
+shifted = (body: Ptr<VerifiedBody>, op: Shift, result: TypeId) Res<usize> {
+    input = constant(body, op.value);
+    !input.known ? Res.None()
+    value ::= input.value;
+    count ::= op.count;
+    while(count != 0, {
+        value = value << 1;
+        count = count - 1;
+    });
+    Res.Some(value & result.integer_limit())
+}
+
+negated = (body: Ptr<VerifiedBody>, operand: ExprId) Res<usize> {
+    value = constant(body, operand);
+    !value.known ? Res.None()
+    Res.Some((value.value == 0).as_usize())
+}
+
+logical = (body: Ptr<VerifiedBody>, op: IrBranch) Res<usize> {
+    left = constant(body, op.condition.value);
+    !left.known ? Res.None()
+    right = constant(body, op.right);
+    !right.known ? Res.None()
+    op.when ?
+        | .True => Res.Some(left.value & right.value)
+        | .False => Res.Some(left.value | right.value)
+}
+
+selection = (body: Ptr<VerifiedBody>, op: IrSelection) Res<usize> {
+    !op.test.is_boolean() ? Res.None()
+    condition = constant(body, op.test.subject.value);
+    !condition.known ? Res.None()
+    yes = constant(body, op.when_true);
+    !yes.known ? Res.None()
+    no = constant(body, op.when_false);
+    !no.known ? Res.None()
+    (condition.value == 0) ? Res.Some(no.value)
+    Res.Some(yes.value)
+}
+
+optimize_value = (body: Ptr<VerifiedBody>, expression: IrValue, options: IrOptions) Res<usize> {
+    (expression.propagates != 0 || !(expression.type_id.index < TypeCode.slice)) ? Res.None()
+    expression.node ?
+        | .Local(local) => propagate(body, local, options.propagate_constants)
+        | _ => fold_scalar(body, expression, options.fold_constants)
+}
+
+fold_scalar = (body: Ptr<VerifiedBody>, expression: Ptr<IrValue>, enabled: bool) Res<usize> {
+    !enabled ? Res.None()
+    expression.node ?
+        | .Widen(value) => constant(body, value).optional()
+        | .Not(value) => negated(body, value)
+        | .Shift(op) => shifted(body, op, expression.type_id)
+        | .Binary(op) => binary(body, op)
+        | .Branch(op) => logical(body, op)
+        | .Select(op) => selection(body, op)
+        | _ => Res.None()
+}
+
+// Verification established topological order. Propagation and folding can
+// share one forward pass. Build the use index only from surviving reads.
+Optimizer = {
+    body:: VerifiedBody,
+    uses:: Index,
+    options: IrOptions,
+
+    run = (self: MutPtr<Optimizer>) Res<CompileError> {
+        index :: usize = 0;
+        count = self.body.expression_count();
+        while(index < count, {
+            expr = self.body.expr(ExprId(index: index + 1));
+            folded = optimize_value(self.body, expr, self.options);
+            !self.record(index, expr, folded) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+            index = index + 1;
+        });
+        !self.uses.sort() ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+        Res.None()
+    },
+
+    record = (self: MutPtr<Optimizer>, index: usize, expr: Ptr<IrValue>, folded: Res<usize>) bool {
+        folded ? .Some(value) => self.body.install_constant(index, value)
+        key = binding_key(expr.node);
+        key == BindingKey.missing || self.uses.add(key, index + 1)
+    },
+
+    reject = (self: Optimizer, error: CompileError) Res<LoweredBody, CompileError> {
+        self.body.release();
+        self.uses.release();
+        Res.Err(error)
+    },
+}
+
+optimize_body = (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError> {
+    optimizer ::= Optimizer(body: body, uses: new_index(table.mem()), options: options);
+    optimizer.run() ? .Some(error) => optimizer.reject(error)
+    Res.Ok(indexed_body(optimizer.body, optimizer.uses, source, table))
+}

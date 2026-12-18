@@ -1,0 +1,144 @@
+{environment, launch, monotonic_ns, print_text} = @pkg.local.os
+{Index, new_index} = @pkg.local.index
+{system_allocator} = @pkg.local.mem
+{save, report} = @pkg.local.samples
+
+// The comparison uses the project's source inventory and an independent
+// single-file reference. Each output format builds its own next compiler.
+Make = {
+    | reference = "make -sj6 reference"
+    | individual = "make -sj6 individual"
+    | prepare = "make -sj6 prepare"
+    | inputs = "make -sj6 -o build/zen inputs"
+    | emit = "make -sj6 emit"
+    | link = "make -sj6 link"
+    | verify = "make -sj6 verify"
+}
+
+Output = | C | Assembly | Object
+Matrix = { | formats: usize = 3 | measures: usize = 4 }
+
+output = (i: usize) Output {
+    (i % Matrix.formats == 0) ? Output.C()
+    (i % Matrix.formats == 1) ? Output.Assembly()
+    Output.Object()
+}
+
+format = (target: Output) Slice<u8> {
+    target ? | .C => "c" | .Assembly => "mac-arm64" | .Object => "mac-object"
+}
+
+driver = (target: Output) Slice<u8> {
+    target ? | .C => "./c" | .Assembly => "./mac-arm64" | .Object => "./mac-object"
+}
+
+promote = (target: Output) bool {
+    target ?
+        | .C => launch("mv build/child c", false)
+        | .Assembly => launch("mv build/child mac-arm64", false)
+        | .Object => launch("mv build/child mac-object", false)
+}
+
+check_child = (target: Output) bool {
+    target ?
+        | .C => launch("cmp build/child c", false)
+        | .Assembly => launch("cmp build/child mac-arm64", false)
+        | .Object => launch("cmp build/child mac-object", false)
+}
+
+emission = (runs: usize, task: Slice<u8>, label: Slice<u8>) bool {
+    times ::= new_index(system_allocator());
+    ok = time_emission(times, runs, task) && report(times, 0, label);
+    times.release();
+    ok
+}
+
+time_emission = (times: MutPtr<Index>, runs: usize, task: Slice<u8>) bool {
+    i :: usize = 0;
+    while(i < runs, {
+        start = monotonic_ns();
+        !launch(task, true) ? false
+        elapsed = monotonic_ns() - start;
+        (!launch(Make.verify, false) || !save(times, 0, elapsed)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+profile_emission = (runs: usize) bool {
+    i :: usize = 0;
+    while(i < Matrix.formats * Matrix.formats, {
+        compiler = output(i);
+        target = output(i / Matrix.formats);
+        print_text(driver(compiler));
+        print_text(" emitting ");
+        (!environment("DRIVER", driver(compiler)) || !environment("FORMAT", format(target)) ||
+            !emission(runs, Make.emit, format(target))) ? false
+        i = i + 1;
+    });
+    true
+}
+
+generation = (times: MutPtr<Index>, target: Output, base: usize, full: bool, seed: bool) bool {
+    !environment("FORMAT", format(target)) ? false
+    !seed && !environment("DRIVER", driver(target)) ? false
+    !launch(Make.prepare, false) ? false
+    start = monotonic_ns();
+    full && !launch(Make.inputs, true) ? false
+    ready = monotonic_ns();
+    !launch(Make.emit, true) ? false
+    emitted = monotonic_ns();
+    !launch(Make.link, true) ? false
+    end = monotonic_ns();
+    launch(Make.verify, false) && (seed || check_child(target)) && promote(target) &&
+        save(times, base, end - start) && save(times, base + 1, ready - start) &&
+        save(times, base + 2, emitted - ready) && save(times, base + 3, end - emitted)
+}
+
+rounds = (times: MutPtr<Index>, runs: usize, full: bool, seed: bool) bool {
+    round :: usize = 0;
+    while(round < runs, {
+        i :: usize = 0;
+        while(i < Matrix.formats, {
+            slot = (round + i) % Matrix.formats;
+            !generation(times, output(slot), slot * Matrix.measures, full, seed) ? false
+            i = i + 1;
+        });
+        round = round + 1;
+    });
+    true
+}
+
+totals = (times: Ptr<Index>, mode: Slice<u8>) bool {
+    i :: usize = 0;
+    while(i < Matrix.formats, {
+        print_text(mode);
+        print_text(" ");
+        base = i * Matrix.measures;
+        (!report(times, base, format(output(i))) || !report(times, base + 1, "  interfaces and host") ||
+            !report(times, base + 2, "  emission") || !report(times, base + 3, "  compile and link")) ? false
+        i = i + 1;
+    });
+    true
+}
+
+mode_name = (full: bool) Slice<u8> {
+    full ? "full"
+    "cached"
+}
+
+compare = (runs: usize, full: bool, seed: bool) bool {
+    times ::= new_index(system_allocator());
+    mode = mode_name(full);
+    ok = environment("MODE", mode) && rounds(times, runs, full, seed) && (seed || totals(times, mode));
+    times.release();
+    ok
+}
+
+compare_builds* = (runs: usize, profile: bool, install: bool) bool {
+    environment("ZEN_COMPARE", "1") && environment("DRIVER", "./previous") &&
+        environment("FORMAT", "c") && launch(Make.reference, true) &&
+        emission(runs, Make.individual, "individual C emission") && emission(runs, Make.emit, "batched C emission") &&
+        compare(1, false, true) && compare(runs, true, false) && compare(runs, false, false) &&
+        (!profile || profile_emission(runs)) && (!install || launch("touch install", false))
+}

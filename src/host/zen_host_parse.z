@@ -1,0 +1,65 @@
+{TargetOs} = @pkg.local.build
+{builtin_import, valid_builtin, module_value, ImportScope, import_scope} = @pkg.local.ast_target
+{Span} = @pkg.local.syntax
+{CstField, CstKind, CstLayout, parent_at, span_at, field_span, after_subtree, child, is_kind} = @pkg.local.cst_snapshot
+
+// A module's root becomes the boundary row. Top-level parents still refer
+// to the catalog root, while all other links stay inside the module.
+CatalogRow* = {
+    kind*: u8, field*: u8, parent*: usize, source*: Span,
+}
+
+catalog_row* = (rows: Slice<u8>, offset: usize, base: usize, name: Span) CatalogRow {
+    (offset == 0) ? CatalogRow(kind: CstKind.interface_boundary, field: 0, parent: 0, source: name)
+    parent = rows.parent_at(offset);
+    owner :: usize = (parent == 0) ? | true => 0 | false => (base + parent) / CstLayout.row_width;
+    span = rows.span_at(offset);
+    CatalogRow(kind: rows[offset], field: rows[offset + CstLayout.row_field_offset], parent: owner,
+        source: Span(begin: name.end + span.begin, end: name.end + span.end))
+}
+
+SourceImport* = {
+    module*: Span, next*: usize, sibling*: bool, invalid*: bool,
+    scope*: usize, first*: usize, declaration*: Span,
+}
+
+PackageName* = { name*: Span, next*: usize }
+
+// A selection cursor stops at the module path. An export cursor skips whole
+// declarations so nested names never enter a package's public namespace.
+next_package_name* = (rows: Slice<u8>, start: usize, selections: bool) Res<PackageName> {
+    row ::= start;
+    while(row < rows.len(), {
+        next = rows.after_subtree(row);
+        selections && !rows.is_kind(row, CstKind.import_name) ? Res.None()
+        selections ? Res.Some(PackageName(name: rows.span_at(row), next: next))
+        name = rows.child(row, CstField.name);
+        rows.is_kind(row, CstKind.declaration) && rows.child(name, CstField.export_marker) != rows.len() ?
+            Res.Some(PackageName(name: rows.field_span(name, CstField.name), next: next))
+        row = next;
+    });
+    Res.None()
+}
+
+// File discovery runs before the catalog exists. Keep the cursor in the
+// snapshot units expected by the host, outside the semantic import pass.
+next_source_import* = (text: Slice<u8>, cst: Slice<u8>, start: usize, os: TargetOs) Res<SourceImport> {
+    row ::= start;
+    while(row < cst.len(), {
+        request = cst.is_kind(row, CstKind.import_declaration);
+        builtin = request && builtin_import(cst, row);
+        builtin && !valid_builtin(text, cst, row) ? Res.Some(import_at(cst, row, cst.len()))
+        request && !builtin ? Res.Some(import_at(cst, row, module_value(text, cst, cst.child(row, CstField.module), os)))
+        row = cst.after_subtree(row);
+    });
+    Res.None()
+}
+
+import_at = (cst: Slice<u8>, row: usize, path: usize) SourceImport {
+    identifier = cst.child(path, CstField.any);
+    valid = cst.is_kind(identifier, CstKind.identifier);
+    scope = valid ? | true => import_scope(cst[path]) | false => ImportScope.declared;
+    name = valid ? | true => identifier | false => row;
+    SourceImport(module: cst.span_at(name), next: cst.after_subtree(row), sibling: valid, invalid: !valid,
+        scope: scope.as_usize(), first: cst.child(row, CstField.name), declaration: cst.span_at(row))
+}

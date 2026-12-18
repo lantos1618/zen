@@ -1,0 +1,1066 @@
+{Artifact} = @pkg.local.artifact
+{BackendTrait, EmitScope, ImportAdapter, Dependencies, reject_adapter} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+{Records, records} = @pkg.local.storage
+{Layouts, Shape, type_layouts} = @pkg.local.apple_abi
+{export_name} = @pkg.local.link_name
+{Span, StringByte} = @pkg.local.syntax
+{TypeCode, TypeId, BinaryOp} = @pkg.local.primitives
+{Decimal, ExprId, Arguments, FieldRef, Tagged, MemoryOp} = @pkg.local.operands
+{IrValue, IrBranch, IrCallPlan, IrCallTarget, IrSelection, LoweredBody, IrFlowId, IrFlowNode, IrGuard,
+ IrLoop, IrTest, IrMatch, IrMatchArm, LiteralBytes, array_bytes} = @pkg.local.ir
+{compiler_text_buffer, CompilerTextBuffer, choose_text} = @pkg.local.compiler_text
+{CheckedSignature, SignatureTable} = @pkg.local.signature_table
+
+WatHelper = {
+    | checked_add: usize = 1
+    | checked_sub: usize = 2
+    | checked_mul: usize = 4
+    | byte_read: usize = 8
+    | view: usize = 16
+    | store_byte: usize = 32
+    | copy_bytes: usize = 64
+    | alloc: usize = 128
+    | put: usize = 256
+    | box: usize = 512
+    | clone: usize = 1024
+    | replace: usize = 2048
+    | record_at: usize = 4096
+    | signed_range: usize = 8192
+    | signed_add: usize = 16384
+    | signed_sub: usize = 32768
+    | signed_mul: usize = 65536
+    | unsigned_range: usize = 131072
+}
+
+// Internal helper dependencies are resolved once per module.
+uses_arena = (flags: usize) bool {
+    (flags & (WatHelper.alloc | WatHelper.box | WatHelper.clone | WatHelper.replace)) != 0
+}
+
+write_wat_runtime = (writer: CompilerTextBuffer, flags: usize) CompilerTextBuffer {
+    addressing = WatHelper.byte_read | WatHelper.view | WatHelper.store_byte | WatHelper.copy_bytes | WatHelper.record_at;
+    writer.uses(flags).append_text("  (memory (export \"zen.memory\") 2)\n")
+        .append_helper(WatHelper.unsigned_range, "  (func $unsigned_range (param $n i64) (param $max i64) (result i64)\n    (if (i64.gt_u (local.get $n) (local.get $max)) (then unreachable))\n    (local.get $n))\n")
+        .append_helper(WatHelper.signed_range, "  (func $signed_range (param $n i64) (param $max i64) (result i64)\n    (if (i64.gt_s (local.get $n) (local.get $max)) (then unreachable))\n    (if (i64.lt_s (local.get $n) (i64.xor (local.get $max) (i64.const -1))) (then unreachable))\n    (local.get $n))\n")
+        .append_helper(WatHelper.signed_add, "  (func $signed_add (param $a i64) (param $b i64) (result i64)\n    (local $n i64)\n    (local.set $n (i64.add (local.get $a) (local.get $b)))\n    (if (i64.lt_s (i64.and (i64.xor (local.get $a) (local.get $n)) (i64.xor (local.get $b) (local.get $n))) (i64.const 0)) (then unreachable))\n    (local.get $n))\n")
+        .append_helper(WatHelper.signed_sub, "  (func $signed_sub (param $a i64) (param $b i64) (result i64)\n    (local $n i64)\n    (local.set $n (i64.sub (local.get $a) (local.get $b)))\n    (if (i64.lt_s (i64.and (i64.xor (local.get $a) (local.get $b)) (i64.xor (local.get $a) (local.get $n))) (i64.const 0)) (then unreachable))\n    (local.get $n))\n")
+        .append_helper(WatHelper.signed_mul, "  (func $signed_mul (param $a i64) (param $b i64) (result i64)\n    (local $n i64)\n    (local.set $n (i64.mul (local.get $a) (local.get $b)))\n    (if (i64.ne (local.get $b) (i64.const 0))\n      (then (if (i64.ne (local.get $a) (i64.div_s (local.get $n) (local.get $b))) (then unreachable))))\n    (local.get $n))\n")
+        .append_helper(WatHelper.checked_add, "  (func $checked_add (param $a i64) (param $b i64) (param $max i64) (result i64)\n    (if (i64.gt_u (local.get $b) (i64.sub (local.get $max) (local.get $a))) (then unreachable))\n    (i64.add (local.get $a) (local.get $b)))\n")
+        .append_helper(WatHelper.checked_sub, "  (func $checked_sub (param $a i64) (param $b i64) (result i64)\n    (if (i64.lt_u (local.get $a) (local.get $b)) (then unreachable))\n    (i64.sub (local.get $a) (local.get $b)))\n")
+        .append_helper(WatHelper.checked_mul, "  (func $checked_mul (param $a i64) (param $b i64) (param $max i64) (result i64)\n    (if (i64.ne (local.get $b) (i64.const 0))\n      (then (if (i64.gt_u (local.get $a) (i64.div_u (local.get $max) (local.get $b))) (then unreachable))))\n    (i64.mul (local.get $a) (local.get $b)))\n")
+        .append_helper(addressing, "  (func $address (param $base i64) (param $offset i64) (result i32)\n    (if (i64.gt_u (local.get $base) (i64.const 4294967295)) (then unreachable))\n    (if (i64.gt_u (local.get $offset) (i64.sub (i64.const 4294967295) (local.get $base))) (then unreachable))\n    (i32.wrap_i64 (i64.add (local.get $base) (local.get $offset))))\n")
+        .append_helper(WatHelper.byte_read, "  (func $byte_at (param $slice i64) (param $offset i64) (result i64)\n    (if (i64.ge_u (local.get $offset) (i64.shr_u (local.get $slice) (i64.const 32))) (then unreachable))\n    (i64.load8_u (call $address (i64.and (local.get $slice) (i64.const 4294967295)) (local.get $offset))))\n")
+        .append_helper(WatHelper.view, "  (func $view (param $base i64) (param $len i64) (result i64)\n    (drop (call $address (local.get $base) (i64.const 0)))\n    (drop (call $address (local.get $len) (i64.const 0)))\n    (i64.or (local.get $base) (i64.shl (local.get $len) (i64.const 32))))\n")
+        .append_helper(WatHelper.store_byte, "  (func $store_byte (param $base i64) (param $offset i64) (param $byte i64) (result i64)\n    (i64.store8 (call $address (local.get $base) (local.get $offset)) (local.get $byte))\n    (local.get $base))\n")
+        .append_helper(WatHelper.copy_bytes, "  (func $copy_bytes (param $base i64) (param $offset i64) (param $src i64) (param $begin i64) (param $count i64) (result i64)\n    (if (i64.ne (local.get $count) (i64.const 0)) (then\n      (memory.copy (call $address (local.get $base) (local.get $offset))\n        (call $address (i64.and (local.get $src) (i64.const 4294967295)) (local.get $begin))\n        (call $address (local.get $count) (i64.const 0)))))\n    (local.get $base))\n")
+        .append_if("  ;; Page zero belongs to the host. The second page holds transient values.\n  (global $top (mut i32) (i32.const 65536))\n  (func $alloc (param $size i32) (result i64)\n    (local $base i32)\n    (local.set $base (global.get $top))\n    (if (i32.gt_u (local.get $size) (i32.sub (i32.const 131072) (local.get $base))) (then unreachable))\n    (global.set $top (i32.add (local.get $base) (local.get $size)))\n    (i64.extend_i32_u (local.get $base)))\n", uses_arena(flags))
+        .append_helper(WatHelper.put | WatHelper.box, "  (func $put (param $base i64) (param $offset i32) (param $value i64) (param $size i32) (result i64)\n    (local.set $offset (i32.add (i32.wrap_i64 (local.get $base)) (local.get $offset)))\n    (if (local.get $size)\n      (then (memory.copy (local.get $offset) (i32.wrap_i64 (local.get $value)) (local.get $size)))\n      (else (i64.store (local.get $offset) (local.get $value))))\n    (local.get $base))\n")
+        .append_helper(WatHelper.box, "  (func $box (param $value i64) (result i64)\n    (call $put (call $alloc (i32.const 8)) (i32.const 0) (local.get $value) (i32.const 0)))\n")
+        .append_helper(WatHelper.clone | WatHelper.replace, "  (func $clone (param $src i64) (param $size i32) (result i64)\n    (local $dst i64)\n    (local.set $dst (call $alloc (local.get $size)))\n    (memory.copy (i32.wrap_i64 (local.get $dst)) (i32.wrap_i64 (local.get $src)) (local.get $size))\n    (local.get $dst))\n")
+        .append_helper(WatHelper.replace, "  (func $replace (param $value i64) (param $place i64) (param $size i32) (result i64)\n    (call $clone (local.get $place) (local.get $size))\n    (memory.copy (i32.wrap_i64 (local.get $place)) (i32.wrap_i64 (local.get $value)) (local.get $size)))\n")
+        .append_helper(WatHelper.record_at, "  (func $record_address (param $slice i64) (param $index i64) (param $size i32) (result i64)\n    (local $width i64)\n    (local.set $width (i64.extend_i32_u (local.get $size)))\n    (if (i64.ge_u (local.get $index) (i64.div_u (i64.shr_u (local.get $slice) (i64.const 32)) (local.get $width))) (then unreachable))\n    (local.set $slice (i64.extend_i32_u (call $address (i64.and (local.get $slice) (i64.const 4294967295))\n      (i64.mul (local.get $index) (local.get $width)))))\n    (if (i64.gt_u (i64.add (local.get $slice) (local.get $width)) (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16))) (then unreachable))\n    (local.get $slice))\n")
+}
+
+binary_prefix = (writer: CompilerTextBuffer, op: BinaryOp, id: TypeId) CompilerTextBuffer {
+    id.is_float() ? float_prefix(writer, id).append_text(float_op(op))
+    signed = id.is_signed();
+    boolean = id.index == TypeCode.bool;
+    op ?
+        | .Add => writer.uses(choose_flag(signed, WatHelper.signed_add, WatHelper.checked_add))
+            .append_text(choose_text(signed, "(call $signed_add", "(call $checked_add"))
+        | .Subtract => writer.uses(choose_flag(signed, WatHelper.signed_sub, WatHelper.checked_sub))
+            .append_text(choose_text(signed, WatText.signed_sub_call, "(call $checked_sub"))
+        | .Multiply => writer.uses(choose_flag(signed, WatHelper.signed_mul, WatHelper.checked_mul))
+            .append_text(choose_text(signed, "(call $signed_mul", "(call $checked_mul"))
+        | .Divide => writer.append_text(choose_text(signed, "(i64.div_s", "(i64.div_u"))
+        | .Remainder => writer.append_text(choose_text(signed, "(i64.rem_s", "(i64.rem_u"))
+        | .BitAnd => writer.append_text("(i64.and")
+        | .BitOr => writer.append_text("(i64.or")
+        | .Equal => writer.append_text(choose_text(boolean, "(i32.eq", "(i64.eq"))
+        | .NotEqual => writer.append_text(choose_text(boolean, "(i32.ne", "(i64.ne"))
+        | .LessThan => writer.append_text(choose_text(signed, "(i64.lt_s", choose_text(boolean, "(i32.lt_u", "(i64.lt_u")))
+}
+
+float_op = (op: BinaryOp) Slice<u8> {
+    op ?
+        | .Add => "add"
+        | .Subtract => "sub"
+        | .Multiply => "mul"
+        | .Divide => "div"
+        | .Equal => "eq"
+        | .NotEqual => "ne"
+        | _ => "lt"
+}
+
+wasm_memory_op = (writer: CompilerTextBuffer, op: MemoryOp) CompilerTextBuffer {
+    op ?
+        | .View => writer.uses(WatHelper.view).append_text("(call $view")
+        | .StoreByte => writer.uses(WatHelper.store_byte).append_text("(call $store_byte")
+        | .Copy => writer.uses(WatHelper.copy_bytes).append_text("(call $copy_bytes")
+}
+
+field_load = (id: TypeId) Slice<u8> {
+    (id.index == TypeCode.i8) ? "(i64.load8_s offset="
+    (id.index == TypeCode.i16) ? "(i64.load16_s offset="
+    (id.index == TypeCode.i32) ? "(i64.load32_s offset="
+    "(i64.load offset="
+}
+
+WatText = {
+    | close = ")"
+    | close_space = ") "
+    | close_pair = "))"
+    | close_triple = ")))"
+    | close_line = ")\n"
+    | close_pair_line = "))\n"
+    | operation_start = "\n    "
+
+    | module_open = "(module\n"
+    | import_open = "  (import \"env\" \""
+    | imported_body = "\" (func $body"
+    | body_open = "  (func $body"
+    | wrapper_open = "  (func $f"
+    | export_open = " (export \""
+    | export_close = "\")"
+    | reset_arena = "\n    (global.set $top (i32.const 65536))"
+    | call_entry = "\n    (call $body"
+
+    | named_parameter = " (param $p"
+    | parameter = " (param"
+    | result = " (result"
+    | pass_parameter = " (local.get $p"
+    | get_parameter = "(local.get $p"
+    | temporary = " (local $tmp i64)"
+    | declare_local = "\n    (local $l"
+    | get_local = "(local.get $l"
+    | set_binding = "(local.set $l"
+
+    | f32 = "(f32."
+    | f64 = "(f64."
+    | f32_type = " f32"
+    | f64_type = " f64"
+    | literal_f32 = "(f32.reinterpret_i32 (i32.const "
+    | literal_f64 = "(f64.reinterpret_i64 (i64.const "
+    | unpack_f32 = "(f32.reinterpret_i32 (i32.wrap_i64 "
+    | unpack_f64 = "(f64.reinterpret_i64 "
+    | pack_f32 = "(i64.extend_i32_u (i32.reinterpret_f32 "
+    | pack_f64 = "(i64.reinterpret_f64 "
+    | empty = ""
+    | negate = "neg "
+    | signed_range_call = "(call $signed_range "
+    | unsigned_range_call = "(call $unsigned_range "
+    | signed_sub_call = "(call $signed_sub"
+
+    | i32_type = " i32"
+    | i64_type = " i64"
+    | i32_const = "(i32.const "
+    | i64_const = "(i64.const "
+    | i32_argument = " (i32.const "
+    | i64_argument = " (i64.const "
+    | zero = "(i64.const 0)"
+
+    | word_mask = " (i64.const 65535))"
+    | tag_mask = " (i64.const 4294967295))"
+    | high_half = " (i64.const 32))"
+
+    | clone_call = "(call $clone "
+    | byte_at_call = "(call $byte_at"
+    | box_call = "(call $box "
+    | body_call = "(call $body"
+
+    | encode_call = "(call $encode"
+    | decode_call = "(call $decode"
+    | encode_function = "  (func $encode"
+    | decode_function = "  (func $decode"
+    | codec_parameter = " (param $src i64)"
+    | index_parameter = " (param $index i64)"
+    | codec_locals = " (result i64) (local $dst i64)\n"
+    | tag_local = "    (local $tag i32)\n"
+    | load_tag = "    (local.set $tag (i32.load offset="
+    | check_tag = " (i32.wrap_i64 (local.get $src))))\n    (if (i32.ge_u (local.get $tag) (i32.const "
+    | trap_tag = ")) (then unreachable))\n"
+    | active_case = "    (if (i32.eq (local.get $tag) (i32.const "
+    | copy_case = ")) (then\n"
+    | source_box = "    (local.set $src (call $box (local.get $src)))\n"
+    | read_source = "    (local.set $src (call $record_address (local.get $src) (local.get $index) (i32.const "
+    | dest_alloc = "    (local.set $dst "
+    | dest_clear = "    (memory.fill (i32.wrap_i64 (local.get $dst)) (i32.const 0) (i32.const "
+    | dest_view = "    (call $view (local.get $dst) (i64.const "
+    | dest_value = "    (local.get $dst))\n"
+    | dest_packed = "    (i64.load (i32.wrap_i64 (local.get $dst))))\n"
+    | copy_offset = "    (memory.copy (i32.add (i32.wrap_i64 (local.get $dst)) (i32.const "
+    | source_offset = " (i32.add (i32.wrap_i64 (local.get $src)) (i32.const "
+
+    | put_call = "(call $put "
+    | allocate_bytes = "(call $alloc (i32.const "
+    | view_value = "(call $view "
+    | clone_record = "(call $clone (call $record_address"
+    | replace_call = "(call $replace "
+
+    | add_offset = "(i64.add (i64.const "
+    | address_cast = " (i32.wrap_i64 "
+    | extract_field = "(i64.and (i64.shr_u "
+    | extend_bool = "(i64.extend_i32_u "
+    | unpack_bool = "(i32.wrap_i64 "
+    | mask = "(i64.and "
+    | pack = "(i64.or "
+    | shift = "(i64.shl "
+    | shift_right = "(i64.shr_u "
+
+    | is_zero = "(i32.eqz "
+
+    | guard_open = "(if "
+    | then_open = " (then "
+    | else_open = " (else "
+    | if_result = "(if (result"
+    | if_bool = "(if (result i32) "
+    | else_false = " (else (i32.const 0)))"
+    | then_true = " (then (i32.const 1))"
+
+    | loop_open = "(block $break (loop $next (br_if $break (i32.eqz "
+    | loop_next = " (br $next)))"
+    | return_unit = "(return)"
+    | return_value = "(return "
+    | drop_value = "(drop "
+    | unreachable = "\n    (unreachable)"
+
+    | test_local = "\n    (if (i64.ne (local.get $l"
+    | nonzero = ") (i64.const 0))"
+    | save_optional = "(if (i64.ne (local.tee $tmp "
+    | bind_payload = ") (i64.const 0)) (then (local.set $l"
+    | load_payload = " (i64.load (i32.wrap_i64 (local.get $tmp)))) "
+
+    | declare_match = "\n    (local $match"
+    | set_match = "(local.set $match"
+    | get_match = "(local.get $match"
+    | no_match = "(i32.const 0)"
+    | either_tag = "(i32.or "
+    | compare_tag = "(i64.eq (i64.and "
+
+    | save_operand = "(block (result i64) (local.set $tmp "
+    | propagate_error = ") (if (i32.wrap_i64 (local.get $tmp)) (then (return (local.get $tmp)))) "
+    | unpack_result = "(i64.shr_u (local.get $tmp) (i64.const 32)))"
+
+    | store_at_offset = " (i32.store8 offset="
+    | store_byte_value = " (i32.wrap_i64 (local.get $tmp)) (i32.const "
+    | view_literal = " (call $view (local.get $tmp) (i64.const "
+}
+
+wasm_value = (type_id: usize) bool {
+    (type_id != 0 && type_id < TypeCode.first_arena_type) || type_id == TypeCode.optional_address
+}
+
+SupportedLayout = { | bits_per_field: usize = 16 | max_fields: usize = 4
+                    | word_bytes: usize = 8 | arena_bytes: usize = 65536 }
+
+packed_field = (type_id: usize) bool {
+    type_id == TypeCode.bool || type_id == TypeCode.byte || type_id == TypeCode.word
+}
+
+supports_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
+    // All primitive and built-in optional types have a WAT representation.
+    (type_id.index != 0 && type_id.index < TypeCode.first_record) ? true
+    signatures.result_cases(type_id) ? .Some(cases) =>
+        record_size(signatures, cases.ok) != 0 && record_size(signatures, cases.error) != 0
+    signatures.is_record_borrow(type_id) ? record_size(signatures, signatures.record_value_type(type_id)) != 0
+    signatures.record_for(type_id) ? .Some(record) => stored_size(signatures, record) != 0
+    false
+}
+
+// Flat words already use the native byte representation.
+flat_byte_size = (table: Ptr<SignatureTable>, id: TypeId) usize {
+    table.record_for(id) ? .Some(record) => table.flat_usize_count(record) * SupportedLayout.word_bytes
+    0
+}
+
+// Wide records store nested records inline. A prefix gives a field offset or the full copy size.
+record_size = (table: Ptr<SignatureTable>, id: TypeId) usize {
+    table.record_for(id) ? .Some(record) => prefix_size(table, record, record.record.count)
+    0
+}
+
+prefix_size = (table: Ptr<SignatureTable>, record: CheckedSignature, count: usize) usize {
+    (record.is_variant() || packed_record(table, record)) ? 0
+    (SupportedLayout.arena_bytes / SupportedLayout.word_bytes < count) ? 0
+    table.flat_usize_count(record) != 0 ? count * SupportedLayout.word_bytes
+    size :: usize = 0;
+    index :: usize = 0;
+    while(index < count, {
+        id = table.field(record.record, index).type_id;
+        width = field_size(table, id);
+        (width == 0 || SupportedLayout.arena_bytes < size + width) ? 0
+        size = size + width;
+        index = index + 1;
+    });
+    size
+}
+
+// A mixed record gives each scalar one machine word. A packed child still
+// occupies one slot, and a child represented in memory is copied inline.
+field_size = (table: Ptr<SignatureTable>, id: TypeId) usize {
+    (id.index < TypeCode.slice || id.index == TypeCode.optional_address ||
+        id.index == TypeCode.owned_address) ? SupportedLayout.word_bytes
+    table.record_for(id) ? .Some(record) => stored_size(table, record)
+    0
+}
+
+stored_size = (table: Ptr<SignatureTable>, record: CheckedSignature) usize {
+    packed_record(table, record) ? SupportedLayout.word_bytes
+    prefix_size(table, record, record.record.count)
+}
+
+// A variant has one payload at a time. Tag-only cases have no field to check.
+packed_record = (table: Ptr<SignatureTable>, record: CheckedSignature) bool {
+    variant = record.is_variant();
+    (!variant && SupportedLayout.max_fields < record.record.count) ? false
+    index :: usize = 0;
+    while(index < record.record.count, {
+        id = table.field(record.record, index).type_id.index;
+        !(variant && id == 0) && !packed_field(id) ? false
+        index = index + 1;
+    });
+    true
+}
+
+host_result = (type_id: usize) bool {
+    type_id < TypeCode.slice || type_id == TypeCode.optional_address || type_id == TypeCode.unit
+}
+
+write_type = (writer: CompilerTextBuffer, type_id: usize) CompilerTextBuffer {
+    (type_id == TypeCode.f32) ? writer.append_text(WatText.f32_type)
+    (type_id == TypeCode.f64) ? writer.append_text(WatText.f64_type)
+    writer.append_choice(type_id == TypeCode.bool, WatText.i32_type, WatText.i64_type)
+}
+
+defined_call = (signatures: Ptr<SignatureTable>, target: IrCallTarget) bool {
+    target ? | .Function(id) => callable(signatures, signatures.at(id.index)) | .Memory(_) => true
+}
+
+callable = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) bool {
+    signature.body != 0 || supports_host_import(signatures, signature)
+}
+
+supports_host_import = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) bool {
+    signature.native.symbol.end != 0 && host_result(signature.result_type.index) &&
+        supports_parameters(signatures, signature, true)
+}
+
+supports_parameters = (table: Ptr<SignatureTable>, signature: CheckedSignature, external: bool) bool {
+    index :: usize = 0;
+    while(index < signature.parameters.count, {
+        id = table.parameter(signature.parameters, index).type_id;
+        allowed = external ? | true => wasm_value(id.index) | false => supports_type(table, id);
+        !allowed ? false
+        index = index + 1;
+    });
+    true
+}
+
+supports_value = (body: Ptr<LoweredBody>, id: ExprId) bool {
+    expression = body.expr(id);
+    !supports_type(body.table, expression.type_id) ? false
+    expression.node ?
+        | .Select(selection) => selection.test.is_boolean()
+        | .Call(plan) => defined_call(body.table, plan.target)
+        | .Replace(_) => record_size(body.table, expression.type_id) != 0
+        | _ => true
+}
+
+// A result carries its payload by address. Unwrapping it yields an independent value.
+needs_copy = (expr: IrValue) bool {
+    expr.node ? | .Try(_) => true | _ => expr.is_place()
+}
+
+write_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    expr = body.expr(id);
+    size = needs_copy(expr) ? | true => record_size(body.table, expr.type_id) | false => 0;
+    (size == 0) ? write_raw(wat, writer, body, expr)
+    value = write_raw(wat, writer.uses(WatHelper.clone).append_text(WatText.clone_call), body, expr);
+    size_argument(value, size)
+}
+
+write_raw = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
+    writer.failed ? writer
+    !narrow_result(body.table, expr) ? write_expression(wat, writer, body, expr)
+    signed = expr.type_id.is_signed();
+    check = writer.uses(choose_flag(signed, WatHelper.signed_range, WatHelper.unsigned_range))
+        .append_choice(signed, WatText.signed_range_call, WatText.unsigned_range_call);
+    append_limit(write_expression(wat, check, body, expr), expr.type_id)
+}
+
+write_expression = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
+    expr.node ?
+        | .Try(attempt) => write_try(wat, writer, body, attempt.operand.value)
+        | .Replace(op) => write_replace(wat, writer, body, op.replacement.value, op.place)
+        | .RecordAt(index) => record_at_value(wat, writer, body, index.slice, index.offset, expr.type_id)
+        | .Branch(branch) => write_branch(wat, writer, body, branch)
+        | .Select(selection) => write_selection(wat, writer, body, selection)
+        | .Call(plan) => write_call(wat, writer, body, plan)
+        | .Parameter(index) => writer.append_number(WatText.get_parameter, index).close_paren()
+        | .Local(local) => writer.append_number(WatText.get_local, body.local_id(local.name)).close_paren()
+        | .Integer(number) => write_integer(writer, expr.type_id.index, number)
+        | .Decimal(literal) => writer.append_choice(expr.type_id.index == TypeCode.f32,
+            WatText.literal_f32, WatText.literal_f64).append_unsigned(literal.bits).close_pair()
+        | .Negate(value) => write_negate(wat, writer, body, expr.type_id, value)
+        | .Not(value) => write_value(wat, writer.append_text(WatText.is_zero), body, value).close_paren()
+        | .Binary(binary) => write_binary(wat, writer, body, binary.op, binary.left, binary.right)
+        | .Widen(value) => write_widen(wat, writer, body, value)
+        | .Shift(shift) => write_shift(wat, writer, body, shift.value, shift.count, expr.type_id)
+        | .SliceIndex(index) => write_operands(wat, writer.uses(WatHelper.byte_read).append_text(WatText.byte_at_call), body, index.slice, index.offset)
+            .close_paren()
+        | .Record(fields) => write_record_value(wat, writer, body, fields, expr.type_id)
+        | .Borrow(value) => write_raw(wat, writer, body, body.expr(value))
+        | .ByteArray(span) => byte_literal(writer, body, array_bytes(span))
+        | .StaticBytes(bytes) => byte_literal(writer, body, body.string_bytes(bytes))
+        | .RecordBytes(value) => record_view(wat, writer, body, value)
+        | .Field(field) => write_field(wat, writer, body, field, expr.type_id)
+        | .Tagged(tagged) => write_tagged(wat, writer, body, tagged, expr.type_id.index)
+        | .Consume(value) => write_value(wat, writer, body, value)
+        | .Unit => writer
+        | .SliceLength(value) => write_value(wat, writer.append_text(WatText.shift_right), body, value).append_text(WatText.high_half)
+}
+
+write_integer = (writer: CompilerTextBuffer, type_id: usize, number: usize) CompilerTextBuffer {
+    prefix = choose_text(type_id == TypeCode.bool, WatText.i32_const, WatText.i64_const);
+    writer.append_number(prefix, number).close_paren()
+}
+
+write_tagged = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, tagged: Tagged, type_id: usize) CompilerTextBuffer {
+    (type_id == TypeCode.optional_address || type_id == TypeCode.optional_word || type_id == TypeCode.optional_usize) ?
+        write_optional(wat, writer, body, tagged.payload, type_id)
+    (tagged.payload.index == 0) ? write_integer(writer, TypeCode.usize, tagged.tag)
+    tag = write_integer(writer.append_text(WatText.pack), TypeCode.usize, tagged.tag);
+    payload = write_widen(wat, tag.space().append_text(WatText.shift), body, tagged.payload);
+    payload.append_text(WatText.high_half).close_paren()
+}
+
+write_optional = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                  payload: ExprId, type_id: usize) CompilerTextBuffer {
+    (payload.index == 0) ? writer.append_text(WatText.zero)
+    (type_id == TypeCode.optional_address) ? write_value(wat, writer, body, payload)
+    write_value(wat, writer.uses(WatHelper.box).append_text(WatText.box_call), body, payload).close_paren()
+}
+
+write_record = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, fields: Arguments, index: usize) CompilerTextBuffer {
+    (index == fields.count) ? write_integer(writer, TypeCode.usize, 0)
+    field = body.argument(fields, index);
+    open = writer.append_text(WatText.pack).append_text(WatText.shift);
+    value = write_widen(wat, open, body, field.value);
+    shift = write_integer(value.space(), TypeCode.usize, field.slot * SupportedLayout.bits_per_field);
+    next = shift.append_text(WatText.close_space);
+    write_record(wat, next, body, fields, index + 1).close_paren()
+}
+
+write_field = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef, type_id: TypeId) CompilerTextBuffer {
+    id = body.table.record_value_type(field.receiver_type);
+    body.table.record_for(id) ? .Some(record) => read_field(wat, writer, body, field, type_id, record)
+    writer.fail()
+}
+
+read_field = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef,
+              type_id: TypeId, record: CheckedSignature) CompilerTextBuffer {
+    packed_record(body.table, record) ? read_packed_field(wat, writer, body, field, type_id)
+    offset = prefix_size(body.table, record, field.slot);
+    (record_size(body.table, type_id) != 0) ? write_raw(wat,
+        writer.append_number(WatText.add_offset, offset).append_text(WatText.close_space), body, body.expr(field.receiver)).close_paren()
+    open = writer.append_text(slot_cast(type_id, false)).append_text(field_load(type_id)).append_unsigned(offset);
+    write_raw(wat, open.append_text(WatText.address_cast), body, body.expr(field.receiver))
+        .close_pair().append_text(slot_end(type_id))
+}
+
+// All in-memory fields occupy i64 slots. Reinterpret floating bits without a numeric cast.
+slot_cast = (id: TypeId, store: bool) Slice<u8> {
+    (id.index == TypeCode.bool) ? choose_text(store, WatText.extend_bool, WatText.unpack_bool)
+    (id.index == TypeCode.f32) ? choose_text(store, WatText.pack_f32, WatText.unpack_f32)
+    (id.index == TypeCode.f64) ? choose_text(store, WatText.pack_f64, WatText.unpack_f64)
+    WatText.empty
+}
+
+slot_end = (id: TypeId) Slice<u8> {
+    (id.index == TypeCode.f32) ? WatText.close_pair
+    (id.index == TypeCode.f64 || id.index == TypeCode.bool) ? WatText.close
+    WatText.empty
+}
+
+read_packed_field = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef, type_id: TypeId) CompilerTextBuffer {
+    boolean = type_id.index == TypeCode.bool;
+    open = writer.append_if(WatText.unpack_bool, boolean);
+    record = write_value(wat, open.append_text(WatText.extract_field), body, field.receiver);
+    shift = write_integer(record.space(), TypeCode.usize, field.slot * SupportedLayout.bits_per_field);
+    shift.close_paren().append_text(WatText.word_mask).append_if(WatText.close, boolean)
+}
+
+write_widen = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    boolean = body.type_of(value).index == TypeCode.bool;
+    write_value(wat, writer.append_if(WatText.extend_bool, boolean), body, value).append_if(WatText.close, boolean)
+}
+
+narrow_result = (table: Ptr<SignatureTable>, expr: IrValue) bool {
+    (expr.type_id.integer_limit() == 0 || expr.type_id.scalar_bits() == 64) ? false
+    expr.requires_range_check(table, expr.type_id.is_signed())
+}
+
+append_limit = (writer: CompilerTextBuffer, id: TypeId) CompilerTextBuffer {
+    writer.append_number(WatText.i64_argument, id.integer_limit()).close_pair()
+}
+
+write_shift = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId, count: usize, type_id: TypeId) CompilerTextBuffer {
+    trim = type_id.scalar_bits() < 64;
+    shift = writer.append_if(WatText.mask, trim).append_text(WatText.shift);
+    left = write_value(wat, shift, body, value);
+    result = write_integer(left.space(), TypeCode.usize, count).close_paren();
+    trim ? append_limit(result, type_id)
+    result
+}
+
+float_prefix = (writer: CompilerTextBuffer, id: TypeId) CompilerTextBuffer {
+    writer.append_choice(id.index == TypeCode.f32, WatText.f32, WatText.f64)
+}
+
+write_negate = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: TypeId, value: ExprId) CompilerTextBuffer {
+    start = id.is_float() ?
+        | true => float_prefix(writer, id).append_text(WatText.negate)
+        | false => writer.uses(WatHelper.signed_sub).append_text(WatText.signed_sub_call)
+            .space().append_text(WatText.zero).space();
+    write_value(wat, start, body, value).close_paren()
+}
+
+needs_limit = (op: BinaryOp) bool {
+    op ? | .Add => true | .Multiply => true | _ => false
+}
+
+write_binary = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, op: BinaryOp, left: ExprId, right: ExprId) CompilerTextBuffer {
+    id = body.type_of(left);
+    start = binary_prefix(writer, op, id);
+    args = write_operands(wat, start, body, left, right);
+    needs_limit(op) && !id.is_signed() && !id.is_float() ? append_limit(args, id)
+    args.close_paren()
+}
+
+choose_flag = (signed: bool, yes: usize, no: usize) usize { signed ? | true => yes | false => no }
+
+write_operands = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, left: ExprId, right: ExprId) CompilerTextBuffer {
+    first = write_value(wat, writer.space(), body, left);
+    write_value(wat, first.space(), body, right)
+}
+
+write_selection = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
+    open = write_type(writer.append_text(WatText.if_result), selection.result_type.index).append_text(WatText.close_space);
+    condition = write_value(wat, open, body, selection.test.subject.value);
+    taken = write_value(wat, condition.append_text(WatText.then_open), body, selection.when_true);
+    write_value(wat, taken.close_paren().append_text(WatText.else_open), body, selection.when_false)
+        .close_pair()
+}
+
+write_branch = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, branch: IrBranch) CompilerTextBuffer {
+    open = writer.append_text(WatText.if_bool);
+    condition = write_value(wat, open, body, branch.condition.value);
+    branch.when ?
+        | .True => write_value(wat, condition.append_text(WatText.then_open), body, branch.right)
+            .close_paren().append_text(WatText.else_false)
+        | .False => write_value(wat, condition.append_text(WatText.then_true).append_text(WatText.else_open), body, branch.right)
+            .close_pair()
+}
+
+write_call = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, plan: IrCallPlan) CompilerTextBuffer {
+    output ::= call_target(writer, plan.target);
+    index :: usize = 0;
+    while(index < plan.arguments.count && !output.failed, {
+        output = write_value(wat, output.space(), body, body.argument(plan.arguments, index).value);
+        index = index + 1;
+    });
+    output.close_paren()
+}
+
+call_target = (writer: CompilerTextBuffer, target: IrCallTarget) CompilerTextBuffer {
+    target ?
+        | .Function(id) => writer.append_number(WatText.body_call, id.index)
+        | .Memory(call) => wasm_memory_op(writer, call.op)
+}
+
+write_wat_import = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize) CompilerTextBuffer {
+    signature = signatures.at(index);
+    !supports_host_import(signatures, signature) ? writer
+    source = signatures.declaration_source(signature);
+    symbol = signature.native.symbol.quoted_content();
+    named = writer.append_text(WatText.import_open).append_span(source, symbol)
+        .append_number(WatText.imported_body, index);
+    function_header(named, signatures, signature, false).append_text(WatText.close_pair_line)
+}
+
+write_wat_function = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, index: usize, body: Ptr<LoweredBody>) CompilerTextBuffer {
+    signature = body.table.at(index);
+    named = writer.append_number(WatText.body_open, index);
+    typed = function_header(named, body.table, signature, true).append_text(WatText.temporary);
+    locals = write_steps(wat, typed, body, body.entry(), true);
+    write_steps(wat, locals, body, body.entry(), false).append_text(WatText.close_line)
+}
+
+write_entry = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
+               index: usize, reset: bool) CompilerTextBuffer {
+    named = writer.append_number(WatText.wrapper_open, index);
+    entry = export_name(named.append_text(WatText.export_open), signatures, signature).append_text(WatText.export_close);
+    header = function_header(entry, signatures, signature, true);
+    output ::= header.append_if(WatText.reset_arena, reset).append_number(WatText.call_entry, index);
+    slot :: usize = 0;
+    while(slot < signature.parameters.count && !output.failed, {
+        output = output.append_number(WatText.pass_parameter, slot).close_paren();
+        slot = slot + 1;
+    });
+    output.append_text(WatText.close_pair_line)
+}
+
+function_header = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                   signature: CheckedSignature, named: bool) CompilerTextBuffer {
+    output ::= writer;
+    slot :: usize = 0;
+    while(slot < signature.parameters.count && !output.failed, {
+        typed = named ?
+            | true => output.append_number(WatText.named_parameter, slot)
+            | false => output.append_text(WatText.parameter);
+        output = write_type(typed, signatures.parameter(signature.parameters, slot).type_id.index).close_paren();
+        slot = slot + 1;
+    });
+    (signature.result_type.index == TypeCode.unit) ? output
+    write_type(output.append_text(WatText.result), signature.result_type.index).close_paren()
+}
+
+// WAT requires every local declaration before the first instruction.
+write_steps = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+               entry: IrFlowId, declarations: bool) CompilerTextBuffer {
+    output ::= writer;
+    step ::= entry;
+    while(step.index != 0 && !output.failed, {
+        flow = body.flow_step(step);
+        output = declarations ?
+            | true => write_local_declaration(wat, output, body, flow.node)
+            | false => write_flow(wat, output.append_text(WatText.operation_start), body, flow.node);
+        step = flow.next;
+    });
+    output
+}
+
+write_local_declaration = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrFlowNode) CompilerTextBuffer {
+    node ?
+        | .Let(binding) => declare_named_local(writer, body, binding.name, binding.type_id.index)
+        | .Loop(loop) => write_steps(wat, writer, body, loop.body, true)
+        | .Match(matched) => declare_match_locals(writer, body, matched)
+        | .Guard(guard) => write_steps(wat, declare_guard_local(writer, body, guard), body, guard.block, true)
+        | _ => writer
+}
+
+declare_guard_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    guard.test.is_boolean() ? writer
+    declare_named_local(writer, body, guard.test.binding.name, guard.test.binding.type_id.index)
+}
+
+declare_match_locals = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
+    named = writer.append_number(WatText.declare_match, matched.subject.value.index);
+    output ::= write_type(named, TypeCode.usize).close_paren();
+    index :: usize = 0;
+    while(index < matched.arms.count && !output.failed, {
+        binding = body.match_arm(matched.arms, index).exit.binding;
+        output = binding.name.end == 0 ?
+            | true => output
+            | false => declare_named_local(output, body, binding.name, binding.type_id.index);
+        index = index + 1;
+    });
+    output
+}
+
+declare_named_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: Span, type_id: usize) CompilerTextBuffer {
+    named = writer.append_number(WatText.declare_local, body.local_id(name));
+    write_type(named, type_id).close_paren()
+}
+
+write_flow = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrFlowNode) CompilerTextBuffer {
+    node ?
+        | .Return(value) => write_outcome(wat, writer, body, value, true)
+        | .Evaluate(value) => write_outcome(wat, writer, body, value, false)
+        | .Guard(guard) => write_guard(wat, writer, body, guard)
+        | .Let(binding) => write_assignment(wat, writer, body, body.local_id(binding.name), binding.value)
+        | .Set(binding) => write_assignment(wat, writer, body, body.local_id(binding.name), binding.value)
+        | .Loop(loop) => write_loop(wat, writer, body, loop)
+        | .Match(matched) => write_match(wat, writer, body, matched)
+}
+
+write_assignment = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: usize, value: ExprId) CompilerTextBuffer {
+    named = writer.append_number(WatText.set_binding, name);
+    write_value(wat, named.space(), body, value).close_paren()
+}
+
+write_loop = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, loop: IrLoop) CompilerTextBuffer {
+    condition = write_value(wat, writer.append_text(WatText.loop_open), body, loop.condition);
+    write_steps(wat, condition.close_pair(), body, loop.body, false).append_text(WatText.loop_next)
+}
+
+write_outcome = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                 value: ExprId, returns: bool) CompilerTextBuffer {
+    (body.type_of(value).index == TypeCode.unit) ?
+        write_value(wat, writer, body, value).append_if(WatText.operation_start, returns).append_if(WatText.return_unit, returns)
+    prefix = choose_text(returns, WatText.return_value, WatText.drop_value);
+    write_value(wat, writer.append_text(prefix), body, value).close_paren()
+}
+
+write_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    start = guard_prefix(wat, writer, body, guard);
+    guard.block.index != 0 ? write_steps(wat, start, body, guard.block, false).close_pair()
+    write_outcome(wat, start, body, guard.result, true).close_pair()
+}
+
+guard_prefix = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    guard.test.kind ?
+        | .Boolean => write_value(wat, writer.append_text(WatText.guard_open), body, guard.test.subject.value)
+            .append_text(WatText.then_open)
+        | .Address => write_address_guard(wat, writer, body, guard)
+        | .Optional => write_optional_guard(wat, writer, body, guard)
+}
+
+write_address_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    name = body.local_id(guard.test.binding.name);
+    stored = write_assignment(wat, writer, body, name, guard.test.subject.value);
+    test = stored.append_number(WatText.test_local, name).append_text(WatText.nonzero);
+    test.append_text(WatText.then_open)
+}
+
+write_match = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
+    subject = matched.subject.value;
+    temp = writer.append_number(WatText.set_match, subject.index);
+    saved = write_value(wat, temp.space(), body, subject);
+    output ::= saved.close_paren();
+    index :: usize = 0;
+    while(index < matched.arms.count && !output.failed, {
+        arm = body.match_arm(matched.arms, index);
+        output = write_match_arm(wat, output.append_text(WatText.operation_start), body, subject, arm, matched.is_result, index);
+        index = index + 1;
+    });
+    output.append_text(WatText.unreachable)
+}
+
+write_match_arm = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, arm: IrMatchArm,
+                   result: usize, index: usize) CompilerTextBuffer {
+    condition = (result != 0) ?
+        | true => tag_equals(writer.append_text(WatText.guard_open), subject, index)
+        | false => match_tags(writer.append_text(WatText.guard_open), body, subject, arm.tags, 0);
+    bound = write_match_binding(condition.append_text(WatText.then_open), body, subject, arm);
+    write_outcome(wat, bound, body, arm.exit.result, true).close_pair()
+}
+
+write_match_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, arm: IrMatchArm) CompilerTextBuffer {
+    binding = arm.exit.binding;
+    (binding.name.end == 0) ? writer
+    local = writer.append_number(WatText.set_binding, body.local_id(binding.name));
+    boolean = binding.type_id.index == TypeCode.bool;
+    open = local.space().append_if(WatText.unpack_bool, boolean).append_text(WatText.shift_right);
+    read_match_local(open, subject).append_text(WatText.high_half).append_if(WatText.close, boolean).append_text(WatText.close_space)
+}
+
+read_match_local = (writer: CompilerTextBuffer, subject: ExprId) CompilerTextBuffer {
+    writer.append_number(WatText.get_match, subject.index).close_paren()
+}
+
+match_tags = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, tags: Arguments, index: usize) CompilerTextBuffer {
+    (index == tags.count) ? writer.append_text(WatText.no_match)
+    test = tag_equals(writer.append_text(WatText.either_tag), subject, body.variant_tag(tags, index));
+    match_tags(test.space(), body, subject, tags, index + 1).close_paren()
+}
+
+supports_wat_function = (signature: CheckedSignature, body: Ptr<LoweredBody>) bool {
+    (signature.argument_type.index != 0 || signature.is_nested() || !supports_type(body.table, signature.result_type)) ? false
+    !supports_parameters(body.table, signature, false) ? false
+    value :: usize = 0;
+    while(value < body.expression_count(), {
+        value = value + 1;
+        !supports_value(body, ExprId(index: value)) ? false
+    });
+    // Sema rejects unit locals. IR verification ties every let/set to a value checked above.
+    true
+}
+
+write_record_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                      fields: Arguments, id: TypeId) CompilerTextBuffer {
+    body.table.record_for(id) ? .Some(record) => write_record_fields(wat, writer, body, fields, record)
+    writer.fail()
+}
+
+// Offsets follow declaration order. The nested puts still evaluate arguments in source order.
+// Wide scalar fields use an i64 store (copy size zero), nested records use memory.copy.
+WatField = { offset: usize, copy_size: usize }
+field_layout = (table: Ptr<SignatureTable>) Records<WatField> { records<WatField>(table.mem()) }
+
+write_record_fields = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       fields: Arguments, record: CheckedSignature) CompilerTextBuffer {
+    packed_record(body.table, record) ? write_record(wat, writer, body, fields, 0)
+    flat = body.table.flat_usize_count(record) != 0;
+    layout ::= field_layout(body.table);
+    size :: usize = 0;
+    output ::= writer;
+    index :: usize = 0;
+    while(index < fields.count && !output.failed, {
+        width = !flat ?
+            | true => record_size(body.table, body.table.field(record.record, index).type_id)
+            | false => 0;
+        ok = flat || layout.push_mut(WatField(offset: size, copy_size: width));
+        size = (width == 0) ? | true => size + SupportedLayout.word_bytes | false => size + width;
+        output = ok ? | true => output.uses(WatHelper.put).append_text(WatText.put_call) | false => output.fail();
+        index = index + 1;
+    });
+    output = allocate(output, size);
+    index = 0;
+    while(index < fields.count && !output.failed, {
+        arg = body.argument(fields, index);
+        field = flat ?
+            | true => WatField(offset: arg.slot * SupportedLayout.word_bytes, copy_size: 0)
+            | false => layout.at(arg.slot);
+        start = output.append_number(WatText.i32_argument, field.offset).append_text(WatText.close_space);
+        expr = body.expr(arg.value);
+        value = write_raw(wat, start.append_text(slot_cast(expr.type_id, true)), body, expr).append_text(slot_end(expr.type_id));
+        output = size_argument(value, field.copy_size);
+        index = index + 1;
+    });
+    layout.release();
+    output
+}
+
+// A size argument terminates both the i32.const and its enclosing call.
+size_argument = (writer: CompilerTextBuffer, width: usize) CompilerTextBuffer {
+    writer.append_number(WatText.i32_argument, width).close_pair()
+}
+
+allocate = (writer: CompilerTextBuffer, size: usize) CompilerTextBuffer {
+    writer.uses(WatHelper.alloc).append_number(WatText.allocate_bytes, size).close_pair()
+}
+
+record_view = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    id = body.type_of(value);
+    size = flat_byte_size(body.table, id);
+    (size != 0) ? (write_value(wat, writer.uses(WatHelper.view).append_text(WatText.view_value), body, value)
+        .append_number(WatText.i64_argument, size).close_pair())
+    call = codec_call(wat, writer, id, true);
+    write_raw(wat, call.space(), body, body.expr(value)).close_paren()
+}
+
+record_at_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   slice: ExprId, index: ExprId, id: TypeId) CompilerTextBuffer {
+    size = flat_byte_size(body.table, id);
+    start = (size == 0) ?
+        | true => codec_call(wat, writer, id, false)
+        | false => writer.uses(WatHelper.record_at | WatHelper.clone).append_text(WatText.clone_record);
+    args = write_operands(wat, start, body, slice, index);
+    (size == 0) ? args.close_paren()
+    address = size_argument(args, size);
+    size_argument(address, size)
+}
+
+write_replace = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                 value: ExprId, place: ExprId) CompilerTextBuffer {
+    first = write_value(wat, writer.uses(WatHelper.replace).append_text(WatText.replace_call), body, value);
+    args = write_raw(wat, first.space(), body, body.expr(place));
+    size_argument(args, record_size(body.table, body.type_of(value)))
+}
+
+write_optional_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    prefix = writer.append_text(WatText.save_optional);
+    saved = write_value(wat, prefix, body, guard.test.subject.value);
+    local = saved.append_number(WatText.bind_payload, body.local_id(guard.test.binding.name));
+    local.append_text(WatText.load_payload)
+}
+
+tag_equals = (writer: CompilerTextBuffer, subject: ExprId, index: usize) CompilerTextBuffer {
+    mask = read_match_local(writer.append_text(WatText.compare_tag), subject).append_text(WatText.tag_mask);
+    mask.append_number(WatText.i64_argument, index).close_pair()
+}
+
+write_try = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, operand: ExprId) CompilerTextBuffer {
+    saved = write_value(wat, writer.append_text(WatText.save_operand), body, operand);
+    saved.append_text(WatText.propagate_error)
+        .append_text(WatText.unpack_result)
+}
+
+literal_byte = (writer: CompilerTextBuffer, offset: usize, value: usize) CompilerTextBuffer {
+    writer.append_number(WatText.store_at_offset, offset)
+        .append_number(WatText.store_byte_value, value).close_pair()
+}
+
+byte_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, bytes: LiteralBytes) CompilerTextBuffer {
+    output ::= allocate(writer.append_text(WatText.save_operand), bytes.length).close_paren();
+    index ::= bytes.span.begin;
+    offset :: usize = 0;
+    while(index < bytes.span.end && !output.failed, {
+        byte = bytes.read(body, index);
+        (byte.width == 0) ? output.fail()
+        output = literal_byte(output, offset, byte.value);
+        index = index + byte.width;
+        offset = offset + 1;
+    });
+    output.uses(WatHelper.view).append_number(WatText.view_literal, bytes.length).append_text(WatText.close_triple)
+}
+
+// Each conversion is emitted once, even when many functions read the same record.
+WatConversion* = { id: TypeId, encode: usize }
+Wat* = { writer:: CompilerTextBuffer, conversions:: Records<WatConversion> }
+new_Wat* = (scope: EmitScope, table: Ptr<SignatureTable>) Wat {
+    Wat(writer: compiler_text_buffer(table.mem()), conversions: records<WatConversion>(table.mem()))
+}
+
+Wat.impl(BackendTrait, {
+    include_callees* = (self: Ptr<Wat>) bool { true },
+    supports* = (self: Ptr<Wat>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
+        supports_wat_function(table.at(index), body)
+    },
+    emit* = (self: MutPtr<Wat>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        writer = self.writer.take(table.mem());
+        output = write_wat_function(self, writer, index, body);
+        self.writer.save(output)
+    },
+    finish* = (self: Wat, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        binding = deps.unsupported_import(table, ImportAdapter.Direct());
+        binding.end != 0 ? reject_adapter<Wat>(self, binding)
+        finish_wat_artifact(table, deps, self.writer, self.conversions).finish()
+    },
+    release* = (self: Wat) () { self.writer.release(); self.conversions.release() }
+})
+
+finish_wat_artifact = (signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>, functions: CompilerTextBuffer,
+                       conversions: Records<WatConversion>) CompilerTextBuffer {
+    body = write_conversions(functions, signatures, conversions);
+    conversions.release();
+    prelude ::= compiler_text_buffer(signatures.mem()).append_text(WatText.module_open);
+    count = deps.count(signatures);
+    slot :: usize = 0;
+    while(slot < count && !prelude.failed, {
+        prelude = write_wat_import(prelude, signatures, deps.index(slot));
+        slot = slot + 1;
+    });
+    reset = uses_arena(body.requirements);
+    output ::= write_wat_runtime(prelude, body.requirements);
+    slot = 0;
+    while(slot < count && !output.failed, {
+        index = deps.index(slot);
+        signature = signatures.at(index);
+        output = signature.body != 0 && deps.scope.exports(signatures, index) ?
+            | true => write_entry(output, signatures, signature, index, reset)
+            | false => output;
+        slot = slot + 1;
+    });
+    output.append_writer(body).append_text(WatText.close_line)
+}
+
+// The source operand is evaluated exactly once. Only emitted calls request a codec.
+codec_call = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, id: TypeId, encode: bool) CompilerTextBuffer {
+    call = writer.append_choice(encode, WatText.encode_call, WatText.decode_call).append_unsigned(id.index);
+    i :: usize = 0;
+    while(i < wat.conversions.len(), {
+        seen = wat.conversions.at(i);
+        (seen.id.index == id.index && seen.encode == encode.as_usize()) ? call
+        i = i + 1;
+    });
+    !wat.conversions.push_mut(WatConversion(id: id, encode: encode.as_usize())) ? call.fail()
+    call
+}
+
+write_conversions = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, uses: Ptr<Records<WatConversion>>) CompilerTextBuffer {
+    (uses.len() == 0) ? writer
+    layouts = type_layouts(table);
+    output ::= writer;
+    index :: usize = 0;
+    while(index < uses.len() && !layouts.empty() && !output.failed, {
+        output = write_codec(output, table, layouts, uses.at(index));
+        index = index + 1;
+    });
+    layouts.release();
+    (index != uses.len()) ? output.fail()
+    output
+}
+
+write_codec = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>,
+               request: WatConversion) CompilerTextBuffer {
+    table.record_for(request.id) ? .Some(record) => codec_body(writer, table, layouts, request, record)
+    writer.fail()
+}
+
+codec_body = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>,
+              request: WatConversion, record: CheckedSignature) CompilerTextBuffer {
+    encode = request.encode != 0;
+    packed = packed_record(table, record);
+    width = layouts.shape(request.id).size;
+    size = encode ? | true => width | false => stored_size(table, record);
+    name = choose_text(encode, WatText.encode_function, WatText.decode_function);
+    start = writer.append_number(name, request.id.index).append_text(WatText.codec_parameter)
+        .append_if(WatText.index_parameter, !encode).append_text(WatText.codec_locals)
+        .append_if(WatText.tag_local, table.needs_tag_validation(request.id));
+    source = encode ?
+        | true => box_packed(start, packed)
+        | false => start.uses(WatHelper.record_at).append_number(WatText.read_source, width)
+            .close_paren().append_text(WatText.close_pair_line);
+    dest = allocate(source.append_text(WatText.dest_alloc), size).append_text(WatText.close_line);
+    cleared = dest.append_number(WatText.dest_clear, size).append_text(WatText.close_pair_line);
+    origin = CopyOffset(slot: 0, native: 0, encode: encode);
+    copied = copy_fields(cleared, table, layouts, record, origin);
+    encode ? (copied.uses(WatHelper.view).append_number(WatText.dest_view, width)
+        .close_paren().append_text(WatText.close_pair_line))
+    copied.append_choice(packed, WatText.dest_packed, WatText.dest_value)
+}
+
+box_packed = (writer: CompilerTextBuffer, packed: bool) CompilerTextBuffer {
+    packed ? writer.uses(WatHelper.box).append_text(WatText.source_box)
+    writer
+}
+
+// The portable ABI uses padded scalar slots, the byte ABI uses C offsets and widths.
+CopyOffset = { slot: usize, native: usize, encode: bool }
+
+copy_fields = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>,
+               record: CheckedSignature, base: CopyOffset) CompilerTextBuffer {
+    shape = layouts.shape(record.result_type);
+    record.is_variant() ? copy_variant(writer, table, layouts, record, shape, base)
+    packed = packed_record(table, record);
+    slot ::= base.slot;
+    output ::= writer;
+    i :: usize = 0;
+    while(i < record.record.count && !output.failed, {
+        id = table.field(record.record, i).type_id;
+        at = CopyOffset(slot: slot, native: base.native + layouts.offset(shape, i), encode: base.encode);
+        output = copy_field(output, table, layouts, id, at);
+        step = packed ? | true => SupportedLayout.bits_per_field / 8 | false => field_size(table, id);
+        slot = slot + step;
+        i = i + 1;
+    });
+    output
+}
+
+copy_field = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>,
+              id: TypeId, at: CopyOffset) CompilerTextBuffer {
+    table.record_for(id) ? .Some(record) => copy_fields(writer, table, layouts, record, at)
+    copy_span(writer, at, layouts.shape(id).size)
+}
+
+copy_span = (writer: CompilerTextBuffer, at: CopyOffset, width: usize) CompilerTextBuffer {
+    dst = at.encode ? | true => at.native | false => at.slot;
+    src = at.encode ? | true => at.slot | false => at.native;
+    writer.append_number(WatText.copy_offset, dst).close_pair()
+        .append_number(WatText.source_offset, src).close_pair()
+        .append_number(WatText.i32_argument, width).append_text(WatText.close_pair_line)
+}
+
+// Sema excludes compact tags from byte views. Copy only the live payload
+// so padding cannot leak into the upper half of the packed WAT value.
+copy_variant = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>,
+                record: CheckedSignature, shape: Shape, base: CopyOffset) CompilerTextBuffer {
+    src = base.encode ? | true => base.slot | false => base.native;
+    checked = writer.append_number(WatText.load_tag, src)
+        .append_number(WatText.check_tag, record.constants.count).append_text(WatText.trap_tag);
+    output ::= copy_span(checked, base, shape.tag_size);
+    at = CopyOffset(slot: base.slot + shape.tag_size, native: base.native + shape.payload, encode: base.encode);
+    tag :: usize = 0;
+    while(tag < record.record.count && !output.failed, {
+        id = table.variant_payload_type(record, tag);
+        output = (id.index == 0) ?
+            | true => output
+            | false => copy_span(output.append_number(WatText.active_case, tag)
+                .append_text(WatText.copy_case), at, layouts.shape(id).size).append_text(WatText.close_pair_line);
+        tag = tag + 1;
+    });
+    output
+}

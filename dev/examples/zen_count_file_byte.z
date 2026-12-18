@@ -1,11 +1,11 @@
 FileReader = { fd: usize }
 
-FileReader.impl(ByteCounter, {
+FileReader.impl(ByteCounterTrait, {
     count = count_from_file,
 })
 
 read_chunk: (fd: usize, dst: MutSlice<u8>) usize
-ffi.bind(read_chunk, .Posix, c.symbol("zen_host_file.h", "zen_host_read_chunk"))
+ffi.bind(read_chunk, c.symbol("zen_host_file.h", "zen_host_read_chunk"))
 
 count_from_file = (self: FileReader, needle: u8) Res<usize> {
     buffer ::= Vec<u8, 16>(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);

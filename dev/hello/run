@@ -1,0 +1,130 @@
+#!/bin/sh
+# Only fixture generation, runner construction and size inspection live here.
+set -eu
+cd "$(dirname "$0")/../.."
+[ "$(uname -sm)" = "Darwin arm64" ] || { echo 'Requires Apple silicon' >&2; exit 1; }
+hot_only=false
+level=
+case "${1-}" in
+    --hot) hot_only=true; shift;;
+    -O0|-O1|-O2) level=$1; shift;;
+esac
+usage() {
+    echo 'Usage: ./dev/hello/run [--hot | -O0 | -O1 | -O2] [rounds]' >&2
+    exit 2
+}
+runs=${1:-5}
+[ "$#" -le 1 ] || usage
+case "$runs" in ''|0*|*[!0-9]*|?????*) usage;; esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/zen-hello.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+./dev/bench/build-runner "$work" dev/hello/bench.z
+cp dev/hello/chain.zh "$work/headers/"
+"$work/previous" --emit=zh dev/hello/workload.z > "$work/headers/workload.zh"
+"$work/previous" --batch --emit=mac-object --interfaces "$work/headers" -- \
+    dev/hello/workload.z "$work/workload.o" dev/hello/stress.z "$work/stress.o" dev/hello/hot.z "$work/hot.o"
+clang "$work/stress.o" "$work/workload.o" "$work/os.o" -o "$work/stress"
+cp src/host/zen_host_file.h "$work/"
+if [ "$hot_only" = false ]; then
+    clang -std=c11 -O2 -c src/host/zen_host_file.c -o "$work/host.o"
+    cp dev/hello/hello.c dev/hello/hello.z "$work/"
+    mkdir -p build/mac-arm64
+    out=$(mktemp -d "$PWD/build/mac-arm64/hello.XXXXXXXX")
+    echo "Artifacts in $out"
+fi
+cd "$work"
+
+measure() {
+    label=$1
+    shift
+    echo "== $label${level:+ (Zen $level)} =="
+    ./runner "$runs" "$level" "$@"
+    mkdir "$out/$label"
+    stat -f '%N %z bytes' clang-o0 clang-o2 zen
+    cp clang-o0 clang-o2 zen main.c main.z "$out/$label/"
+    if [ "$#" -gt 0 ]; then cp chunk*.c chunk*.z "$out/$label/"; fi
+}
+
+# Each worker links the same separately compiled Zen timer and oracle.
+link_hot() {
+    clang "$@" hot.o workload.o os.o mem.o index.o storage.o
+}
+
+build_hot_zen() {
+    dir="zen$1-$count"
+    mkdir "$dir"
+    if [ "$count" = 5000 ]; then
+        ./previous --batch-with-headers ${1:+"$1"} --emit=mac-object --interfaces "$dir" -- worker.z "$dir/worker.o" - \
+            chunk1.z "$dir/chunk1.o" "$dir/chunk1.zh" chunk2.z "$dir/chunk2.o" "$dir/chunk2.zh" \
+            chunk3.z "$dir/chunk3.o" "$dir/chunk3.zh" chunk4.z "$dir/chunk4.o" "$dir/chunk4.zh" \
+            chunk5.z "$dir/chunk5.o" "$dir/chunk5.zh"
+    else
+        ./previous ${1:+"$1"} --emit=mac-object worker.z -o "$dir/worker.o"
+    fi
+    link_hot "$dir/"*.o -o "hot-zen$1"
+}
+
+build_hot_clang() {
+    set -- worker.c
+    if [ "$count" = 5000 ]; then set -- "$@" chunk*.c; fi
+    link_hot -O0 "$@" -o hot-o0
+    link_hot -O2 "$@" -o hot-o2
+    # Zen checks usize addition. Compare against both default and trapping C.
+    link_hot -O2 -fsanitize=unsigned-integer-overflow -fsanitize-trap=unsigned-integer-overflow "$@" -o hot-checked
+}
+
+hot() {
+    count=$1
+    echo "Hot execution ($count functions, 5 million step calls per sample)"
+    ./stress c "$count" hot >worker.c
+    ./stress zen "$count" hot >worker.z
+    if [ "$hot_only" = true ]; then set -- -O0 -O1 -O2; else set -- "$level"; fi
+    for opt do build_hot_zen "$opt"; done
+    build_hot_clang
+    ./hot-o0 "$count" "$runs" '  Clang -O0'
+    ./hot-o2 "$count" "$runs" '  Clang -O2'
+    ./hot-checked "$count" "$runs" '  Clang -O2 checked'
+    for opt do "./hot-zen$opt" "$count" "$runs" "  Zen${opt:+ $opt}"; done
+}
+
+if [ "$hot_only" = false ]; then
+    cp hello.c main.c
+    cp hello.z main.z
+    printf 'Hello, world!\n' > expected
+    measure hello
+
+    # Swap linkers without recompiling the inputs to isolate Mach-O overhead.
+    clang -O0 -c main.c -o hello-c.o
+    ./previous ${level:+"$level"} --emit=mac-object main.z -o hello-zen.o
+    ./previous --link-mac -o c-zen-link host.o hello-c.o
+    clang -Wl,-e,_zen_main hello-zen.o host.o -o zen-system
+    for binary in c-zen-link zen-system; do
+        codesign --verify --strict "$binary"
+        "./$binary" >actual
+        cmp actual expected
+    done
+    stat -f '%N %z bytes' c-zen-link zen-system
+    size -m hello-c.o hello-zen.o
+    cp hello-c.o hello-zen.o c-zen-link zen-system "$out/hello/"
+
+    printf 'stress OK\n' > expected
+fi
+for count in 100 1000; do
+    if [ "$hot_only" = false ]; then
+        ./stress c "$count" >main.c
+        ./stress zen "$count" >main.z
+        measure "$count"
+    fi
+    hot "$count"
+done
+
+for i in 1 2 3 4 5; do
+    ./stress c 5000 "$i" >"chunk$i.c"
+    ./stress zen 5000 "$i" >"chunk$i.z"
+done
+if [ "$hot_only" = false ]; then
+    ./stress c 5000 0 >main.c
+    ./stress zen 5000 0 >main.z
+    measure 5000 multi
+fi
+hot 5000

@@ -8,15 +8,14 @@
 
 namespace zen::sema_detail {
 
-using GenericFunctionNames = std::unordered_map<std::string_view, std::size_t>;
-using TraitNames = std::unordered_map<std::string_view, std::size_t>;
+// A shared method name has no unambiguous free function.
+using GenericFunctionNames = std::unordered_map<std::string_view, std::optional<std::size_t>>;
 
 struct GenericFunctionScope {
     GenericFunctionNames generics;
     FunctionNames functions;
     MethodNames methods;
     RecordNames records;
-    TraitNames traits;
     std::size_t first_record;
     std::size_t end_record;
 };
@@ -29,15 +28,16 @@ public:
           declarations_(std::move(imports)), first_local_(module.generic_functions.size()) {}
 
     void declare(std::string_view name, const Function& function);
-    void capture_scope(const FunctionNames& functions, const MethodNames& methods, const TraitNames& traits);
+    [[nodiscard]] bool contains(std::string_view name) const { return declarations_.count(name) != 0; }
+    void capture_scope(const FunctionNames& functions, const MethodNames& methods);
     [[nodiscard]] std::optional<std::size_t> find(std::string_view name,
                                                   const GenericFunctionScope* scope = nullptr) const;
     [[nodiscard]] FunctionId specialize(const Ast& caller, const RecordNames& records, const GenericCall& call,
                                        Span span, const TypeBindings* bindings, const GenericFunctionScope* scope);
     [[nodiscard]] FunctionId infer(std::size_t declaration, const std::vector<std::optional<ValueType>>& arguments,
                                    Span use);
-    [[nodiscard]] std::optional<FunctionId> specialize_method(std::string_view name, RecordType receiver,
-                                                              Span use, const GenericFunctionScope* scope);
+    [[nodiscard]] std::optional<std::size_t> find_method(std::string_view name, RecordType receiver,
+                                                        const GenericFunctionScope* scope) const;
     void check_instances(const FunctionNames& functions, const MethodNames& methods, std::uint32_t first_native);
 
 private:

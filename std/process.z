@@ -1,0 +1,52 @@
+{ChildStatus, capture_child, file_view, get_variable} = @pkg.std.process_native
+{write_all, close_fd} = @pkg.std.os
+
+create_directory: () bool
+remove_directory: () ()
+open_input: (name: Slice<u8>) i32
+create_file: (names: Slice<u8>, start: usize, length: usize) i32
+map_file: (fd: i32, limit: usize) bool
+
+ffi.bind(create_directory, c.symbol("process.h", "process_begin"))
+ffi.bind(remove_directory, c.symbol("process.h", "process_end"))
+ffi.bind(open_input, c.symbol("process.h", "process_open_input"))
+ffi.bind(create_file, c.symbol("process.h", "process_create_file"))
+ffi.bind(map_file, c.symbol("process.h", "process_map"))
+
+begin_job = () bool { create_directory() }
+end_job = () () { remove_directory() }
+output_bytes = () Slice<u8> { file_view() }
+
+environment = (name: Slice<u8>) Slice<u8> {
+    name.len() == 0 || contains_byte(name, 0) ? ""
+    get_variable(name)
+}
+
+read_file = (name: Slice<u8>, limit: usize) Slice<u8> {
+    fd = open_input(name);
+    fd < 0 ? ""
+    ok = map_file(fd, limit);
+    close_fd(fd);
+    !ok ? ""
+    file_view()
+}
+
+write_file = (names: Slice<u8>, start: usize, length: usize, content: Slice<u8>) bool {
+    fd = create_file(names, start, length);
+    fd < 0 ? false
+    written = write_all(fd, content);
+    close_fd(fd) && written
+}
+
+exit_kind = (child: ChildStatus) ProcessExit {
+    child.timeout ? ProcessExit.Timeout()
+    child.limit ? ProcessExit.OutputLimit()
+    child.code < 0 ? ProcessExit.Failed()
+    child.code == 0 ? ProcessExit.Success()
+    ProcessExit.Nonzero()
+}
+
+run_job = (args: Slice<u8>, seconds: u32, max_output: usize) Run {
+    child = capture_child(args, seconds, max_output);
+    Run(exit: exit_kind(child), elapsed_us: child.elapsed)
+}

@@ -1,0 +1,6 @@
+{VerifiedBody, LoweredBody} = @pkg.local.ir
+{IrOptions} = @pkg.local.build
+{CompileError} = @pkg.local.diagnostic
+{SignatureTable} = @pkg.local.signature_table
+
+optimize_body*: (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError>

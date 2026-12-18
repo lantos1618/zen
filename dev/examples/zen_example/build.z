@@ -1,0 +1,5 @@
+stats = Executable(
+    source: "src/main.z",
+    local: "src",
+    packages: packages.fetch(),
+)

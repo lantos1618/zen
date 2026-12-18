@@ -1,7 +1,9 @@
 GrowFailure* = { vec: DynVec }
-RecoverableGrowth* = { recover: (self: @Self) DynVec }
+RecoverableGrowthTrait*<Item> = { recover: (failure: Item) DynVec }
 DynVec* = { block: Block, len: usize, capacity: usize, allocator: SystemAllocator }
 Block* = { size: usize }
 SystemAllocator* = { min_alignment: usize }
 
 failure_capacity*: (capacity: usize) usize
+read_storage*: (bytes: Slice<u8>, index: usize) usize
+storage_round_trip*: (value: usize) usize

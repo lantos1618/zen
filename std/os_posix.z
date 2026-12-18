@@ -1,0 +1,23 @@
+read_once: (fd: i32, address: usize, length: usize) usize
+write_once: (fd: i32, bytes: Slice<u8>, start: usize) usize
+close_descriptor: (fd: i32) i32
+ffi.bind(read_once, c.symbol("os_posix.h", "os_read"))
+ffi.bind(write_once, c.symbol("os_posix.h", "os_write"))
+ffi.bind(close_descriptor, c.symbol("unistd.h", "close"))
+
+IoResult = { | failed: usize = 0xffffffffffffffff }
+
+checked_count = (count: usize) Res<usize> {
+    count == IoResult.failed ? Res.None()
+    Res.Some(count)
+}
+
+read = (fd: i32, address: usize, length: usize) Res<usize> {
+    checked_count(read_once(fd, address, length))
+}
+
+write = (fd: i32, bytes: Slice<u8>, start: usize) Res<usize> {
+    checked_count(write_once(fd, bytes, start))
+}
+
+close = (fd: i32) bool { close_descriptor(fd) == 0 }

@@ -1,0 +1,213 @@
+{SystemAllocator} = @pkg.local.mem
+{MachBytes, mach_bytes} = @pkg.local.macho_bytes
+{Records, records} = @pkg.local.storage
+{Span} = @pkg.local.syntax
+
+// DWARF v4, DWARF32 section offsets and 64-bit arm64 addresses.
+Dwarf* = {
+    | segment = "__DWARF"
+    | abbrev = "__debug_abbrev"
+    | info = "__debug_info"
+    | line = "__debug_line"
+    | version: usize = 4
+    | abbrev_bytes: usize = 29
+    | stmt_offset: usize = 12
+    | unit_pc: usize = 16
+    | debug_flag: usize = 0x02000000
+    // ARM64_RELOC_UNSIGNED, 8-byte non-external address of section 1 (__text).
+    | text_reference: usize = 0x06000001
+}
+
+Attribute = {
+    | statement_list: usize = 0x10
+    | low_pc: usize = 0x11
+    | high_pc: usize = 0x12
+    | name: usize = 3
+    | file: usize = 0x3a
+    | line: usize = 0x3b
+}
+Form = {
+    | address: usize = 1
+    | word: usize = 6
+    | string: usize = 8
+    | byte: usize = 0x0b
+    | section: usize = 0x17
+}
+
+attributes = (out: MutPtr<MachBytes>) bool {
+    out.byte(Attribute.low_pc) && out.byte(Form.address) &&
+        out.byte(Attribute.high_pc) && out.byte(Form.word) &&
+        out.byte(Attribute.name) && out.byte(Form.string)
+}
+
+// Both standalone objects and linked images use a single abbreviation table.
+debug_abbrev* = (out: MutPtr<MachBytes>) bool {
+    // DW_TAG_compile_unit with children, DW_TAG_subprogram without children.
+    out.byte(1) && out.byte(0x11) && out.byte(1) &&
+        out.byte(Attribute.statement_list) && out.byte(Form.section) &&
+        attributes(out) && out.zeros(2) &&
+        out.byte(2) && out.byte(0x2e) && out.byte(0) && attributes(out) &&
+        out.byte(Attribute.file) && out.byte(Form.byte) &&
+        out.byte(Attribute.line) && out.byte(Form.word) && out.zeros(3)
+}
+
+debug_section = (out: MutPtr<MachBytes>, name: Slice<u8>, address: usize, offset: usize,
+                 size: usize, reloc: usize, count: usize) bool {
+    out.section(name, Dwarf.segment, address, size, offset, 0, reloc, count, Dwarf.debug_flag)
+}
+
+DebugLayout* = {
+    info*: usize, line*: usize, relocations*: usize,
+    size* = (self: DebugLayout) usize {
+        self.info == 0 ? 0
+        Dwarf.abbrev_bytes + self.info + self.line
+    },
+    sections* = (self: DebugLayout) usize { (self.info != 0).as_usize() * 3 },
+
+}
+
+SourcePosition* = {
+    offset: usize, line: usize, pc: usize,
+
+    // Walk only the gap from the last statement. Functions can be emitted
+    // out of source order, especially when a call instantiates a template.
+    at = (self: SourcePosition, source: Slice<u8>, offset: usize, pc: usize) SourcePosition {
+        cursor ::= self.offset;
+        line :: usize = self.line == 0 ? | true => 1 | false => self.line;
+        while(cursor < offset, {
+            line = line + (source[cursor] == 10).as_usize();
+            cursor = cursor + 1;
+        });
+        while(offset < cursor, {
+            cursor = cursor - 1;
+            line = line - (source[cursor] == 10).as_usize();
+        });
+        SourcePosition(offset: offset, line: line, pc: pc)
+    },
+}
+
+// Encode a signed line delta without relying on signed host arithmetic.
+// For negative values the magnitude here is the one's complement.
+signed_delta = (out: MutPtr<MachBytes>, value: usize, negative: bool) bool {
+    low = negative ? | true => 127 - value % 128 | false => value % 128;
+    value < 64 ? out.byte(low)
+    out.byte(128 + low) && signed_delta(out, value / 128, negative)
+}
+
+advance_line = (out: MutPtr<MachBytes>, from: usize, to: usize) bool {
+    from == to ? true
+    !out.byte(3) ? false
+    to < from ? signed_delta(out, from - to - 1, true)
+    signed_delta(out, to - from, false)
+}
+
+advance_pc = (out: MutPtr<MachBytes>, from: usize, to: usize) bool {
+    from == to || (out.byte(2) && out.uleb(to - from))
+}
+
+text_reference = (out: MutPtr<MachBytes>, at: usize) bool {
+    out.pair32(at, Dwarf.text_reference)
+}
+
+DebugAddress* = { offset: usize }
+DebugUnit* = {
+    path_length: usize, position:: SourcePosition, addresses:: Records<DebugAddress>,
+    children:: MachBytes, program:: MachBytes,
+
+    release* = (self: DebugUnit) () {
+        self.addresses.release();
+        self.children.release();
+        self.program.release()
+    },
+
+    row* = (self: MutPtr<DebugUnit>, source: Slice<u8>, offset: usize, pc: usize) bool {
+        self.path_length == 0 ? true
+        source.len() < offset ? false
+        previous = self.position;
+        next = previous.at(source, offset, pc);
+        previous.line == next.line && self.program.len() != 0 ? true
+        self.position.replace(next);
+        advance_pc(self.program, previous.pc, pc) && advance_line(self.program, previous.line, next.line) &&
+            self.program.byte(1)
+    },
+
+    // Imported template bodies have no local source path. Clear the current
+    // line so a debugger never attributes them to the preceding function.
+    unmapped* = (self: MutPtr<DebugUnit>, pc: usize) bool {
+        self.path_length == 0 || self.position.line == 0 ? true
+        previous = self.position.replace(SourcePosition(offset: 0, line: 0, pc: pc));
+        advance_pc(self.program, previous.pc, pc) && advance_line(self.program, previous.line, 0) &&
+            self.program.byte(1)
+    },
+
+    function* = (self: MutPtr<DebugUnit>, source: Slice<u8>, name: Span, pc: usize, size: usize) bool {
+        self.path_length == 0 ? true
+        !self.row(source, name.begin, pc) ? false
+        address = self.children.len() + 1;
+        line = self.position.line;
+        self.addresses.push_mut(DebugAddress(offset: address)) &&
+            self.children.byte(2) && self.children.u64(pc) && self.children.u32(size) &&
+            self.children.range(source, name.begin, name.end - name.begin) && self.children.byte(0) &&
+            self.children.byte(1) && self.children.u32(line)
+    },
+
+    end* = (self: MutPtr<DebugUnit>, pc: usize) bool {
+        self.addresses.len() == 0 ? true
+        last = self.position.pc;
+        // DW_LNE_end_sequence makes the end of this module exclusive.
+        advance_pc(self.program, last, pc) && self.program.byte(0) && self.program.byte(1) && self.program.byte(1)
+    },
+
+    // Compile unit header, abbreviation number, statement offset, PC range and name.
+    children_offset = (self: Ptr<DebugUnit>) usize { Dwarf.unit_pc + 12 + self.path_length + 1 },
+
+    // Six line parameters, twelve opcode lengths, directory and file tables.
+    line_header = (self: Ptr<DebugUnit>) usize { 6 + 12 + 1 + self.path_length + 5 },
+    line_pc = (self: Ptr<DebugUnit>) usize { 10 + self.line_header() + 3 },
+
+    layout* = (self: Ptr<DebugUnit>) DebugLayout {
+        self.addresses.len() == 0 ? DebugLayout(info: 0, line: 0, relocations: 0)
+        DebugLayout(info: self.children_offset() + self.children.len() + 1,
+            line: self.line_pc() + 8 + self.program.len(), relocations: self.addresses.len() + 2)
+    },
+}
+
+debug_unit* = (mem: SystemAllocator, path_length: usize) DebugUnit {
+    DebugUnit(path_length: path_length, position: SourcePosition(offset: 0, line: 1, pc: 0),
+        addresses: records<DebugAddress>(mem), children: mach_bytes(mem), program: mach_bytes(mem))
+}
+
+debug_headers* = (out: MutPtr<MachBytes>, self: DebugLayout, address: usize, offset: usize, reloc: usize) bool {
+    self.info == 0 ? true
+    info_count = self.relocations - (self.relocations != 0).as_usize();
+    base = Dwarf.abbrev_bytes;
+    line = base + self.info;
+    debug_section(out, Dwarf.abbrev, address, offset, base, 0, 0) &&
+        debug_section(out, Dwarf.info, address + base, offset + base, self.info, reloc, info_count) &&
+        debug_section(out, Dwarf.line, address + line, offset + line, self.line,
+            reloc + info_count * 8, self.relocations - info_count)
+}
+
+debug_write* = (out: MutPtr<MachBytes>, self: Ptr<DebugUnit>, size: usize, path: Slice<u8>) bool {
+    layout = self.layout();
+    layout.info == 0 ? true
+    debug_abbrev(out) && out.u32(layout.info - 4) && out.byte(Dwarf.version) && out.zeros(5) &&
+        out.byte(8) && out.byte(1) && out.u32(0) && out.u64(0) && out.u32(size) &&
+        out.write(path) && out.byte(0) && out.append_buffer(self.children) && out.byte(0) &&
+        out.u32(layout.line - 4) && out.byte(Dwarf.version) && out.byte(0) && out.u32(self.line_header()) &&
+        out.byte(1) && out.byte(1) && out.byte(1) && out.byte(0) && out.byte(1) && out.byte(13) &&
+        out.byte(0) && out.byte(1) && out.byte(1) && out.byte(1) && out.byte(1) && out.zeros(3) &&
+        out.byte(1) && out.zeros(2) && out.byte(1) && out.byte(0) && out.write(path) && out.zeros(5) &&
+        // DW_LNE_set_address. The linker relocates the origin once per module.
+        out.byte(0) && out.byte(9) && out.byte(2) && out.u64(0) && out.append_buffer(self.program)
+}
+
+debug_relocations* = (out: MutPtr<MachBytes>, self: Ptr<DebugUnit>) bool {
+    left ::= self.addresses.len();
+    left == 0 ? true
+    while(left != 0, {
+        left = left - 1;
+        !text_reference(out, self.children_offset() + self.addresses.at(left).offset) ? false
+    });
+    text_reference(out, Dwarf.unit_pc) && text_reference(out, self.line_pc())
+}

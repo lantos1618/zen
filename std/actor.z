@@ -1,0 +1,11 @@
+{mailbox} = @pkg.std.mailbox
+{start_actor} = @pkg.std.actor_native
+
+spawn = (parent: Address, kind: usize, argument: usize) bool {
+    !parent.valid() ? false
+    inbox = mailbox();
+    !inbox.valid() ? false
+    start_actor(inbox, parent, kind, argument) ? true
+    inbox.close();
+    false
+}

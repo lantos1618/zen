@@ -1,0 +1,6 @@
+{Address, Mailbox} = @pkg.std.mailbox
+
+// Programs that spawn supply actor_main* = (actor: Actor) () and may dispatch on kind.
+// Each detached actor owns a fresh inbox, closed automatically when actor_main returns.
+Actor* = { inbox*: Mailbox, parent*: Address, kind*: usize, argument*: usize }
+spawn*: (parent: Address, kind: usize, argument: usize) bool

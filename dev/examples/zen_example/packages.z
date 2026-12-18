@@ -1,0 +1,1 @@
+chart = StaticLibrary(source: "vendor/bar.z")

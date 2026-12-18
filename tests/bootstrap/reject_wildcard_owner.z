@@ -1,4 +1,4 @@
-{DynVec, SystemAllocator} = mem
+{DynVec, SystemAllocator} = @pkg.local.mem
 Entry = | Owned: DynVec<SystemAllocator> | Empty
 
 bad = (entry: Entry) u8 {

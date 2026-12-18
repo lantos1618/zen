@@ -1,5 +1,5 @@
 AppliedType = { count: usize }
-TypeSyntaxNode = | Named | Self | Unit | NumericArgument | Applied: AppliedType
+TypeSyntaxNode = | Named | Unit | NumericArgument | Applied: AppliedType
 
 make_applied = (application: AppliedType) TypeSyntaxNode {
     TypeSyntaxNode.Applied(application)

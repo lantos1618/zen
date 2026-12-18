@@ -1,0 +1,595 @@
+{Artifact} = @pkg.local.artifact
+{BackendTrait, EmitScope, Dependencies} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+{function_symbol} = @pkg.local.link_name
+{Arguments, Assignment, FieldRef, ExprId, MemoryOp, ResultSlot, PayloadBinding, Tagged} = @pkg.local.operands
+{IrNode, BranchWhen, IrBranch, IrSelection, IrCallPlan, IrCallTarget, IrOrder,
+ LoweredBody, IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm, IrMatch, IrGuard, IrTest, LiteralBytes, array_bytes} = @pkg.local.ir
+{TypeCode, TypeId, BinaryOp, negative_magnitude} = @pkg.local.primitives
+{NativeBinding, CheckedSignature, TypeNode, SignatureTable} = @pkg.local.signature_table
+{Span} = @pkg.local.syntax
+{compiler_text_buffer, CompilerTextBuffer, choose_text} = @pkg.local.compiler_text
+
+binary_name = (op: BinaryOp, ty: TypeId) Slice<u8> {
+    op ?
+        | .Equal => "eq "
+        | .NotEqual => "ne "
+        | .LessThan => choose_text(ty.is_float(), "flt ", choose_text(ty.is_signed(), "slt ", "ult "))
+        | .BitAnd => "bit_and "
+        | .BitOr => "bit_or "
+        | .Add => "checked_add "
+        | .Subtract => "checked_sub "
+        | .Multiply => "checked_mul "
+        | .Remainder => "checked_rem "
+        | .Divide => "checked_div "
+}
+
+memory_name = (op: MemoryOp) Slice<u8> {
+    op ? | .View => "view" | .Copy => "copy" | .StoreByte => "store_byte"
+}
+
+branch_name = (when: BranchWhen) Slice<u8> { when ? | .True => "and_then " | .False => "or_else " }
+
+branch_value = (when: BranchWhen) Slice<u8> {
+    when ? | .True => "true" | .False => "false"
+}
+
+IrText = {
+    | open = "("
+    | comma = ", "
+    | colon = ": "
+    | assign = " = "
+    | step_indent = "  "
+    | value_indent = "    "
+
+    | type_id = "t"
+    | function_id = "f"
+    | parameter_id = "p"
+    | step_id = "s"
+    | value_id = "v"
+    | local_id = "@"
+
+    | first_wire_type: usize = 8
+    | bits = " [bits "
+    | minus = "-"
+    | negate = "negate "
+    | slice_type = "Slice<u8>"
+    | owned_address_type = "owned_address"
+    | unit_type = "()"
+
+    | type_decl = "type "
+    | pointer = "ptr "
+    | mutable_pointer = "mutptr "
+    | optional_type = "optional "
+    | result_type = "result "
+    | variant = "variant "
+    | record = "record "
+    | fields_open = " {"
+    | fields_close = "}"
+
+    | external_fn = "\nextern fn "
+    | function = "\nfn "
+    | nested_name = "local_"
+    | returns = ") -> "
+    | quote = "\""
+    | js_import = " = js.import("
+    | c_symbol = " = c.symbol("
+
+    | attribute_open = " ["
+    | attribute_close = "]"
+    | present_tag = " [present-tag "
+    | nested = " [nested]"
+    | exported = " [exported]"
+    | owner = "owner "
+    | specialization = "specialization "
+    | capture = "capture "
+    | receiver = "receiver "
+    | propagate = " [propagate]"
+
+    | call = "call "
+    | memory = "memory."
+
+    | bytes_open = "bytes("
+    | record_open = "record("
+    | field = "field "
+    | slot = " slot "
+    | ok = "ok "
+    | error = "err "
+    | none = "none"
+    | some = "some "
+    | unit = "unit"
+
+    | load = "load "
+    | consume_value = "consume "
+    | replace = "replace "
+    | widen = "widen "
+    | shift_left = "shl "
+    | slice_len = "slice_len "
+    | slice_index = "slice_index "
+    | record_at = "record_at "
+    | record_bytes = "record_bytes "
+    | borrow = "borrow "
+    | logical_not = "not "
+    | try_value = "try "
+    | return_error = "return err as "
+
+    | select = "select "
+    | present = "present "
+    | bind = " bind "
+    | then = " then "
+    | otherwise = " else "
+
+    | eval_open = " [eval "
+    | when = " when "
+    | evaluate_right = " eval "
+    | eval_order = " [eval in order "
+    | eval_first = " [eval first "
+    | temporary = "temporary "
+    | values = "  values:\n"
+
+    | entry = "  entry "
+    | let_mutable = "let mut "
+    | let_local = "let "
+    | set_local = "set "
+    | evaluate = "eval "
+    | return_value = "return "
+    | next = " next "
+    | test = "if "
+    | then_return = " then return "
+    | loop = "loop "
+
+    | match_result = "match_result "
+    | match_variant = "match_variant "
+    | case_tag = "    case "
+    | ok_arm = "    ok"
+    | error_arm = "    err"
+    | arm_return = " -> return "
+
+    | backend_header = "backend-ir 1\n"
+    | tags = "tags t"
+    | link = "link f"
+}
+
+wire_type = (ty: TypeId) usize {
+    ty.index < TypeCode.first_arena_type ? ty.index
+    IrText.first_wire_type + (ty.index - TypeCode.first_arena_type)
+}
+
+write_type = (output: CompilerTextBuffer, prefix: Slice<u8>, type_id: TypeId) CompilerTextBuffer {
+    writer = output.append_text(prefix);
+    (type_id.index != 0 && type_id.index < TypeCode.slice) ? writer.append_text(type_id.scalar_name())
+    (type_id.index == TypeCode.slice) ? writer.append_text(IrText.slice_type)
+    (type_id.index == TypeCode.owned_address) ? writer.append_text(IrText.owned_address_type)
+    (type_id.index == TypeCode.unit) ? writer.append_text(IrText.unit_type)
+    writer.append_number(IrText.type_id, wire_type(type_id))
+}
+
+write_value = (writer: CompilerTextBuffer, value: ExprId) CompilerTextBuffer {
+    writer.append_number(IrText.value_id, value.index)
+}
+
+write_step_id = (writer: CompilerTextBuffer, prefix: Slice<u8>, id: IrFlowId) CompilerTextBuffer {
+    writer.append_text(prefix).append_number(IrText.step_id, id.index)
+}
+
+write_operand = (writer: CompilerTextBuffer, prefix: Slice<u8>, value: ExprId) CompilerTextBuffer {
+    write_value(writer.append_text(prefix), value)
+}
+
+write_operands = (writer: CompilerTextBuffer, prefix: Slice<u8>, left: ExprId, right: ExprId) CompilerTextBuffer {
+    write_operand(write_operand(writer, prefix, left), IrText.comma, right)
+}
+
+write_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: Span) CompilerTextBuffer {
+    writer.append_span(body.source, name).append_number(IrText.local_id, body.local_id(name))
+}
+
+write_record_type = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, declaration: CheckedSignature) CompilerTextBuffer {
+    variant = declaration.is_variant();
+    kind = writer.append_choice(variant, IrText.variant, IrText.record);
+    source = signatures.declaration_source(declaration);
+    output ::= kind.append_span(source, declaration.name).append_text(IrText.fields_open);
+    index :: usize = 0;
+    count = variant ? | true => declaration.constants.count | false => declaration.record.count;
+    while(index < count && !output.failed, {
+        member = output.comma(index).append_unsigned(index).space();
+        output = write_member(member, signatures, declaration, source, index);
+        index = index + 1;
+    });
+    closed = output.append_text(IrText.fields_close);
+    !variant ? closed
+    tag = signatures.compact_variant_tag(declaration);
+    !(tag < declaration.constants.count) ? closed
+    closed.append_number(IrText.present_tag, tag).append_text(IrText.attribute_close)
+}
+
+write_member = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, declaration: CheckedSignature,
+                source: Slice<u8>, index: usize) CompilerTextBuffer {
+    // Cases without payloads live only in the constant table for a tag-only variant.
+    (declaration.record.count == 0) ? writer.append_span(source, table.constant(declaration.constants, index).name)
+    field = table.field(declaration.record, index);
+    named = writer.append_span(source, field.name);
+    (field.type_id.index == 0) ? named
+    write_type(named, IrText.colon, field.type_id)
+}
+
+write_type_node = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, node: TypeNode) CompilerTextBuffer {
+    node ?
+        | .Nominal(nominal) => write_record_type(writer, signatures, signatures.at(nominal.signature_index))
+        | .Ptr(pointee) => write_type(writer, IrText.pointer, pointee)
+        | .MutPtr(pointee) => write_type(writer, IrText.mutable_pointer, pointee)
+        | .Optional(payload) => write_type(writer, IrText.optional_type, payload)
+        | .Result(cases) => write_type(write_type(writer, IrText.result_type, cases.ok), IrText.comma, cases.error)
+}
+
+write_types = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>) CompilerTextBuffer {
+    output ::= writer;
+    index :: usize = 0;
+    while(index < signatures.type_slot_count() && !output.failed, {
+        type_id = TypeId(index: TypeCode.first_arena_type + index);
+        output = write_type_entry(output, signatures, type_id);
+        index = index + 1;
+    });
+    output
+}
+
+write_type_entry = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
+    signatures.type_slot(type_id) ? .Some(slot) =>
+        write_type_node(write_type(writer, IrText.type_decl, type_id).assignment(),
+            signatures, slot.node).newline()
+    writer.fail()
+}
+
+write_signature = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize) CompilerTextBuffer {
+    signature = signatures.at(index);
+    prefix = writer.append_choice(signature.body == 0, IrText.external_fn, IrText.function);
+    source = signatures.declaration_source(signature);
+    label = prefix.append_number(IrText.function_id, index).space();
+    named = signature.is_nested() ?
+        | true => label.append_number(IrText.nested_name, signatures.nested_label(signature))
+        | false => label.append_span(source, signature.name);
+    output ::= named.open_paren();
+    slot :: usize = 0;
+    while(slot < signature.parameters.count && !output.failed, {
+        param = signatures.parameter(signature.parameters, slot);
+        parameter = output.comma(slot).append_number(IrText.parameter_id, slot);
+        output = write_type(parameter, IrText.colon, param.type_id);
+        slot = slot + 1;
+    });
+    typed = write_type(output, IrText.returns, signature.result_type);
+    write_signature_details(typed, source, signature).newline()
+}
+
+write_signature_details = (writer: CompilerTextBuffer, source: Slice<u8>, signature: CheckedSignature) CompilerTextBuffer {
+    signature.is_nested() ? writer.append_text(IrText.nested)
+    exported = writer.append_if(IrText.exported, signature.exported != 0);
+    owner = write_type_attribute(exported, IrText.owner, signature.method_owner);
+    instance = write_type_attribute(owner, IrText.specialization, signature.argument_type);
+    (signature.native.symbol.end == 0) ? instance
+    binding = instance.append_choice(signature.native.javascript(), IrText.js_import, IrText.c_symbol)
+        .append_span(source, signature.native.header).comma_space();
+    signature.native.js_member() ? (binding.append_text(IrText.quote).append_span(source, signature.name)
+        .append_text(IrText.quote).close_paren())
+    binding.append_span(source, signature.native.symbol).close_paren()
+}
+
+write_type_attribute = (writer: CompilerTextBuffer, label: Slice<u8>, type_id: TypeId) CompilerTextBuffer {
+    (type_id.index == 0) ? writer
+    write_type(writer.append_text(IrText.attribute_open), label, type_id).append_text(IrText.attribute_close)
+}
+
+start_ir_output = (signatures: Ptr<SignatureTable>) CompilerTextBuffer {
+    output ::= write_types(compiler_text_buffer(signatures.mem()), signatures);
+    index :: usize = 0;
+    while(index < signatures.len() && !output.failed, {
+        signature = signatures.at(index);
+        output = signature.body == 0 && signature.has_link_name() ?
+            | true => write_signature(output, signatures, index)
+            | false => output;
+        index = index + 1;
+    });
+    output
+}
+
+write_call_target = (writer: CompilerTextBuffer, target: IrCallTarget) CompilerTextBuffer {
+    target ?
+        | .Function(id) => writer.append_text(IrText.call).append_number(IrText.function_id, id.index)
+        | .Memory(memory) => writer.append_text(IrText.memory).append_text(memory_name(memory.op))
+}
+
+write_call = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, plan: IrCallPlan) CompilerTextBuffer {
+    output ::= write_call_target(writer, plan.target).open_paren();
+    slot :: usize = 0;
+    while(slot < plan.arguments.count && !output.failed, {
+        operand = body.call_operand(plan, slot);
+        output = write_type_attribute(write_value(output.comma(slot), operand.value), IrText.capture, operand.temporary_type);
+        slot = slot + 1;
+    });
+    output.close_paren().append_if(IrText.propagate, plan.propagates != 0)
+}
+
+write_record = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, fields: Arguments) CompilerTextBuffer {
+    output ::= writer.append_text(IrText.record_open);
+    index :: usize = 0;
+    while(index < fields.count && !output.failed, {
+        argument = body.argument(fields, index);
+        slot = output.comma(index).append_unsigned(argument.slot).colon_space();
+        output = write_value(slot, argument.value);
+        index = index + 1;
+    });
+    output.close_paren()
+}
+
+write_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, bytes: LiteralBytes) CompilerTextBuffer {
+    writer.append_text(IrText.bytes_open).append_literal(body, bytes, IrText.comma).close_paren()
+}
+
+write_tagged_value = (writer: CompilerTextBuffer, value: Tagged) CompilerTextBuffer {
+    value.family ?
+        | .Optional => write_optional_value(writer, value.payload)
+        | .Result => write_operand(writer, choose_text(value.tag == ResultSlot.ok, IrText.ok, IrText.error), value.payload)
+        | .Variant => write_variant_value(writer, value.tag, value.payload)
+}
+
+write_optional_value = (writer: CompilerTextBuffer, payload: ExprId) CompilerTextBuffer {
+    (payload.index == 0) ? writer.append_text(IrText.none)
+    write_operand(writer, IrText.some, payload)
+}
+
+write_variant_value = (writer: CompilerTextBuffer, tag: usize, payload: ExprId) CompilerTextBuffer {
+    value = writer.append_number(IrText.variant, tag);
+    (payload.index == 0) ? value
+    write_operand(value, IrText.open, payload).close_paren()
+}
+
+write_field = (writer: CompilerTextBuffer, field: FieldRef) CompilerTextBuffer {
+    receiver = write_operand(writer, IrText.field, field.receiver);
+    slot = receiver.append_number(IrText.slot, field.slot);
+    write_type_attribute(slot, IrText.receiver, field.receiver_type)
+}
+
+integer_text = (writer: CompilerTextBuffer, ty: TypeId, value: usize) CompilerTextBuffer {
+    magnitude = negative_magnitude(value);
+    ty.is_signed() && magnitude != 0 ? writer.append_number(IrText.minus, magnitude)
+    writer.append_unsigned(value)
+}
+
+write_operation = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrNode, ty: TypeId) CompilerTextBuffer {
+    node ?
+        | .Parameter(index) => writer.append_number(IrText.parameter_id, index)
+        | .Local(local) => write_local(writer.append_text(IrText.load), body, local.name)
+        | .Integer(value) => integer_text(writer, ty, value)
+        | .Decimal(literal) => writer.append_span(body.source, literal.span)
+            .append_number(IrText.bits, literal.bits).append_text(IrText.attribute_close)
+        | .Negate(value) => write_operand(writer, IrText.negate, value)
+        | .ByteArray(span) => write_literal(writer, body, array_bytes(span))
+        | .Consume(value) => write_operand(writer, IrText.consume_value, value)
+        | .StaticBytes(bytes) => write_literal(writer, body, body.string_bytes(bytes))
+        | .Tagged(value) => write_tagged_value(writer, value)
+        | .Record(fields) => write_record(writer, body, fields)
+        | .Replace(op) => write_operands(writer, IrText.replace, op.place, op.replacement.value)
+        | .Widen(value) => write_operand(writer, IrText.widen, value)
+        | .Shift(shift) => write_operand(writer, IrText.shift_left, shift.value)
+            .comma_space().append_unsigned(shift.count)
+        | .Field(field) => write_field(writer, field)
+        | .Binary(binary) => write_operands(writer, binary_name(binary.op, body.type_of(binary.left)), binary.left, binary.right)
+        | .SliceLength(value) => write_operand(writer, IrText.slice_len, value)
+        | .SliceIndex(index) => write_operands(writer, IrText.slice_index, index.slice, index.offset)
+        | .RecordAt(index) => write_operands(writer, IrText.record_at, index.slice, index.offset)
+        | .RecordBytes(value) => write_operand(writer, IrText.record_bytes, value)
+        | .Unit => writer.append_text(IrText.unit)
+        | .Borrow(value) => write_operand(writer, IrText.borrow, value)
+        | .Not(value) => write_operand(writer, IrText.logical_not, value)
+        | .Branch(branch) => write_branch(writer, branch)
+        | .Call(plan) => write_call(writer, body, plan)
+        | .Select(selection) => write_selection(writer, body, selection)
+        | .Try(attempt) => write_type_attribute(write_operand(writer, IrText.try_value, attempt.operand.value),
+            IrText.return_error, attempt.return_type)
+}
+
+write_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, binding: PayloadBinding) CompilerTextBuffer {
+    (binding.name.end == 0) ? writer
+    named = write_local(writer.append_text(IrText.bind), body, binding.name);
+    write_type(named, IrText.colon, binding.type_id)
+}
+
+write_test = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, test: IrTest) CompilerTextBuffer {
+    prefix = writer.append_if(IrText.present, !test.is_boolean());
+    write_binding(write_value(prefix, test.subject.value), body, test.binding)
+}
+
+write_selection = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
+    bound = write_test(writer.append_text(IrText.select), body, selection.test);
+    on_true = write_operand(bound, IrText.then, selection.when_true);
+    write_operand(on_true, IrText.otherwise, selection.when_false)
+}
+
+write_branch = (output: CompilerTextBuffer, branch: IrBranch) CompilerTextBuffer {
+    op = branch_name(branch.when);
+    writer = write_operands(output, op, branch.condition.value, branch.right);
+    condition = write_operand(writer, IrText.eval_open, branch.condition.value);
+    right = write_operand(condition.append_text(IrText.when).append_text(branch_value(branch.when)),
+        IrText.evaluate_right, branch.right);
+    right.append_text(IrText.attribute_close)
+}
+
+write_plan = (writer: CompilerTextBuffer, step: IrOrder) CompilerTextBuffer {
+    step ?
+        | .EvaluateFirst(value) => write_operand(writer, IrText.eval_first, value).append_text(IrText.attribute_close)
+        | .OrderedOperands(pair) => write_operands(writer, IrText.eval_order, pair.left.value, pair.right.value)
+            .append_text(IrText.attribute_close)
+        | _ => writer
+}
+
+write_expression = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    expr = body.expr(id);
+    name = write_operand(writer, IrText.value_indent, id);
+    typed = write_type(name, IrText.colon, expr.type_id).assignment();
+    operation = write_operation(typed, body, expr.node, expr.type_id);
+    planned = write_plan(operation, body.order(expr.node));
+    write_type_attribute(planned, IrText.temporary, expr.temporary_type).newline()
+}
+
+write_assignment = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, binding: Assignment,
+                    operation: Slice<u8>) CompilerTextBuffer {
+    name = write_local(writer.append_text(operation), body, binding.name);
+    typed = write_type(name, IrText.colon, binding.type_id);
+    write_operand(typed, IrText.assign, binding.value)
+}
+
+target_or = (target: IrFlowId, fallback: IrFlowId) IrFlowId {
+    (target.index == 0) ? fallback
+    target
+}
+
+write_next = (writer: CompilerTextBuffer, target: IrFlowId) CompilerTextBuffer {
+    write_step_id(writer, IrText.next, target).newline()
+}
+
+write_guard = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard, next: IrFlowId) CompilerTextBuffer {
+    bound = write_test(writer.append_text(IrText.test), body, guard.test);
+    guard.block.index != 0 ? write_flow_branch(bound, body, guard.block, next, IrFlowId(index: 0))
+    taken = write_operand(bound, IrText.then_return, guard.result);
+    write_step_id(taken, IrText.otherwise, next).newline()
+}
+
+write_flow_branch = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, first: IrFlowId,
+                     next: IrFlowId, repeat_at: IrFlowId) CompilerTextBuffer {
+    taken = write_step_id(writer, IrText.then, target_or(first, repeat_at));
+    line = write_step_id(taken, IrText.otherwise, next).newline();
+    write_flow(line, body, first, repeat_at)
+}
+
+write_loop = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, loop: IrLoop, here: IrFlowId, exit: IrFlowId) CompilerTextBuffer {
+    tested = write_operand(writer, IrText.loop, loop.condition);
+    write_flow_branch(tested, body, loop.body, exit, here)
+}
+
+write_arm = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, arm: IrArm) CompilerTextBuffer {
+    bound = write_binding(writer, body, arm.binding);
+    write_operand(bound, IrText.arm_return, arm.result).newline()
+}
+
+write_variant_arm = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, arm: IrMatchArm) CompilerTextBuffer {
+    output ::= writer.append_text(IrText.case_tag);
+    index :: usize = 0;
+    while(index < arm.tags.count && !output.failed, {
+        output = output.comma(index).append_unsigned(body.variant_tag(arm.tags, index));
+        index = index + 1;
+    });
+    write_arm(output, body, arm.exit)
+}
+
+write_match = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
+    result = matched.is_result != 0;
+    label = writer.append_choice(result, IrText.match_result, IrText.match_variant);
+    subject = write_value(label, matched.subject.value);
+    output ::= subject.newline();
+    index :: usize = 0;
+    while(index < matched.arms.count && !output.failed, {
+        arm = body.match_arm(matched.arms, index);
+        output = result ?
+            | true => write_arm(output.append_choice(index == ResultSlot.ok, IrText.ok_arm, IrText.error_arm), body, arm.exit)
+            | false => write_variant_arm(output, body, arm);
+        index = index + 1;
+    });
+    output
+}
+
+write_flow_step = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, here: IrFlowId, step: IrFlowStep,
+                   repeat_at: IrFlowId) CompilerTextBuffer {
+    line = write_step_id(writer, IrText.step_indent, here).colon_space();
+    next = target_or(step.next, repeat_at);
+    step.node ?
+        | .Let(binding) => write_next(write_assignment(line, body, binding,
+            choose_text(binding.writable != 0, IrText.let_mutable, IrText.let_local)), next)
+        | .Set(binding) => write_next(write_assignment(line, body, binding, IrText.set_local), next)
+        | .Evaluate(value) => write_next(write_operand(line, IrText.evaluate, value), next)
+        | .Return(value) => write_operand(line, IrText.return_value, value).newline()
+        | .Guard(guard) => write_guard(line, body, guard, next)
+        | .Loop(loop) => write_loop(line, body, loop, here, next)
+        | .Match(matched) => write_match(line, body, matched)
+}
+
+write_flow = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, first: IrFlowId, repeat_at: IrFlowId) CompilerTextBuffer {
+    output ::= writer;
+    next ::= first;
+    while(next.index != 0 && !output.failed, {
+        step = body.flow_step(next);
+        output = write_flow_step(output, body, next, step, repeat_at);
+        next = step.next;
+    });
+    output
+}
+
+write_ir_body = (writer: MutPtr<CompilerTextBuffer>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+    header = write_signature(writer.take(body.table.mem()), body.table, index);
+    values ::= header.append_text(IrText.values);
+    value :: usize = 0;
+    while(value < body.expression_count() && !values.failed, {
+        value = value + 1;
+        values = write_expression(values, body, ExprId(index: value));
+    });
+    entry = body.entry();
+    start = write_step_id(values, IrText.entry, entry).newline();
+    writer.save(write_flow(start, body, entry, IrFlowId(index: 0)))
+}
+
+// Versioned extension stream includes exact cross-module symbols and tag bounds.
+// Keep the human-readable --emit=ir and embedded Output.TextIr unchanged.
+start_backend_ir = (signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CompilerTextBuffer {
+    output ::= start_ir_output(signatures).append_text(IrText.backend_header);
+    // Embedded IR describes one body and still needs symbols for outside calls.
+    embedded = deps.scope.embedded();
+    count = embedded ? | true => signatures.len() | false => deps.count(signatures);
+    slot :: usize = 0;
+    while(slot < count && !output.failed, {
+        index = embedded ? | true => slot | false => deps.index(slot);
+        output = backend_declaration(output, signatures, index, signatures.at(index));
+        slot = slot + 1;
+    });
+    output
+}
+
+backend_declaration = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize,
+                       signature: CheckedSignature) CompilerTextBuffer {
+    signature.is_variant() ? (writer.append_number(IrText.tags, wire_type(signature.result_type))
+        .space().append_unsigned(signature.constants.count).newline())
+    (!signature.has_link_name()) ? writer
+    prefix = writer.append_number(IrText.link, index).space();
+    function_symbol(prefix, signatures, signature).newline()
+}
+
+TextIr* = { writer:: CompilerTextBuffer }
+new_TextIr* = (scope: EmitScope, table: Ptr<SignatureTable>) TextIr {
+    TextIr(writer: start_ir_output(table))
+}
+
+TextIr.impl(BackendTrait, {
+    include_callees* = (self: Ptr<TextIr>) bool { false },
+    supports* = (self: Ptr<TextIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+    emit* = (self: MutPtr<TextIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        write_ir_body(self.writer, index, body)
+    },
+    finish* = (self: TextIr, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        self.writer.finish()
+    },
+    release* = (self: TextIr) () { self.writer.release() }
+})
+
+BackendIr* = { writer:: CompilerTextBuffer }
+new_BackendIr* = (scope: EmitScope, table: Ptr<SignatureTable>) BackendIr {
+    BackendIr(writer: compiler_text_buffer(table.mem()))
+}
+
+BackendIr.impl(BackendTrait, {
+    include_callees* = (self: Ptr<BackendIr>) bool { false },
+    supports* = (self: Ptr<BackendIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+    emit* = (self: MutPtr<BackendIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        write_ir_body(self.writer, index, body)
+    },
+    finish* = (self: BackendIr, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        start_backend_ir(table, deps).append_writer(self.writer).finish()
+    },
+    release* = (self: BackendIr) () { self.writer.release() }
+})

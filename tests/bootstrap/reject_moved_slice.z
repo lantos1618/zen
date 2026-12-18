@@ -1,4 +1,4 @@
-{DynVec, dyn_vec, system_allocator, SystemAllocator} = mem
+{DynVec, dyn_vec, system_allocator, SystemAllocator} = @pkg.local.mem
 
 read_and_release = (bytes: Slice<u8>, owner: DynVec<SystemAllocator>) usize {
     len = bytes.len();

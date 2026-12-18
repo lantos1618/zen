@@ -1,0 +1,12 @@
+AreaTrait*<T> = { area: (shape: T) usize }
+
+Tile* = { width: usize, height: usize }
+
+Tile.impl(AreaTrait, {
+    area* = (tile: Tile) usize { tile.width * tile.height }
+})
+
+main* = () usize {
+    tile = Tile(width: 7, height: 6);
+    tile.area()
+}

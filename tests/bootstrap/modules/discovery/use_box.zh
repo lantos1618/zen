@@ -1,3 +1,5 @@
+{Boxed} = @pkg.local.boxed
+
 Atom* = { value*: usize }
 
 make*: (value: usize) Boxed<Atom>

@@ -1,0 +1,7 @@
+{CompileError} = @pkg.local.diagnostic
+{SignatureTable, CheckedSignature} = @pkg.local.signature_table
+{CompilerTextBuffer} = @pkg.local.compiler_text
+
+export_name*: (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer
+function_symbol*: (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer
+check_output_symbols*: (signatures: Ptr<SignatureTable>) Res<CompileError>

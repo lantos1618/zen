@@ -1,0 +1,20 @@
+{Pack, Tiny, Wide, Large, inspect_stack, Pair, Triple, Floats, permute} = @pkg.local.host
+
+digits* = (a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize,
+           p: Pack, k: u8, q: Pack, l: u8) usize {
+    p.c.as_usize() + k.as_usize() * 10 + q.b.as_usize() * 100 + l.as_usize() * 1000
+}
+
+send* = () usize {
+    inspect_stack(1, 2, 3, 4, 5, 6, 7, 8, 9, 1000, 11, Pack(a: 12, b: 13, c: 14), 15, Tiny(n: 16),
+        Wide(a: 17, b: 18, c: 19, d: 20, e: 21), 22, Large(x: 23, y: 24, z: 25), 26)
+}
+
+// The third aggregate spills. A nested three-double result still uses d0-d2.
+swap* = (p: Pair) Pair { Pair(x: p.y, y: p.x) }
+triples* = (a: Triple, b: Triple, c: Triple) Triple {
+    p = permute(c, a, b);
+    Triple(pair: swap(p.pair), z: p.z)
+}
+sum_stack* = (a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32,
+              i: f32, p: Floats, tail: f32) f32 { i + p.a + p.b + p.c + tail }

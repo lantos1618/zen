@@ -1,0 +1,9 @@
+{count_lines, count_words} = @pkg.local
+{draw_bar} = @pkg.remote.chart
+
+main* = () u8 {
+    text = "One small example\nTwo local modules";
+    !draw_bar("Lines ", count_lines(text)) ? 1
+    !draw_bar("Words ", count_words(text)) ? 1
+    0
+}

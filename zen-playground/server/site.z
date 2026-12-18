@@ -1,0 +1,113 @@
+{Socket} = @pkg.std.sock
+{DynVec, SystemAllocator, system_allocator, dyn_vec} = @pkg.std.mem
+{HttpStatus} = @pkg.std.http
+{Head, HttpLimit, parse, path_is} = @pkg.local.http_policy
+{request, output_limit} = @pkg.local.request
+{respond, compiled, problem} = @pkg.local.reply
+{quoted} = @pkg.std.json
+{append_text} = @pkg.std.io
+{read_file, begin_job, Run, ProcessExit, output_bytes, end_job} = @pkg.std.process
+
+Http = {
+    | unavailable = "Could not run the Zen compiler."
+    | invalid = "Invalid compile request."
+    | malformed = "Malformed HTTP request."
+    | forbidden = "Only local, same-origin requests are allowed."
+    | media = "Expected application/json."
+    | body_limit = "Request exceeds 128 KiB."
+    | header_limit = "Request headers exceed 8 KiB."
+    | missing = "Unknown resource."
+    | timeout = "Compilation timed out after four seconds."
+    | too_large = "Compiler output exceeds 2 MiB."
+    | javascript = "text/javascript"
+    | json = "application/json"
+}
+
+Request = { bytes:: DynVec<SystemAllocator> }
+
+serve_client* = (client: Socket, port: usize, input: DynVec<SystemAllocator>) DynVec<SystemAllocator> {
+    data ::= Request(bytes: input);
+    receive(client, port, data);
+    data.bytes.truncate_bytes(0)
+}
+
+receive = (client: Socket, port: usize, data: MutPtr<Request>) bool {
+    while(data.bytes.len() < HttpLimit.header, {
+        remaining = HttpLimit.header - data.bytes.len();
+        !client.read(data.bytes, remaining) ? false
+        head = parse(data.bytes.slice(), port);
+        head.status != HttpStatus.none ? handle(client, data, head)
+    });
+    problem(client, HttpStatus.request_header_fields_too_large, Http.header_limit)
+}
+
+reject = (client: Socket, status: usize) bool {
+    status == HttpStatus.forbidden ? problem(client, status, Http.forbidden)
+    status == HttpStatus.unsupported_media_type ? problem(client, status, Http.media)
+    status == HttpStatus.payload_too_large ? problem(client, status, Http.body_limit)
+    status == HttpStatus.request_header_fields_too_large ? problem(client, status, Http.header_limit)
+    problem(client, status, Http.malformed)
+}
+
+handle = (client: Socket, data: MutPtr<Request>, head: Head) bool {
+    head.status != HttpStatus.ok ? reject(client, head.status)
+    !head.post ? get(client, head, data.bytes.slice())
+    !path_is(head, data.bytes.slice(), "/compile") ? problem(client, HttpStatus.not_found, Http.missing)
+    end = head.body + head.length;
+    while(data.bytes.len() < end, {
+        remaining = end - data.bytes.len();
+        !client.read(data.bytes, remaining) ? problem(client, HttpStatus.bad_request, Http.invalid)
+    });
+    !begin_job() ? problem(client, HttpStatus.internal_server_error, Http.unavailable)
+    sent = compile_request(client, head, data.bytes.slice());
+    end_job();
+    sent
+}
+
+compile_request = (client: Socket, head: Head, data: Slice<u8>) bool {
+    request(data, head.body, head.length) ? .Some(run) => reply(client, run)
+    problem(client, HttpStatus.bad_request, Http.invalid)
+}
+
+reply = (client: Socket, run: Run) bool {
+    run.exit ?
+        | .Success => compiled(client, true, output_bytes(), run.elapsed_us)
+        | .Nonzero => compiled(client, false, output_bytes(), run.elapsed_us)
+        | .Timeout => problem(client, HttpStatus.gateway_timeout, Http.timeout)
+        | .OutputLimit => problem(client, HttpStatus.payload_too_large, Http.too_large)
+        | .Failed => problem(client, HttpStatus.internal_server_error, Http.unavailable)
+}
+
+asset = (name: Slice<u8>) Slice<u8> { read_file(name, output_limit()) }
+
+// Only these literal asset names can reach the filesystem.
+get = (client: Socket, head: Head, data: Slice<u8>) bool {
+    path_is(head, data, "/") ? respond(client, HttpStatus.ok, "text/html", asset("index.html"))
+    path_is(head, data, "/style.css") ? respond(client, HttpStatus.ok, "text/css", asset("style.css"))
+    path_is(head, data, "/examples.json") ? examples(client)
+    path_is(head, data, "/browser.js") ? script(client, "browser.js")
+    path_is(head, data, "/runtime.js") ? script(client, "runtime.js")
+    path_is(head, data, "/app.js") ? script(client, "app.js")
+    path_is(head, data, "/project.js") ? script(client, "project.js")
+    path_is(head, data, "/editor.js") ? script(client, "editor.js")
+    path_is(head, data, "/worker.js") ? script(client, "worker.js")
+    problem(client, HttpStatus.not_found, Http.missing)
+}
+
+script = (client: Socket, name: Slice<u8>) bool { respond(client, HttpStatus.ok, Http.javascript, asset(name)) }
+
+examples = (client: Socket) bool {
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = example_files(out) && respond(client, HttpStatus.ok, Http.json, out.slice());
+    out.release();
+    ok
+}
+
+example_files = (out: MutPtr<DynVec<SystemAllocator>>) bool {
+    append_text(out, "{\"sunset\":{\"main.z\":") && quoted(out, asset("examples/sunset/main.z")) &&
+    append_text(out, ",\"scene.z\":") && quoted(out, asset("examples/sunset/scene.z")) &&
+    append_text(out, "},\"hello\":{\"main.z\":") && quoted(out, asset("examples/hello/main.z")) &&
+    append_text(out, "},\"overflow\":{\"main.z\":") && quoted(out, asset("examples/overflow/main.z")) &&
+    append_text(out, "},\"plasma\":{\"main.z\":") && quoted(out, asset("examples/plasma/main.z")) &&
+    append_text(out, "},\"traits\":{\"main.z\":") && quoted(out, asset("examples/traits/main.z")) && append_text(out, "}}")
+}

@@ -1,6 +1,0 @@
-{LoweredBody} = ir
-{SignatureTable} = signature_table
-{TextWriter} = text_writer
-
-start_ir_output*: (signatures: Ptr<SignatureTable>) TextWriter
-write_ir_body*: (writer: TextWriter, signatures: Ptr<SignatureTable>, index: usize, body: LoweredBody) TextWriter

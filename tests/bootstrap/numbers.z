@@ -5,6 +5,11 @@ literal_i64* = () i64 { -9223372036854775808 }
 literal_isize* = () isize { -9223372036854775808 }
 literal_u64* = () u64 { 0xffffffffffffffff }
 
+widen_shift* = (a: u32) usize { (a << 31).as_usize() }
+widen_u64* = (a: u64) usize { a.as_usize() }
+signed_order* = (a: i32) bool { -2 < a && !(1 < -1) }
+signed_sub* = (a: i16, b: i16) i16 { a - b }
+signed_mul* = (a: i32, b: i32) i32 { a * b }
 add_u32* = (a: u32, b: u32) u32 { a + b }
 sub_u8* = (a: u8, b: u8) u8 { a - b }
 mul_u16* = (a: u16, b: u16) u16 { a * b }

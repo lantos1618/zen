@@ -1,8 +1,8 @@
 # Zen bytes, memory, and concurrency
 
-[Language reference](language-reference.md) · [Compiler reference](compiler-reference.md) · [C++ prototype](../experiments/packet-mailbox/cpp_packet_mailbox.cpp)
+[Language reference](language-reference.md) · [Compiler reference](compiler-reference.md)
 
-Zen's runtime design follows bytes from storage through decoding, typed computation, and output. The Zen listings show proposed library APIs. The C++ prototype exercises the frame decoder, allocator, and mailbox.
+Zen's runtime design follows bytes from storage through decoding, typed computation, and output. The Zen listings show proposed library APIs.
 
 ## Byte I/O and typed streams
 
@@ -32,7 +32,7 @@ emit_frame_summary = (out: MutPtr<Writer>, frame: FrameView, checksum: u8) Res<W
 | `line("r{index}")` | Write formatted text followed by one LF. The same progress and error rules apply to the entire line. |
 | `flush()` and `finish()` | A buffered writer flushes pending bytes downstream. A framing adapter can finish its format and report any final error. The caller owns these operations and the endpoint's lifetime. |
 
-The whole-output methods return `Res<WriteError>`. `.None` means the writer accepted the output and `.Some(error)` carries the reason and accepted byte count. The lower-level `write_some` returns `Res<usize, WriteError>` because a successful call supplies a count. [Mutable outputs experiment](../experiments/mutable-outputs/README.md)
+The whole-output methods return `Res<WriteError>`. `.None` means the writer accepted the output and `.Some(error)` carries the reason and accepted byte count. The lower-level `write_some` returns `Res<usize, WriteError>` because a successful call supplies a count.
 
 The checker resolves interpolation expressions and format specifiers. The standard library writes literal fragments and formats scalars into the selected writer using fixed scratch space where needed. Built-in formatting can run without allocating a temporary string. The destination controls buffering and allocation. For example, `out.line("hash={hash:016x}")` checks the hex format against the type of `hash`.
 
@@ -56,9 +56,9 @@ A byte is a `u8`. Fixed-width integers are two's-complement bit patterns with si
 | `+`, `-`, `*` | Checked arithmetic. Use `+%`, `-%`, `*%` for modulo arithmetic at the declared width. |
 | `popcount`, `clz`, `ctz` | Proposed operations in `std.bits`. Counting leading or trailing zeros on zero returns the operand width. |
 
-`std.mem` provides `Slice<T>`, a borrowed immutable range. Use indexing for a byte when the index is a program invariant. Use checked utilities such as `get` or `cut(offset, length)` for offsets derived from input. These return `Res` and allocate nothing. An empty cut at the end succeeds. Bounds checks use `offset <= len` and `length <= len - offset` before computing a new address. The same rule applies to endian loads and stores. If a fixed-width slice store fails its bounds check, it leaves the destination bytes unchanged.
+`Slice<u8>` is a built-in view over borrowed immutable bytes. No import is needed. Use indexing for a byte when the index is a program invariant. The proposed checked helpers `get` and `cut(offset, length)` handle offsets derived from input. These return `Res` and allocate nothing. An empty cut at the end succeeds. Bounds checks use `offset <= len` and `length <= len - offset` before computing a new address. The same rule applies to endian loads and stores. If a fixed-width slice store fails its bounds check, it leaves the destination bytes unchanged.
 
-The first `std.bytes` module exports `read_u16_be` and `read_u16_le`. Both take a borrowed byte slice, accept unaligned offsets, and return `Res.None()` when fewer than two bytes remain. The bootstrap builds it as the local `bytes` product. Wider loads, stores, and the dotted `std.bytes` import are planned. [Byte module](../std/bytes.z) · [Standard library manifest](../std/Package.z)
+The `bytes` module exports `read_u16_be` and `read_u16_le`. Both take a borrowed byte slice, accept unaligned offsets, and return `Res.None()` when fewer than two bytes remain. Select the readers from `@pkg.std.bytes` in a package build or use `--interfaces std` for single-module emission. Wider loads and stores are planned. [Byte module](../std/bytes.z) · [Standard library manifest](../std/Package.z)
 
 Keep the scalar implementations as the reference for future SIMD utilities such as finding a byte, comparing ranges, or reducing a block with XOR. A vectorized implementation must handle the tail within the original bounds. The C emitter must preserve Zen's widths despite integer promotion and guard shift counts before executing a C shift. [IR integer semantics](compiler-reference.md#b1-values-and-arithmetic) · [C draft, sections 6.3.1.1 and 6.5.7](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
 
@@ -75,11 +75,10 @@ Keep the scalar implementations as the reference for future SIMD utilities such 
 On a stream, a partial header or payload asks for more bytes. After reading the header, reject a length above the configured limit before reserving payload storage. EOF with no pending bytes ends the stream. EOF partway through a frame reports truncation. A complete frame exposes its payload as a slice while the backing bytes stay live. The consumer can process that view immediately or move the backing buffer and the payload range across an actor boundary once the borrow ends.
 
 ```zen
-{Slice} = std.mem
-{read_u16_be} = std.bytes
+{read_u16_be} = @pkg.std.bytes
 
 tag_kind = (tag: u8) u8 {
-    tag >> 5
+    tag / 32
 }
 
 tag_flags = (tag: u8) u8 {
@@ -91,7 +90,7 @@ payload_size = (wire: Slice<u8>) Res<u16> {
 }
 ```
 
-The endian read bounds-checks two bytes, then combines them as `(high_u16 << 8) | low_u16`. Widen each byte before the shift. At offset 1 there is no requirement that the input has `u16` alignment. A wire header stays a byte range. Decoded fields can live in registers or ordinary typed objects whose layout follows the target.
+Dividing a byte by 32 removes the low five flag bits. The endian read bounds-checks two bytes, then combines them as `(high_u16 << 8) | low_u16`. Widen each byte before the shift. At offset 1 there is no requirement that the input has `u16` alignment. A wire header stays a byte range. Decoded fields can live in registers or ordinary typed objects whose layout follows the target.
 
 ## Where the bytes live
 
@@ -104,7 +103,7 @@ The endian read bounds-checks two bytes, then combines them as `(high_u16 << 8) 
 
 The internal slice model is an address and an element count, with lifetime and read permission checked separately. This describes what the compiler must preserve. Storage and foreign layout for Zen slices remain open. A buffer conceptually holds a block, initialized length, and the allocator that owns the block. Writable access requires a unique borrow. A grow, reset, or ownership transfer requires overlapping borrows to have ended. A raw FFI call that writes into spare capacity must establish how many bytes it actually initialized before the buffer exposes them.
 
-The bootstrap [memory interface](../std/mem.zh) provides a byte-only `DynVec` with an owned `Block`. Its `push` and `reserve` methods take ownership and return `Res<DynVec, GrowFailure>`. The successful result owns the updated vector. On failure, `failure.recover()` yields the original vector with the same bytes, length, and capacity. Read the initialized length with `slice().len()` or lend the view directly to a Zen call with a non-slice result. Sema requires the vector to remain live throughout that use.
+The bootstrap [memory interface](../std/mem.zh) provides a byte-only `DynVec<A>` with an owned `Block<A>`. Its `push` and `reserve` methods take ownership and return `Res<DynVec<A>, GrowFailure<A>>`. The successful result owns the updated vector. On failure, `failure.recover()` yields the original vector with the same bytes, length, and capacity. Read the initialized length with `slice().len()` or lend the view directly to a Zen call with a non-slice result. Sema requires the vector to remain live throughout that use.
 
 ### Byte access and the OS boundary
 
@@ -119,25 +118,30 @@ Use one `u8` per byte and contiguous storage for byte ranges. The first internal
 | Grow an OS-backed allocator | On Linux, a private platform layer can acquire and release page mappings with `mmap` and `munmap`. A buffer allocation can reuse part of an existing mapping. |
 | Read bytes from a file | The private platform layer can call Linux `read` with a writable range and its capacity. On success, expose only the number of bytes the kernel reports writing. A read can return fewer bytes than requested. |
 
-Byte reads, masks, and endian decoding use ordinary CPU operations on memory already in the process. The OS boundary provides storage or moves bytes across I/O interfaces. Keep Linux calls behind the allocator and I/O capabilities. A platform implementation can use libc wrappers or the target's syscall ABI without changing `std.mem` or `std.bytes`. [Linux `mmap` and `munmap`](https://man7.org/linux/man-pages/man2/mmap.2.html) · [Linux `read`](https://man7.org/linux/man-pages/man2/read.2.html) · [Linux syscall ABI](https://man7.org/linux/man-pages/man2/syscall.2.html)
+Byte reads, masks, and endian decoding use ordinary CPU operations on memory already in the process. The OS boundary provides storage or moves bytes across I/O interfaces. Keep Linux calls behind the allocator and I/O capabilities. A platform implementation can use libc wrappers or the target's syscall ABI without changing the `mem` or `bytes` modules. [Linux `mmap` and `munmap`](https://man7.org/linux/man-pages/man2/mmap.2.html) · [Linux `read`](https://man7.org/linux/man-pages/man2/read.2.html) · [Linux syscall ABI](https://man7.org/linux/man-pages/man2/syscall.2.html)
 
 ### Allocator boundary
 
-Start with `Alloc` as an explicit capability. The runtime can represent it with state and two function entries.
+The [memory interface](../std/mem.zh) uses static dispatch through the allocator type.
 
-```text
-allocate(state, size_bytes, alignment) -> Block or AllocError
-release(state, block) -> unit
-Block = address, size_bytes, alignment
+```zen
+AllocatorTrait*<A> = {
+    allocate: (allocator: MutPtr<A>, layout: Layout) Res<Allocation>,
+    free: (allocator: MutPtr<A>, allocation: Allocation) ()
+}
 ```
 
-An allocation supplies its size and nonzero power-of-two alignment. Overflow in the requested layout is an error. A successful positive-size allocation yields uniquely owned storage whose bytes start uninitialized. Release uses the original allocator and allocation layout, exactly once. Empty `Buf` values need no allocation. A grow operation can allocate, copy just the initialized bytes, and release the old block after success. Allocation failure preserves the previous buffer and returns an error.
+`Allocation` transfers raw storage between the allocator and its caller. Low-level callers must return it to the same allocator. `allocate_block<A>` pairs that storage with the allocator after the allocation call. Consuming `Block<A>.release()` returns each nonempty allocation once. Empty blocks have no address to return. Sema checks moves, unreleased owners and ownership at control-flow joins.
 
-**Bootstrap aligned allocator.** `std/mem.zh` declares `SystemAllocator.allocate` and `Block.release`. The allocator takes a mutable receiver and returns `Res<Block>`. `None` covers invalid layouts and allocation failure. A valid zero-size allocation returns an empty block. The private field carries a typed owning pointer, and `release()` takes the entire block by value. Sema checks moves, unreleased owners, and ownership at control-flow joins. The host shim pairs `posix_memalign` with `free`. The existing `check-host-buffer` target links the module and its host object into one executable. [Interface](../std/mem.zh) · [Implementation](../std/mem.z)
+**System allocator.** [SystemAllocator](../std/mem.z) uses C11 `aligned_alloc` and `free` through `stdlib.h`. Alignment must be a nonzero power of two. The physical allocation rounds up to a multiple of the alignment. The block exposes only the requested byte count. Invalid layouts, overflow and allocation failure return `None`. A valid zero-size request succeeds with an empty block.
 
-**Bootstrap bulk append.** `DynVec.append` borrows a mutable vector and returns `Res<AppendError>`. It copies only the new bytes when spare capacity is available. On growth failure the same vector keeps its allocation, initialized bytes, length, and capacity. `append_owned` and `append_range` take ownership and return it through either the success value or `GrowFailure`. The Zen C writer uses that consuming form and releases its output after a synchronous file write. [Memory interface](../std/mem.zh) · [Zen C writer](../experiments/ir-to-c/u8_binary.z)
+**Bootstrap bulk append.** `DynVec.append` borrows a mutable vector and returns `Res<AppendError>`. It copies only the new bytes when spare capacity is available. On growth failure the same vector keeps its allocation, initialized bytes, length, and capacity. `append_owned` and `append_range` take ownership and return it through either the success value or `GrowFailure`. [Memory interface](../std/mem.zh)
 
-An arena gets pages from an upstream `Alloc`, aligns a cursor within each page, and reclaims pages or rewinds their cursors on reset. Per-block release can be a no-op for physical reclamation. Ownership and borrow checks still end the block's logical lifetime. Debug generation checks need metadata that survives stale views and distinguishes reused storage. Arena allocation is suitable for parsing scratch and actor-local temporaries. Use explicitly supplied, transfer-capable storage for a message that must outlive that arena. The allocator state must outlive all its transferable blocks, and release must be safe on the receiving worker's thread.
+**Arena.** [arena(capacity)](../std/arena.z) creates a fixed-size region. Copies of `owner.allocator()` share a cursor. Each allocation advances it by the required padding and size. Returning a block reduces the live count. `owner.reset()` rewinds the cursor only when no nonempty blocks remain. `owner.release()` disables new allocations immediately. The region stays alive until the last outstanding block is returned.
+
+Each allocator copy carries a direct slot address and a generation. Zen locks only that slot and checks the generation before accessing the region. Opening an arena and returning its last allocation after close use an atomic stack of reusable slots. The byte buffer is freed on final release. Eight machine words per slot stay allocated up to peak demand so a stale handle can safely check its generation. A slot is retired before its generation could wrap.
+
+[Zen](../std/arena.z) manages alignment, capacity, slot reuse and lifetimes. It binds `malloc` and `free` directly. The [native operations](../std/native/atomic_words.c) provide stable atomic words and pointer conversions for the FFI. Run `make check-stdlib` for [arena lifetime and growth](../tests/bootstrap/arena_client.z) and [concurrent use](../tests/bootstrap/check-arena.c). Run `make check-host-buffer` for system allocation and vector checks.
 
 ### Text and string builders
 
@@ -163,13 +167,19 @@ reason = Full | Closed
 
 The mailbox has a fixed capacity and is allocated during setup. Sending transfers ownership only on acceptance. A full or closed mailbox returns the original job intact. On `Full`, the reader can pause further reads, retain a bounded number of pending jobs, and retry when it has capacity credit. A capacity notification is a wakeup. Another sender may use the slot first, so a retry can still see `Full`. Actor handlers run one message at a time and yield between messages. They do not sleep waiting for a mailbox slot.
 
-Enqueue publishes the sender's writes before dequeue allows the receiver to read them. Start with a lock around mailbox state and a scheduler wakeup. Make the capacity check, ownership transfer, and publication one operation under that lock. Accepted messages are ordered per sender. Closing rejects new submissions. A graceful close drains accepted messages. Cancellation drops any remaining queued buffers exactly once, after closing further sends. Runtime trap, restart, and scheduler fairness need their own contracts. This slice models the worker as one host thread. [C++ synchronization and visibility](https://eel.is/c++draft/intro.races)
+Enqueue publishes the sender's writes before dequeue allows the receiver to read them. Start with a lock around mailbox state and a scheduler wakeup. Make the capacity check, ownership transfer, and publication one operation under that lock. Accepted messages are ordered per sender. Closing rejects new submissions. A graceful close drains accepted messages. Cancellation drops any remaining queued buffers exactly once, after closing further sends. Runtime trap, restart, and scheduler fairness need their own contracts. [C++ synchronization and visibility](https://eel.is/c++draft/intro.races)
+
+### Working example
+
+[Mailbox](../std/mailbox.zh) provides a single reader and a shareable address for nonnegative `i32` messages. Use `send_address` and `receive_address` for address handoff. The owner must keep the mailbox open until all senders finish. [Actor](../std/actor.zh) starts a detached POSIX thread with its own mailbox and calls the program's `actor_main* = (actor: Actor) ()`. It closes the inbox on return. This is a blocking API. There is no scheduler, restart policy or automatic transfer of allocator ownership. [Actor client](../tests/bootstrap/actor_client.z)
+
+The [playground listener](../zen-playground/server/workers.z) demonstrates the socket handoff using two dedicated worker threads. An idle worker publishes its mailbox address, which lets the listener accept one connection. Only the socket descriptor crosses the mailbox. Each worker keeps its own allocator-backed request buffer. The [playground guide](../zen-playground/README.md#where-the-code-runs) describes the blocking I/O and POSIX bindings. A general actor scheduler and transferable allocation API remain design work.
 
 ## Implementation order
 
 1. Run the frame decoder and formatter on one thread. Decode from a slice and from a reader that splits the same data into chunks. Write the summary to memory and to a file through the same writer interface. Use this scalar version as the reference for later optimizations and actor handoff.
 2. Supply a bounded scratch arena backed by caller storage, then add spill pages from an upstream allocator. Use a separate longer-lived allocator for queued buffers. Track which allocations are required by decoding, formatting, and transfer. The decoder should allocate zero bytes.
-3. Run the same worker function from a bounded mailbox on a host thread. Separate the blocking wait in the worker loop from message handling. This exposes the ownership, publication, and shutdown requirements before adding a scheduler. The prototype uses C++ memory resources, a mutex, and a condition variable at this layer.
+3. Run the same worker function from a bounded mailbox on a host thread. Separate the blocking wait in the worker loop from message handling. This exposes the ownership, publication, and shutdown requirements before adding a scheduler.
 4. Move the worker loop into the actor runtime. Give the runtime an explicit allocator for actor state, mailbox slots, and the ready queue. The scheduler may run different actors concurrently, but each actor has at most one active handler. Publish a mailbox or capacity wakeup to the scheduler, and join the worker threads before destroying allocator state they can still use. The first platform boundary only needs thread start and join, and a way to park and wake idle workers.
 
 ## Checks for the first implementation
@@ -183,9 +193,3 @@ Enqueue publishes the sender's writes before dequeue allows the receiver to read
 | Allocator and storage | Test over-alignment, allocation failure, alias rejection during grow, and arena reset with address reuse. Reject escape of the reader's borrowed slice. |
 | Text | Validate both valid and malformed UTF-8. Test allocation failure during append and reject escapes of a borrowed builder view. |
 | Mailbox | Fill it, check that the rejected job keeps its ownership, then drain in order. Check closed sends, release on the worker, cancellation, and a producer racing close. |
-
-The [host mailbox](../src/runtime/mailbox.hpp) supports polling or waiting for the next message. The [prototype](../experiments/packet-mailbox/cpp_packet_mailbox.cpp) moves packet buffers to one worker thread and receives typed checksum completions on a second mailbox. It checks ordered transfer, retry after `Full`, and draining accepted jobs after close. The same check exercises allocation failure, scratch reuse, and the byte-backed builder.
-
-```sh
-./dev/vm shell make check-mailbox
-```

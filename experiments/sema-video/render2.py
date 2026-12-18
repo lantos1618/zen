@@ -7,24 +7,24 @@ import bisect
 import json
 import math
 import random
-import subprocess
 import sys
 from functools import lru_cache
 from multiprocessing import Pool
 from pathlib import Path
 
-import imageio_ffmpeg
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from render import (BG, BORDER, CODE, DIM, ERR, FAINT, META, NAME, NUM, OK, PANEL, PUNCT, S, TEAL, TEXT, TYPE,
-                    Canvas, Clock, Code, H, IR_TEXT, SRC_A, SRC_B, SRC_B32, SRC_BAD, W, clamp, ease, font, lerp, mix,
-                    tokenize_ir)
+                    Canvas, Clock, Code, H, IR_TEXT, PREVIEW_SUBCOMMAND, SEGMENT_COUNT, SRC_A, SRC_B, SRC_B32,
+                    SRC_BAD, W, clamp, ease, encode_segment, font, join_segments, lerp, mix, tokenize_ir)
 from script2 import BEATS
 
 HERE = Path(__file__).parent
 TIMING = json.loads((HERE / "timing2.json").read_text())
 SENT = dict(BEATS)
 FPS = 30
+SEGMENT_CRF = 16
+NARRATION_OUTPUT_RATE = 48000
 GLYPHS = "+*/=2e.:-<>"
 WHITE = (245, 246, 248)
 APRICOT = (255, 150, 90)
@@ -1241,20 +1241,12 @@ def render(gt, frame=None):
 
 
 def render_segment(args):
-    idx, f0, f1, path = args
-    ff = imageio_ffmpeg.get_ffmpeg_exe()
-    proc = subprocess.Popen([ff, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-                             "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", "16",
-                             "-pix_fmt", "yuv420p", path], stdin=subprocess.PIPE)
-    for fr in range(f0, f1):
-        proc.stdin.write(render(fr / FPS, fr).tobytes())
-    proc.stdin.close()
-    proc.wait()
-    return path
+    first, last, path = args
+    return encode_segment(lambda frame: render(frame / FPS, frame), first, last, path, fps=FPS, crf=SEGMENT_CRF)
 
 
 def main():
-    if sys.argv[1] == "preview":
+    if sys.argv[1] == PREVIEW_SUBCOMMAND:
         out = HERE / "preview2"
         out.mkdir(exist_ok=True)
         for s in sys.argv[2:]:
@@ -1265,18 +1257,12 @@ def main():
     nframes = int(total * FPS)
     seg_dir = HERE / "segments2"
     seg_dir.mkdir(exist_ok=True)
-    n = 10
-    per = math.ceil(nframes / n)
-    jobs = [(i, i * per, min(nframes, (i + 1) * per), str(seg_dir / f"seg{i:02d}.mp4")) for i in range(n)]
-    with Pool(n) as pool:
+    per = math.ceil(nframes / SEGMENT_COUNT)
+    jobs = [(i * per, min(nframes, (i + 1) * per), str(seg_dir / f"seg{i:02d}.mp4")) for i in range(SEGMENT_COUNT)]
+    with Pool(SEGMENT_COUNT) as pool:
         paths = pool.map(render_segment, jobs)
-    lst = seg_dir / "list.txt"
-    lst.write_text("".join(f"file '{p}'\n" for p in paths))
-    ff = imageio_ffmpeg.get_ffmpeg_exe()
     out = HERE / "zen-sema-and-meta-v2.mp4"
-    subprocess.run([ff, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(HERE / "narration2.wav"),
-                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(out)],
-                   check=True)
+    join_segments(paths, seg_dir, HERE / "narration2.wav", out, audio_rate=NARRATION_OUTPUT_RATE)
     print(out)
 
 

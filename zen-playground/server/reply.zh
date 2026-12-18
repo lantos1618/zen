@@ -1,0 +1,5 @@
+{Socket} = @pkg.std.sock
+
+respond*: (client: Socket, status: usize, mime: Slice<u8>, body: Slice<u8>) bool
+problem*: (client: Socket, status: usize, message: Slice<u8>) bool
+compiled*: (client: Socket, success: bool, output: Slice<u8>, microseconds: usize) bool

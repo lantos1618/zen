@@ -1,120 +1,207 @@
-// False means allocation failed.
-AppendError* = { capacity_overflow*: bool }
-
 // Both fields are measured in bytes. Alignment must be a nonzero power of two.
 Layout* = { size*: usize, align*: usize }
 
 SystemAllocator* = { min_alignment: usize }
-Block* = { address: Res<OwnedPtr<u8>>, size: usize }
-
-Allocator* = {
-    allocate: (self: MutPtr<@Self>, layout: Layout) Res<Block>
+// Low-level transfer between an allocator and its caller. An Allocation must
+// be returned to its issuer. Use allocate_block for a self-releasing owner.
+Allocation* = { address: Res<OwnedPtr<u8>>, size: usize }
+AllocatorTrait*<A> = {
+    allocate: (allocator: MutPtr<A>, layout: Layout) Res<Allocation>,
+    free: (allocator: MutPtr<A>, allocation: Allocation) ()
 }
 
-Releasable* = {
-    release: (self: @Self) ()
+ReleasableTrait*<T> = {
+    release: (value: T) ()
+}
+
+ByteStorageTrait*<T> = {
+    capacity: (self: Ptr<T>) usize,
+    write: (self: MutPtr<T>, offset: usize, bytes: Slice<u8>) bool
 }
 
 system_allocator*: () SystemAllocator
+valid_alignment*: (alignment: usize) bool
 
-SystemAllocator.impl(Allocator, {
-    allocate*: (self: MutPtr<SystemAllocator>, layout: Layout) Res<Block>
+// For allocator implementations. The pointer must provide size writable bytes
+// and remain live until the same allocator consumes it.
+allocation_unchecked*: (address: OwnedPtr<u8>, size: usize) Allocation
+empty_allocation*: () Allocation
+take_address*: (allocation: Allocation) Res<OwnedPtr<u8>>
+
+Allocation.impl(ByteStorageTrait, {
+    capacity*: (self: Ptr<Allocation>) usize,
+    write*: (self: MutPtr<Allocation>, offset: usize, bytes: Slice<u8>) bool
 })
 
-Block.impl(Releasable, {
-    release*: (self: Block) ()
+SystemAllocator.impl(AllocatorTrait, {
+    allocate*: (self: MutPtr<SystemAllocator>, layout: Layout) Res<Allocation>,
+    free*: (self: MutPtr<SystemAllocator>, allocation: Allocation) ()
 })
 
-DynVec*<A: Allocator> = { block: Block, len: usize, allocator: A }
-GrowFailure*<A: Allocator> = { vec: DynVec<A> }
+// The allocator travels with the storage, including state changed by allocate.
+Block*<A: AllocatorTrait> = { storage:: Allocation, allocator: A }
 
-dyn_vec* = <A: Allocator>(allocator: A) DynVec<A> {
-    DynVec<A>(block: Block(address: Res.None(), size: 0), len: 0, allocator: allocator)
+allocate_block* = <A: AllocatorTrait>(allocator: A, layout: Layout) Res<Block<A>> {
+    owner ::= allocator;
+    owner.allocate(layout) ? .Some(storage) => Res.Some(Block<A>(storage: storage, allocator: owner))
+    Res.None()
 }
 
-recover* = <A: Allocator>(self: GrowFailure<A>) DynVec<A> { self.vec }
+capacity* = <A: AllocatorTrait>(self: Ptr<Block<A>>) usize { self.storage.size }
 
-len* = <A: Allocator>(self: Ptr<DynVec<A>>) usize { self.len }
-
-capacity* = <A: Allocator>(self: Ptr<DynVec<A>>) usize { self.block.size }
-
-slice* = <A: Allocator>(self: Ptr<DynVec<A>>) Slice<u8> {
-    self.block.address.slice_unchecked(self.len)
+write* = <A: AllocatorTrait>(self: MutPtr<Block<A>>, offset: usize, bytes: Slice<u8>) bool {
+    self.storage.write(offset, bytes)
 }
 
-release* = <A: Allocator>(self: DynVec<A>) () { self.block.release() }
+// Empty placeholders have no allocation to return. Preserve changes to the
+// allocator when a growing vector replaces its block.
+retire = <A: AllocatorTrait>(self: Block<A>) A {
+    size = self.storage.size;
+    owner = self.allocator;
+    self.storage.address ? .Some(address) =>
+        Block<A>(storage: Allocation(address: Res.Some(address), size: size), allocator: owner).reclaim()
+    owner
+}
 
-truncate_bytes* = <A: Allocator>(self: DynVec<A>, length: usize) DynVec<A> {
+reclaim = <A: AllocatorTrait>(self: Block<A>) A {
+    owner ::= self.allocator;
+    owner.free(self.storage);
+    owner
+}
+
+release* = <A: AllocatorTrait>(self: Block<A>) () { self.retire(); () }
+
+// A vector owns its allocation. On failure, recover() returns the original vector.
+// append() keeps ownership with the caller. A false capacity_overflow means allocation failed.
+AppendError* = { capacity_overflow*: bool }
+DynVec*<A: AllocatorTrait> = { block: Block<A>, len: usize }
+GrowFailure*<A: AllocatorTrait> = { vec: DynVec<A> }
+
+dyn_vec* = <A: AllocatorTrait>(allocator: A) DynVec<A> {
+    DynVec<A>(block: Block<A>(storage: Allocation(address: Res.None(), size: 0), allocator: allocator), len: 0)
+}
+
+empty_like* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) DynVec<A> { dyn_vec(self.block.allocator) }
+
+// Transfer the storage and leave an empty vector with the same allocator.
+take_buffer* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>) DynVec<A> {
+    self.replace(dyn_vec(self.block.allocator))
+}
+
+recover* = <A: AllocatorTrait>(self: GrowFailure<A>) DynVec<A> { self.vec }
+
+len* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) usize { self.len }
+
+capacity* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) usize { self.block.storage.size }
+
+slice* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) Slice<u8> {
+    self.block.storage.address.slice_unchecked(self.len)
+}
+
+release* = <A: AllocatorTrait>(self: DynVec<A>) () { self.block.release() }
+
+// Consuming updates return the vector or a recoverable failure.
+truncate_bytes* = <A: AllocatorTrait>(self: DynVec<A>, length: usize) DynVec<A> {
     !(length < self.len) ? self
-    allocator = self.allocator;
-    DynVec<A>(block: self.block, len: length, allocator: allocator)
+    DynVec<A>(block: self.block, len: length)
 }
 
-adopt_block = <A: Allocator>(self: DynVec<A>, block: Block, capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
-    (block.size < capacity) ? reject_block<A>(self, block)
-    len = self.len;
-    size = block.size;
-    address = block.address.copy_from_unchecked(0, self.slice(), 0, len);
-    allocator = self.allocator;
-    self.block.release();
-    Res.Ok(DynVec<A>(block: Block(address: address, size: size), len: len, allocator: allocator))
-}
-
-reject_block = <A: Allocator>(self: DynVec<A>, block: Block) Res<DynVec<A>, GrowFailure<A>> {
-    block.release();
-    Res.Err(GrowFailure<A>(vec: self))
-}
-
-reserve* = <A: Allocator>(self: DynVec<A>, capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
+reserve* = <A: AllocatorTrait>(self: DynVec<A>, capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
     !(self.capacity() < capacity) ? Res.Ok(self)
     len = self.len;
-    allocator ::= self.allocator;
+    allocator ::= self.block.allocator;
     block = allocator.allocate(Layout(size: capacity, align: 1));
-    vec = DynVec<A>(block: self.block, len: len, allocator: allocator);
-    block ? .Some(replacement) => adopt_block<A>(vec, replacement, capacity)
+    vec = DynVec<A>(block: Block<A>(storage: self.block.storage, allocator: allocator), len: len);
+    block ? .Some(replacement) => vec.adopt_block(replacement, capacity)
     Res.Err(GrowFailure<A>(vec: vec))
 }
 
-append_byte = <A: Allocator>(self: DynVec<A>, byte: u8) DynVec<A> {
-    len = self.len;
-    size = self.block.size;
-    allocator = self.allocator;
-    address = self.block.address.store_byte_unchecked(len, byte);
-    DynVec<A>(block: Block(address: address, size: size), len: len + 1, allocator: allocator)
+push* = <A: AllocatorTrait>(self: DynVec<A>, byte: u8) Res<DynVec<A>, GrowFailure<A>> {
+    (self.len < self.capacity()) ? Res.Ok(self.append_byte(byte))
+    self.append_length_overflows(1) ? Res.Err(GrowFailure<A>(vec: self))
+    required = self.len + 1;
+    vec = self.reserve_for_append(required, Res.None()).try();
+    Res.Ok(vec.append_byte(byte))
 }
 
-push* = <A: Allocator>(self: DynVec<A>, byte: u8) Res<DynVec<A>, GrowFailure<A>> {
-    capacity = self.capacity();
-    (self.len < capacity) ? Res.Ok(append_byte<A>(self, byte))
-    (capacity == 0) ? grow_and_push<A>(self, byte, 1)
-    grow_and_push<A>(self, byte, capacity + capacity)
+overwrite* = <A: AllocatorTrait>(self: DynVec<A>, offset: usize, bytes: Slice<u8>) Res<DynVec<A>, GrowFailure<A>> {
+    length = self.len;
+    (length < offset || length - offset < bytes.len()) ? Res.Err(GrowFailure<A>(vec: self))
+    (bytes.len() == 0) ? Res.Ok(self)
+    Res.Ok(self.write_bytes(offset, bytes, 0, bytes.len(), length))
 }
 
-grow_and_push = <A: Allocator>(self: DynVec<A>, byte: u8, capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
-    vec = self.reserve(capacity).try();
-    Res.Ok(append_byte<A>(vec, byte))
+append_owned* = <A: AllocatorTrait>(self: DynVec<A>, bytes: Slice<u8>) Res<DynVec<A>, GrowFailure<A>> {
+    self.append_range(bytes, 0, bytes.len())
 }
 
-append_bytes = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize) DynVec<A> {
-    len = self.len;
-    size = self.block.size;
-    allocator = self.allocator;
-    address = self.block.address.copy_from_unchecked(len, bytes, begin, count);
-    DynVec<A>(block: Block(address: address, size: size), len: len + count, allocator: allocator)
+append_range* = <A: AllocatorTrait>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize) Res<DynVec<A>, GrowFailure<A>> {
+    self.append_range_with_capacity(bytes, begin, count, Res.None())
 }
 
-append_length_overflows* = <A: Allocator>(self: Ptr<DynVec<A>>, count: usize) bool {
+append_range_reserving* = <A: AllocatorTrait>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
+                                         minimum_capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
+    self.append_range_with_capacity(bytes, begin, count, Res.Some(minimum_capacity))
+}
+
+// Borrowed updates preserve the vector on both exits.
+append* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>, bytes: Slice<u8>) Res<AppendError> {
+    self.append_from(bytes, 0, bytes.len())
+}
+
+append_range_into* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>, bytes: Slice<u8>, begin: usize, count: usize) bool {
+    (bytes.len() < begin || bytes.len() - begin < count) ? false
+    self.append_from(bytes, begin, count) ? .Some(error) => false
+    true
+}
+
+append_length_overflows* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>, count: usize) bool {
     usize_max :: usize = 0xffffffffffffffff;
     usize_max - self.len < count
 }
 
-reserve_at_least = <A: Allocator>(self: DynVec<A>, required: usize, minimum: usize) Res<DynVec<A>, GrowFailure<A>> {
-    capacity = (required < minimum) ? | true => minimum | false => required;
-    self.reserve(capacity)
+// Install a replacement only after it holds the entire initialized prefix.
+adopt_block = <A: AllocatorTrait>(self: DynVec<A>, block: Allocation, capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
+    replacement ::= block;
+    (replacement.capacity() < capacity || !replacement.write(0, self.slice())) ?
+        self.reject_block(replacement)
+    len = self.len;
+    owner = self.block.retire();
+    Res.Ok(DynVec<A>(block: Block<A>(storage: replacement, allocator: owner), len: len))
 }
 
-reserve_for_append = <A: Allocator>(self: DynVec<A>, required: usize, minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
-    minimum_capacity ? .Some(minimum) => reserve_at_least<A>(self, required, minimum)
+reject_block = <A: AllocatorTrait>(self: DynVec<A>, block: Allocation) Res<DynVec<A>, GrowFailure<A>> {
+    rejected = Block<A>(storage: block, allocator: self.block.allocator);
+    owner = rejected.retire();
+    len = self.len;
+    vec = DynVec<A>(block: Block<A>(storage: self.block.storage, allocator: owner), len: len);
+    Res.Err(GrowFailure<A>(vec: vec))
+}
+
+// These writes require a checked range and enough capacity.
+append_byte = <A: AllocatorTrait>(self: DynVec<A>, byte: u8) DynVec<A> {
+    len = self.len;
+    size = self.block.storage.size;
+    allocator = self.block.allocator;
+    address = self.block.storage.address.store_byte_unchecked(len, byte);
+    storage = Allocation(address: address, size: size);
+    DynVec<A>(block: Block<A>(storage: storage, allocator: allocator), len: len + 1)
+}
+
+write_bytes = <A: AllocatorTrait>(self: DynVec<A>, offset: usize, bytes: Slice<u8>, begin: usize, count: usize,
+                            length: usize) DynVec<A> {
+    size = self.block.storage.size;
+    allocator = self.block.allocator;
+    address = self.block.storage.address.copy_from_unchecked(offset, bytes, begin, count);
+    storage = Allocation(address: address, size: size);
+    DynVec<A>(block: Block<A>(storage: storage, allocator: allocator), len: length)
+}
+
+// A requested minimum disables speculative doubling.
+reserve_for_append = <A: AllocatorTrait>(self: DynVec<A>, required: usize, minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
+    minimum = minimum_capacity ? | .Some(size) => size | .None => required;
+    (required < minimum) ? self.reserve(minimum)
+    minimum_capacity ? .Some(_) => self.reserve(required)
     capacity = self.capacity();
     !(capacity < required) ? Res.Ok(self)
     usize_max :: usize = 0xffffffffffffffff;
@@ -125,43 +212,41 @@ reserve_for_append = <A: Allocator>(self: DynVec<A>, required: usize, minimum_ca
         | .Err(failure) => failure.recover().reserve(required)
 }
 
-append_range_with_capacity = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
+append_range_with_capacity = <A: AllocatorTrait>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
                                             minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
     length = bytes.len();
     (length < begin || length - begin < count) ? Res.Err(GrowFailure<A>(vec: self))
     (count == 0) ? Res.Ok(self)
     self.append_length_overflows(count) ? Res.Err(GrowFailure<A>(vec: self))
     required = self.len + count;
-    vec = reserve_for_append<A>(self, required, minimum_capacity).try();
-    Res.Ok(append_bytes<A>(vec, bytes, begin, count))
+    self.append_checked(bytes, begin, count, required, minimum_capacity)
 }
 
-append_range_reserving* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize,
-                                         minimum_capacity: usize) Res<DynVec<A>, GrowFailure<A>> {
-    append_range_with_capacity<A>(self, bytes, begin, count, Res.Some(minimum_capacity))
+// The caller has checked the source range and destination length.
+append_checked = <A: AllocatorTrait>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize, required: usize,
+                                minimum_capacity: Res<usize>) Res<DynVec<A>, GrowFailure<A>> {
+    vec = self.reserve_for_append(required, minimum_capacity).try();
+    length_before = vec.len;
+    Res.Ok(vec.write_bytes(length_before, bytes, begin, count, required))
 }
 
-append_range* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>, begin: usize, count: usize) Res<DynVec<A>, GrowFailure<A>> {
-    append_range_with_capacity<A>(self, bytes, begin, count, Res.None())
+// Keep the in-capacity write direct. Only growth needs the fallible append path.
+append_from = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>, bytes: Slice<u8>, begin: usize, count: usize) Res<AppendError> {
+    (count == 0) ? Res.None()
+    original = self.take_buffer();
+    original.append_length_overflows(count) ?
+        self.restore_after_append(original, Res.Some(AppendError(capacity_overflow: true)))
+    length = original.len;
+    required = length + count;
+    !(original.capacity() < required) ?
+        self.restore_after_append(original.write_bytes(length, bytes, begin, count, required), Res.None())
+    original.append_checked(bytes, begin, count, required, Res.None()) ?
+        | .Ok(vec) => self.restore_after_append(vec, Res.None())
+        | .Err(failure) =>
+            self.restore_after_append(failure.recover(), Res.Some(AppendError(capacity_overflow: false)))
 }
 
-append_owned* = <A: Allocator>(self: DynVec<A>, bytes: Slice<u8>) Res<DynVec<A>, GrowFailure<A>> {
-    self.append_range(bytes, 0, bytes.len())
-}
-
-restore_after_append = <A: Allocator>(self: MutPtr<DynVec<A>>, vec: DynVec<A>, error: Res<AppendError>) Res<AppendError> {
+restore_after_append = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>, vec: DynVec<A>, error: Res<AppendError>) Res<AppendError> {
     self.replace(vec).release();
     error
-}
-
-append* = <A: Allocator>(self: MutPtr<DynVec<A>>, bytes: Slice<u8>) Res<AppendError> {
-    count = bytes.len();
-    (count == 0) ? Res.None()
-    usize_max :: usize = 0xffffffffffffffff;
-    (usize_max - self.len < count) ? Res.Some(AppendError(capacity_overflow: true))
-    original = self.replace(dyn_vec(self.allocator));
-    original.append_range(bytes, 0, count) ?
-        | .Ok(vec) => restore_after_append<A>(self, vec, Res.None())
-        | .Err(failure) =>
-            restore_after_append<A>(self, failure.recover(), Res.Some(AppendError(capacity_overflow: false)))
 }

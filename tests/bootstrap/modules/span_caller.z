@@ -1,4 +1,4 @@
-{Span, make_span} = spans
+{Span, make_span} = @pkg.local.spans
 
 import_span_begin* = (begin: usize, end: usize) usize {
     make_span(begin, end).begin

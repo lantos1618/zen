@@ -1,0 +1,21 @@
+{Allocation} = @pkg.std.mem
+
+// One read fills at most the provided allocation. EOF is a successful empty
+// chunk. The caller retains the storage on both success and failure.
+ReadChunk* = { address: Res<OwnedPtr<u8>>, capacity: usize, count*: usize }
+read_into*: (fd: i32, storage: Allocation) Res<ReadChunk, Allocation>
+
+ReadBufferTrait*<T> = {
+    slice: (self: Ptr<T>) Slice<u8>,
+    take_storage: (self: T) Allocation
+}
+
+ReadChunk.impl(ReadBufferTrait, {
+    slice*: (self: Ptr<ReadChunk>) Slice<u8>,
+    // Reuse this allocation or return it to its original allocator.
+    take_storage*: (self: ReadChunk) Allocation
+})
+
+// Failure can leave a written prefix. A zero-length write needs no syscall.
+write_all*: (fd: i32, bytes: Slice<u8>) bool
+close_fd*: (fd: i32) bool

@@ -1,0 +1,3 @@
+project = StaticLibrary(source: "src/project.z", header: "src/project.zh")
+playground = Executable(source: "server/workers.z", local: "server", dependencies: [project],
+                        native_sources: ["server/launcher.c"], include_dirs: ["server"])

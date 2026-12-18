@@ -8,6 +8,8 @@
 
 namespace zen {
 
+inline constexpr std::string_view driver_prefix = "zen: ";
+
 enum class ScalarType;
 
 // Half-open byte offsets in a source buffer.
@@ -25,7 +27,13 @@ enum class DiagnosticCode {
     SourceTooLarge,
     ExpectedIdentifier,
     ExpectedFunction,
-    ExpectedSiblingModule,
+    ExpectedModulePath,
+    ExpectedTargetMatch,
+    UnknownTargetOs,
+    MissingTargetOs,
+    ShadowedBuiltin,
+    InvalidModuleFunction,
+    ModuleCycle,
     DuplicateImportedModule,
     UnsupportedImportReexport,
     ImportSelf,
@@ -49,6 +57,8 @@ enum class DiagnosticCode {
     DuplicateRecord,
     DuplicateRecordField,
     ExpectedTraitSignature,
+    InvalidTraitParameter,
+    UnsupportedTraitType,
     ExpectedImpl,
     ExpectedMethodBinding,
     ExpectedImplSignature,
@@ -106,8 +116,8 @@ enum class DiagnosticCode {
     ConflictingNativeSymbol,
     UnexpectedNamedArgument,
     ExpectedImmutableParameter,
-    ExpectedIntegerLiteral,
     InvalidStringEscape,
+    InvalidByteLiteral,
     GenericArgumentCountMismatch,
     UnsupportedGenericDeclaration,
     DuplicateTypeParameter,
@@ -147,6 +157,7 @@ enum class DiagnosticCode {
     ExpectedTaggedPayload,
     ExpectedTaggedSubject,
     ExpectedArmExpression,
+    MissingGuardValue,
     UnsupportedExpression,
     UnsupportedOperator,
     UnknownMethod,
@@ -203,6 +214,7 @@ enum class DiagnosticCode {
     UnknownPackageDependency,
     PackageDependencyCycle,
     UnsupportedPackageDependency,
+    Count,
 };
 
 struct Diagnostic {
@@ -248,6 +260,7 @@ enum class InternalErrorCode {
     InvalidIndex,
     UnknownIoOperation,
     UnknownDriverError,
+    Count,
 };
 
 [[noreturn]] void fail_internal(InternalErrorCode code);
@@ -255,8 +268,8 @@ enum class InternalErrorCode {
 void write_diagnostic(std::ostream& out, std::string_view path,
                       std::string_view source, Diagnostic error);
 
-enum class IoOperation { OpenInput, ReadInput, OverwriteSource, OpenOutput, WriteOutput, CloseOutput };
-enum class DriverError { Io, OutOfMemory, Internal, Build };
+enum class IoOperation { OpenInput, ReadInput, OverwriteSource, OpenOutput, WriteOutput, CloseOutput, Count };
+enum class DriverError { Io, OutOfMemory, Internal, Build, Count };
 
 [[noreturn]] void fail_io(IoOperation operation, std::string_view path, std::error_code error);
 void write_driver_error(std::ostream& out, DriverError kind, std::string_view detail = {});

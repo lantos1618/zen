@@ -1,0 +1,152 @@
+http_reason = (status: usize) Slice<u8> {
+    status == HttpStatus.ok ? "OK"
+    status == HttpStatus.bad_request ? "Bad Request"
+    status == HttpStatus.forbidden ? "Forbidden"
+    status == HttpStatus.not_found ? "Not Found"
+    status == HttpStatus.method_not_allowed ? "Method Not Allowed"
+    status == HttpStatus.payload_too_large ? "Payload Too Large"
+    status == HttpStatus.unsupported_media_type ? "Unsupported Media Type"
+    status == HttpStatus.unprocessable_content ? "Unprocessable Content"
+    status == HttpStatus.request_header_fields_too_large ? "Request Header Fields Too Large"
+    status == HttpStatus.gateway_timeout ? "Gateway Timeout"
+    status == HttpStatus.internal_server_error ? "Internal Server Error"
+    ""
+}
+
+Limit = {
+    | digits: usize = 9
+    | invalid: usize = 1000000000
+}
+
+find = (bytes: Slice<u8>, from: usize, end: usize, byte: u8) usize {
+    i ::= from;
+    while(i < end && bytes[i] != byte, { i = i + 1; });
+    i
+}
+
+between = (c: u8, first: u8, last: u8) bool { !(c < first || last < c) }
+
+matches = (bytes: Slice<u8>, from: usize, end: usize, expected: Slice<u8>, fold: bool) bool {
+    end < from || bytes.len() < end || end - from != expected.len() ? false
+    i :: usize = 0;
+    while(i < expected.len(), {
+        c = bytes[from + i];
+        lower = (fold && between(c, 'A', 'Z')) ? | true => (c | 0x20) | false => c;
+        lower != expected[i] ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Nine decimal digits fit without overflowing even on a 32-bit target.
+decimal = (bytes: Slice<u8>, from: usize, end: usize) usize {
+    !(from < end) || Limit.digits < end - from ? Limit.invalid
+    n :: usize = 0;
+    i ::= from;
+    while(i < end, {
+        !between(bytes[i], '0', '9') ? Limit.invalid
+        n = n * 10 + (bytes[i] - '0').as_usize();
+        i = i + 1;
+    });
+    n
+}
+
+// Field names are ASCII tokens, with no whitespace before the colon.
+token = (c: u8) bool {
+    between(c, 'a', 'z') || between(c, 'A', 'Z') || between(c, '0', '9') ||
+    c == '!' || between(c, '#', '\'') || c == '*' || c == '+' || c == '-' ||
+    c == '.' || between(c, '^', 0x60) || c == '|' || c == '~'
+}
+
+space = (c: u8) bool { c == ' ' || c == '\t' }
+
+// Record a singleton header only once, even when its value is empty.
+take = (field: MutPtr<HttpField>, selected: bool, value: HttpField) bool {
+    !selected ? true
+    field.begin != 0 ? false
+    field.replace(value);
+    true
+}
+
+trim = (bytes: Slice<u8>, from: usize, to: usize) HttpField {
+    start ::= from;
+    end ::= to;
+    while(start < end && space(bytes[start]), { start = start + 1; });
+    while(start < end && space(bytes[end - 1]), { end = end - 1; });
+    HttpField(begin: start, end: end)
+}
+
+HttpField.impl(HttpFieldTrait, {
+    equals = (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool {
+        matches(bytes, self.begin, self.end, expected, false)
+    },
+    number_is = (self: HttpField, bytes: Slice<u8>, expected: usize) bool {
+        bytes.len() < self.end || expected == Limit.invalid ? false
+        decimal(bytes, self.begin, self.end) == expected
+    },
+    media_is = (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool {
+        bytes.len() < self.end || self.end < self.begin ? false
+        end = find(bytes, self.begin, self.end, ';');
+        name = trim(bytes, self.begin, end);
+        matches(bytes, name.begin, name.end, expected, true)
+    }
+})
+
+request = (bytes: Slice<u8>, body: usize) HttpParse {
+    line = find(bytes, 0, body, '\r');
+    method :: usize = 0;
+    while(method < line && token(bytes[method]), { method = method + 1; });
+    method == 0 || method == line || bytes[method] != ' ' ? HttpParse.BadMethod()
+    path = method + 1;
+    !(path < line) || bytes[path] != '/' ? HttpParse.Malformed()
+    end = find(bytes, path, line, ' ');
+    !(matches(bytes, end + 1, line, "HTTP/1.1", false) || matches(bytes, end + 1, line, "HTTP/1.0", false)) ?
+        HttpParse.Malformed()
+    i ::= path;
+    while(i < end, {
+        !between(bytes[i], '!', '~') || bytes[i] == '#' || bytes[i] == '\\' ? HttpParse.Malformed()
+        i = i + 1;
+    });
+
+    absent = HttpField(begin: 0, end: 0);
+    host ::= absent;
+    origin ::= absent;
+    media ::= absent;
+    size ::= absent;
+    i = line + 2;
+    while(i < body - 2, {
+        start = i;
+        while(i < body && token(bytes[i]), { i = i + 1; });
+        i == start || i == body || bytes[i] != ':' ? HttpParse.Malformed()
+        next = find(bytes, i + 1, body, '\r');
+        value = trim(bytes, i + 1, next);
+        !host.take(matches(bytes, start, i, "host", true), value) ||
+            !origin.take(matches(bytes, start, i, "origin", true), value) ? HttpParse.DuplicateAuthority()
+        matches(bytes, start, i, "transfer-encoding", true) ||
+            !size.take(matches(bytes, start, i, "content-length", true), value) ||
+            !media.take(matches(bytes, start, i, "content-type", true), value) ? HttpParse.Malformed()
+        i = next + 2;
+    });
+    length = size.begin != 0 ? | true => decimal(bytes, size.begin, size.end) | false => 0;
+    length == Limit.invalid ? HttpParse.Malformed()
+    HttpParse.Complete(HttpRequest(
+        method: HttpField(begin: 0, end: method),
+        path: HttpField(begin: path, end: find(bytes, path, end, '?')),
+        host: host, origin: origin, content_type: media, body: body, has_length: size.begin != 0, length: length))
+}
+
+// Check framing before interpreting any field. Stop at the first empty line,
+// since bytes already read past it belong to the body.
+parse_http = (bytes: Slice<u8>, max_header: usize) HttpParse {
+    i :: usize = 0;
+    while(i < bytes.len() && i < max_header, {
+        c = bytes[i];
+        c == '\n' && (i == 0 || bytes[i - 1] != '\r') ? HttpParse.Malformed()
+        c == '\r' && i + 1 < bytes.len() && bytes[i + 1] != '\n' ? HttpParse.Malformed()
+        (c < ' ' && c != '\r' && c != '\n' && c != '\t') || c == 0x7f ? HttpParse.Malformed()
+        c == '\n' && 2 < i && bytes[i - 2] == '\n' ? request(bytes, i + 1)
+        i = i + 1;
+    });
+    i == max_header ? HttpParse.HeaderTooLarge()
+    HttpParse.Incomplete()
+}

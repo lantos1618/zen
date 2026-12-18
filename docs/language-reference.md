@@ -2,32 +2,32 @@
 
 [Grammar](../grammar.js) · [Compiler reference](compiler-reference.md)
 
-Zen combines ML-style product and sum types, explicit memory and authority, and Pony-inspired actors. It uses braces and method chains. The first backend is designed to emit C. The interop design uses the target's C ABI for both C and C++ libraries. This reference distinguishes **grammar** (what the parser recognizes) from **design** (what valid programs are intended to mean). Parsing does not imply type checking or runtime support.
+Zen gives you explicit control over memory and lets you model a value as a group of fields or a choice between cases. This reference covers syntax, current behavior and design sketches. The parser accepts more than either compiler can run. Actors and capability-based I/O are [runtime designs](runtime-design.md).
 
 ## Modules, bindings, and functions
 
+Save this as `add.z` and run `./build/zen-relinked --emit=c add.z` after [building Zen](../dev/README.md). The `*` exports the function. The last expression returns its value.
+
 ```zen
-{read_file, Path*} = fs.files
-
-limit*: u32 = 16
-counter ::= 0
-
-add* = (a: u32, b: u32) u32 {
-    total: u32 = a + b;
-    total
-}
+add* = (a: usize, b: usize) usize { a + b }
 ```
 
-- A source file contains declarations, selected-name imports, and implementation declarations. Imports use `{Name, Other*} = dotted.module`; `*` exports a declaration or re-exports an imported name.
+- A source file contains declarations, selected-name imports and implementation declarations. Select public names with `{Span, make_span} = @pkg.local.spans` or [choose a module at compile time](#choosing-a-module-at-compile-time). Mark exported declarations with `*`. Each import brings only the selected names into scope.
 - Declare a mutable local with `name :: Type = value;` or use `name ::= value;` to infer its type. Plain `=` declares an immutable binding or assigns to an existing mutable local. The parser admits identifier, field, and index targets. The checker determines which can be written. Module declarations use `name: Type = value` or `name: Type ::= value` when annotated.
 - Local bindings, assignments, and expression statements need `;`. A block can end in a value expression with no semicolon. Nested type and function declarations have no trailing semicolon. The grammar also admits deferred local declarations `name: Type;` and `name :: Type;`; these are not cleanup operations. The checker must reject reads before initialization.
 - Use `name*: (parameter: Type) Result` for a public function signature in a `.zh`. Define its body with `name = (parameter: Type) Result { ... }` in `.z`. Parameter names, order, and types must match the header, as must the result type. Use `()` for a unit result. The `inline` form is available on module declaration values.
 
-**Bootstrap imports.** An entry file can use `{Span, make_span} = spans` to select a record and a function from a sibling `spans.z`. A file can use one import clause per module. Mark functions and records with `*` to make them importable. Only selected names enter the caller's scope. Generated Zen functions and record tags must have distinct C names within their respective namespaces. [Two-file record example](../tests/bootstrap/modules/span_caller.z) · [Standard library client](../tests/bootstrap/mem_client.z)
+**Project imports.** In a build with `local: "src"`, `{count_lines, count_words} = @pkg.local` finds each public name recursively under `src`. Use `@pkg.local.ascii` to select a directly declared dependency or a specific local file by basename. The external name `@pkg.remote.chart` comes from `packages.z` through `packages.fetch()`. Both the aggregate `@pkg.local` and `@pkg.remote.name` require a project build. [Resolution by build mode](build-design.md#named-local-imports) · [Working example](../dev/examples/zen_example/README.md)
 
-**Generated interfaces.** `zen --emit=zh spans.z -o spans.zh` emits exported type declarations and function signatures from the checked source. Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. Imports from an implementation and its own header share the module's scope. [Signature interface](../src/compiler/signatures.zh) · [Build design](build-design.md)
+**Standard library imports.** Select public names with `{AddressFamily, SocketKind, open_socket} = @pkg.std.sock`. A package build locates the installed standard library and links its implementations. Single-module emission can load the interfaces with `--interfaces DIR`. [Resolution and example](build-design.md#standard-library-imports)
 
-A generic record can be exported as `Name*<T> = { ... }` and used as a concrete specialization in a public signature. Each specialization resolves field types in the declaration's module and gets the same C type name in its callers. [Typed vector declaration](../src/compiler/storage.zh) · [Typed signature access](../src/compiler/signatures.zh)
+**Standalone imports.** With no interface directory, `@pkg.local.spans` resolves to a sibling `spans.z`. Use one import clause per module. A bare module name is an error even when the file exists. Zen functions and record tags must have distinct generated C names within their respective namespaces. [Two-file record example](../tests/bootstrap/modules/span_caller.z) · [Standard library client](../tests/bootstrap/mem_client.z)
+
+**Generated interfaces.** `zen --emit=zh spans.z -o spans.zh` emits exported type declarations and function signatures from the checked source. Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. An implementation and its own header share one import scope. Declare each imported name once. For example, [ast_types.z](../src/compiler/ast_types.z) selects `{ModuleAst, AstId} = @pkg.local.ast_module`. Zen includes that import in the generated header because the public types use those names. [Signature collection](../src/compiler/signatures.z) · [Build design](build-design.md)
+
+**In-memory interfaces.** With [`--build-mac --memory`](../dev/README.md#compile-and-link-in-one-zen-process), `lib/spans.z` provides `@pkg.local.spans` regardless of its directory or position in the input list. Zen uses the adjacent `lib/spans.zh` if present and otherwise generates an interface in memory. Duplicate module names are errors. Header-only imports resolve through `--interfaces DIR`. [Build states](header-build-states.md)
+
+A generic record can be exported as `Name*<T> = { ... }` and used as a concrete specialization in a public signature. Each specialization resolves field types in the declaration's module and gets the same C type name in its callers. [Typed vector declaration](../src/compiler/storage.zh) · [Typed signature access](../src/compiler/signature_table.z)
 
 An exported tagged variant can be used in a record field, function result, or parameter across a `.zh` boundary. Each case can carry a scalar or a record. An expression match on the variant must cover each case. Record storage in the bootstrap supports explicit-tag variants with byte-copyable payloads and checks discriminants when decoding bytes. [Checked expression cases](../src/compiler/sema.zh) · [Exhaustive writer match](../src/compiler/emit_c.z)
 
@@ -40,8 +40,6 @@ A `.zh` can define an exported generic function with a body. The bootstrap speci
 ## Types, constructors, and bounds
 
 ```zen
-{Slice} = std.mem
-
 User = {
     name: Slice<u8>,
     age :: u32,
@@ -58,16 +56,62 @@ make_user = () User {
 - Variant declarations use `Tag: Type` for a payload. Unbraced declarations also accept `Tag(Type)`. A single-variant declaration needs a leading `|`. A variant has at most one payload type and may specify a discriminant. A braced variant list can be followed by a comma and member declarations.
 - The C++ bootstrap supports constant groups with string literals and typed integer literals. `CText = { | indent = "    " }` gives `CText.indent` type `Slice<u8>`. `CstField* = { | name: u8 = 1 }` can live in a `.zh`, and a module that imports `CstField` reads `CstField.name` as a `u8`. [C emitter text](../src/compiler/emit_c.z) · [CST tags](../src/compiler/syntax.z)
 - In type position `A | B` is a structural sum. `[1, 2]` is an array literal. `Vec<T, N>` owns exactly `N` inline elements. The bootstrap accepts any scalar `T` and an unsigned 32-bit integer literal for `N`. It checks constructor elements against `T` and bounds-checks indexing. Type names are local names, not dotted module paths.
-- The bootstrap accepts private generic functions such as `identity = <T>(value: T) T { value }`. Calls supply scalar or named record type arguments explicitly, as in `identity<u16>(42)`. Sema checks one concrete function per distinct argument list. Type parameters in `<T: A + B>` can have multiple bounds. Bounded generics are planned.
+- The bootstrap accepts private generic functions such as `identity = <T>(value: T) T { value }`. Calls supply scalar or named record type arguments explicitly, as in `identity<u16>(42)`. Sema checks one concrete function per distinct argument list. Type parameters in `<T: LeftTrait + RightTrait>` can have multiple bounds. The Zen-built compiler specializes imported functions with a trait bound and an explicit concrete receiver, as in [the emission loop](../src/compiler/emission.zh).
 - Private record templates can use type parameters in their fields, as in `Cell<T> = { value: T }`. Explicit concrete applications such as `Cell<u8>` produce distinct record types. A generic function can use an instance declared by a concrete application in the same module.
-- The bootstrap supports trait declarations written as structs of method signatures such as `count: (self: @Self, needle: u8) Res<usize>`. `Type.impl(Trait, { method = function })` binds a concrete record to a trait. Sema substitutes the record for `@Self` and checks every required signature. Within the implementation module, `Type.method(value, ...)` becomes an ordinary direct call. A `.zh` can declare a public trait for another module to implement. [Trait header](../dev/examples/zen_count_file_byte.zh) · [File reader implementation](../dev/examples/zen_count_file_byte.z)
-- A `.zh` can put a starred method signature directly inside `impl`. For `CheckedBody.impl(CheckedBodyAccess, { expr*: (self: Ptr<CheckedBody>, id: ExprId) Res<CheckedExpr> })`, the implementation function in `.z` is `checked_body_expr`. The compiler joins the snake-case receiver name and the trait method name with an underscore. [Checked body interface](../src/compiler/sema.zh) · [Checked body implementation](../src/compiler/sema.z)
-- A method body can live inside the matching `.z` impl block. The record, trait, and method must match the header. Declare the receiver, other parameters, and return type on the body. [Allocator signature](../std/mem.zh) · [Allocator body](../std/mem.z)
+
+### Traits and receivers
+
+Put methods that belong to a single record beside its fields, as in [ArmSelector](../src/compiler/emit_arm64_select.z).
+
+```zen
+Counter* = {
+    value*: usize,
+    read* = (counter: Ptr<Counter>) usize { counter.value }
+}
+```
+
+Use a private function for a module-specific operation on an imported type. When callers need a named contract, declare a trait and implement it explicitly. Here is the same counter with a shared read contract.
+
+```zen
+ReadTrait*<T> = { read: (value: Ptr<T>) usize }
+
+Counter* = { value*: usize }
+Counter.impl(ReadTrait, {
+    read* = (counter: Ptr<Counter>) usize { counter.value }
+})
+
+answer* = () usize {
+    counter = Counter(value: 42);
+    counter.read()
+}
+```
+
+By convention, Zen source uses the `Trait` suffix to distinguish traits from records. In this example, `ReadTrait` declares one unbounded receiver type parameter, `T`. Each method takes its receiver first, by value (`T`), by shared borrow (`Ptr<T>`) or by mutable borrow (`MutPtr<T>`). The type parameter is local to the trait. The receiver variable can have any name.
+
+`Counter.impl(ReadTrait, …)` binds `T` to `Counter` throughout each signature, including return types. The compiler checks the methods and resolves `counter.read()` to a direct call. A bound such as `<B: BackendTrait>` uses the trait name alone.
+
+> **Migration from `@Self` (removed).** The old spelling hid two different operations behind one name. In a trait, declare a type parameter and use it in the signatures. In a concrete method, name the record in both the signature and the constructor, for example `Counter(value: 0)`.
+
+- A standalone `.z` can export a record and starred methods inside `Counter.impl(ReadTrait, { ... })`. The bootstrap's `--emit=zh` includes their signatures in the generated interface. [JS example](../src/compiler/emit_js.z)
+- In a hand-written `.zh`, declare the public methods in a named implementation such as `Socket.impl(SocketTrait, { ... })`. Define the methods in the matching `.z` block with the same receiver, other parameter types and return type. [Socket interface](../std/sock.zh) · [Socket implementation](../std/sock.z)
+- Generated interfaces can use anonymous implementation blocks for methods declared inside records. The compiler also accepts these blocks for private extensions of imported records. Such methods stay in the importing module and can only access fields visible there.
+- The bootstrap also accepts a named function in an implementation, as in `FileReader.impl(ByteCounterTrait, { count = count_from_file })`. [Trait header](../dev/examples/zen_count_file_byte.zh) · [File reader implementation](../dev/examples/zen_count_file_byte.z)
+- `@meta(ReadTrait).implementations()` takes no arguments. It returns a compile-time `Slice<u8>` containing one name per visible concrete receiver in declaration order, each terminated by a newline. An empty set produces an empty slice. Directly selected imports and local implementations participate. Generic receivers, hidden dependencies and queries inside template bodies are outside the supported subset. [Reflection tests](../tests/bootstrap/check-implementations.sh)
+- `@meta(function).emit(Output.Js)` runs the emitter at compile time and embeds the generated module as a read-only `Slice<u8>`. Reading the slice at runtime does no compilation. The compiler's [backend inventory](compiler-reference.md#output-variants-and-third-party-backends) lists other selectors.
 - A concrete record in `.z` can define a method alongside its fields. For example, `Counter = { value: usize, read = (self: Ptr<Counter>) usize { self.value } }` defines `counter.read()`. The first parameter takes the record, `Ptr` to the record, or `MutPtr` to the record. On an exported record in a standalone `.z`, star the methods that belong in its generated interface. Methods declared in an authored `.zh` use the matching `impl` block. [Example](../tests/bootstrap/zen_control_flow.z)
 - A record can hold a `Slice<u8>` from a parameter, static bytes, or another view's field. Calls returning such a record apply the same rule to slice arguments.
 - A function in scope that takes `Ptr<T>` or `MutPtr<T>` first and returns a non-slice type can also be called with dot syntax. The receiver can be a matching pointer or a record place that can be borrowed. A `MutPtr<T>` requires a writable place. [Receiver type check](../src/compiler/sema_expr.z)
 - A function in scope whose first parameter is `Slice<u8>` can be called as `bytes.function(...)`. The slice is the first argument, with the same borrow rules as a direct call. Built-in slice methods such as `.len()` take precedence. [Operator reader](../src/compiler/sema.z)
-- The parser recognizes `@Self`, `@scope`, and `@meta(value)` or `@meta(name: Type)`. Reflection and injection are compiler contracts.
+- In the Zen-built compiler, `@scope.f()` calls a module function even when a local binding shadows its name. For a local record, `@meta(value).field_count` and `@meta(name: Type).field_count` produce a compile-time `usize`. The value form takes a binding. Other reflection and injection features remain open.
+
+### Other supported forms
+
+The [Zen-built compiler fixture](../tests/bootstrap/zen_linear.z) also exercises these forms.
+
+- A character literal denotes one byte. Constant byte lists such as `['A', 0]` and `[u8, 2]('A', 0)` create immutable `Slice<u8>` values. The fixed form checks the element count.
+- A deferred scalar local requires initialization in its declaring scope before use. A nested statement block keeps its effects and discards its final value. Its bindings end at the closing brace.
+- Locally declared functions and immediately invoked function literals compile to direct calls. They cannot capture enclosing locals or escape as values.
+- `consume value` requires an owning value in a moving context. Subsequent reads of the moved binding are rejected.
 
 **Bootstrap.** Record fields can hold scalars or other records by value. Forward references are allowed. Cycles through record fields are rejected. The C++ bootstrap can borrow a nested record field mutably when each field in the path uses `::` and the root is mutable. Exclusivity is checked at the root record for the call. [Nested record example](../tests/bootstrap/zen_nested_record.z)
 
@@ -104,9 +148,18 @@ choose_byte = (value: u8, fallback: u8) u8 {
 }
 ```
 
-A semicolon-terminated guard that conditionally runs a unit action and continues the function is planned.
+Use a block when the return path needs statements. The block runs only when the condition is true. Its locals stay inside the block. End it with an expression matching the function's return type, without a trailing semicolon. Use `()` for a unit return. Put a newline after the closing brace.
 
-**Pattern return guard.** Write `value ? .Case(payload) => result` and end the result expression with a newline. The subject is evaluated once. On a match, the payload is scoped to the result expression and the function returns that expression. On a miss, execution continues. The bootstrap supports this form for a payload case with a payload-free fallback, such as `.Some(address)` with `.None`. An owning payload moves into the binding on the return path. [Block release](../std/mem.z)
+```zen
+pixel = (x: usize, y: usize) usize {
+    forest(x, y) ? { log("hi"); 0x18132f }
+    sky(x, y)
+}
+```
+
+Here a forest pixel logs once and returns `0x18132f`. Other pixels skip the log and return the sky color.
+
+**Pattern return guard.** Write `value ? .Case(payload) => result` and end the guard with a newline. The result can be an expression or a block. The subject is evaluated once. On a match, the payload is available throughout the result and the function returns its value. On a miss, execution continues. The bootstrap supports this form for a payload case with a payload-free fallback, such as `.Some(address)` with `.None`. An owning payload moves into the binding on the return path. [System allocator](../std/mem.z)
 
 Calls, field access and indexing compose into chains. From tightest to loosest, expression precedence is:
 
@@ -131,7 +184,7 @@ A local declared with `:: usize` accepts a Boolean initializer or later assignme
 
 Binary operators associate left. `+%`, `-%`, and `*%` are wrapping forms in the compiler design. Parenthesize when mixing bitwise operators and shifts rather than assuming C precedence. Identifiers are ASCII letters, digits, and underscores (no leading digit). Literals include decimal integers and fractions, hexadecimal integers, booleans, unit `()`, strings (including triple-quoted strings), and character tokens. Escape validity and character byte width are checked beyond lexing. `//` and non-nesting `/* ... */` comments are allowed.
 
-**Bootstrap numbers.** The integer types are `u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, and `isize`. Integer `+`, `-`, `*`, and signed negation check the result width. Integer division truncates toward zero. A zero divisor traps for `/` and `%`. The signed minimum divided by `-1` traps, and its remainder is zero.
+**Numeric types.** The integer types are `u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, and `isize`. Integer `+`, `-`, `*`, and signed negation check the result width. Integer division truncates toward zero. A zero divisor traps for `/` and `%`. The signed minimum divided by `-1` traps, and its remainder is zero.
 
 Use decimal literals such as `0.5` for `f32` and `f64`. They round at the type chosen by context. A decimal with no type context defaults to `f64`. Floats support `+`, `-`, `*`, `/`, negation, and scalar comparisons. Float C callers establish the floating-point environment at the ABI boundary. [C floating-point contract](compiler-reference.md#d2-floating-point-c-toolchain)
 
@@ -150,45 +203,108 @@ Logical expressions preserve short-circuiting with `.try()`, including in return
 In a match arm, `.try()` runs only when the arm is selected. On error it returns the original error from the enclosing function. Both compilers support this in single-expression arms of Boolean, `Res<T, E>`, and tagged variant matches at the function tail.
 
 ```zen
-{Slice} = std.mem
-
-s: Slice<u8> = "hello"
+greeting* = () Slice<u8> { "hello" }
 ```
 
-**Bootstrap:** `is_valid_utf8(bytes)` accepts a borrowed byte slice and returns a `bool`. It accepts only complete UTF-8 encodings of Unicode scalar values. [Bytes interface](../std/bytes.zh)
+`Slice<u8>` is a built-in borrowed byte view. It requires no import. To check text, select `{is_valid_utf8} = @pkg.std.bytes` and call `is_valid_utf8(bytes)`. The function returns `true` only for complete UTF-8 encodings of Unicode scalar values. [Bytes interface](../std/bytes.zh)
 
-**Design:** text storage is bytes. A literal is a static immutable view. `str` is an alias for `Slice<u8>`. An owned, growable `DynVec<u8>` takes an explicit `Alloc`, as in the proposed `DynVec<u8>(alloc, capacity).try()`. `len()` counts bytes. A UTF-8 validation API such as `bytes.utf8().try()` produces a `Utf8` proof for code that needs valid text. Grapheme counting belongs in a library.
+Text storage uses bytes. A literal is a static immutable view. An owned, growable byte buffer is a `DynVec<A>`, where `A` is the allocator type. `len()` counts bytes. A proposed UTF-8 validation API would produce a `Utf8` proof for code that needs valid text. Grapheme counting belongs in a library.
 
 **Bootstrap.** Double-quoted and triple-quoted strings produce `Slice<u8>` values over immutable static bytes. Both decode `\\`, `\"`, `\n`, `\r`, `\t`, and `\0`. Triple quotes preserve the whitespace between the delimiters. The slice counts every decoded byte, including embedded zeroes.
 
 ## Capabilities, actors, and memory
 
+[AllocatorTrait<A>](../std/mem.zh) pairs `allocate` with `free`. Implementors exchange an owned `Allocation`. Call `allocate_block<A>(allocator, layout)` to get a `Res<Block<A>>`. The block remembers the allocator that issued it. Its `release()` consumes the block and returns nonempty storage to that allocator. A checked `write` outside the block returns `false` and leaves the bytes unchanged.
+
+A `DynVec<A>` owns a `Block<A>` and tracks the initialized length. Growth returns the old allocation after copying the bytes. If growth fails, the vector keeps its original bytes and capacity.
+
+The caller chooses the allocator when creating a buffer. A generic function in the receiver's interface can infer the allocator from a later parameter. For example, [socket reads](../std/sock.zh) have the following signature.
+
+```zen
+read* = <A: AllocatorTrait>(self: Socket, out: MutPtr<DynVec<A>>, limit: usize) bool
+```
+
+With `out ::= dyn_vec<Limited>(Limited(limit: 4096))`, the call `socket.read(out, 512)` specializes `read` for `Limited`. The same socket can read into a second buffer with a different allocator. The [JSON reader](../std/json.zh), [I/O helpers](../std/io.zh) and [process argument builder](../std/process.zh) use the same convention. [Two-allocator example](../tests/bootstrap/allocator_client.z)
+
+An [arena](../std/arena.zh) shares a fixed byte budget across all copies of its allocator. Call `scratch(owner.allocator())` to borrow space from the arena. Once all nonempty blocks have been released, `owner.reset()` reclaims the space for reuse. Call `owner.release()` when finished with the arena.
+
+```zen
+{ArenaAllocator} = @pkg.std.arena
+{Block, Layout, allocate_block} = @pkg.std.mem
+
+use_scratch = (input: Block<ArenaAllocator>) bool {
+    block ::= input;
+    ok = block.write(0, "hello");
+    block.release();
+    ok
+}
+
+scratch* = (mem: ArenaAllocator) bool {
+    layout = Layout(size: 16, align: 8);
+    allocate_block<ArenaAllocator>(mem, layout) ? .Some(block) => use_scratch(block)
+    false
+}
+```
+
 The [runtime design](runtime-design.md) gives a worked example of byte utilities, borrowed text, an allocator-backed string builder, and an owned buffer sent to a worker.
 
-- **Design:** `std.mem` provides `Slice<T>`, a borrowed immutable range of elements. Byte helpers in `std.bytes` use `Slice<u8>`. The bootstrap recognizes `Slice<u8>` in signatures and `bytes.slice()` on a named local `Vec<u8, N>`. A returned slice can borrow from any slice parameter in the signature. Sema rejects a return that may borrow local storage. Indexing checks the length before loading.
-- **Bootstrap:** `buffer.slice().len()` reads the length of a scoped view immediately. A mutable byte vector can also lend its storage as a direct argument to a Zen call with a non-slice result. That borrow starts when the callee is entered, after argument evaluation, and ends when the call returns. [Scoped borrow example](../experiments/ir-to-c/compile_u8_binary.z)
+- Both compilers recognize `Slice<u8>` in signatures and `bytes.slice()` on a named local `Vec<u8, N>`. A returned slice can borrow from any slice parameter in the signature. Sema rejects a return that may borrow local storage. Indexing checks the length before loading.
+- Both compilers accept immediate `len()` and simple scalar indexing on a scoped byte view. A scoped view may be passed directly to a Zen function with a non-slice result. The borrow checker rejects an overlapping move or mutable borrow, a mutating index expression, a saved or escaping view and a direct foreign call that could retain the view. An error on a forwarded view points back to where the borrow began. [Shared checks](../tests/bootstrap/check-scoped-borrows.sh)
+- **Bootstrap:** `buffer.slice().len()` reads the length of a scoped view immediately. A mutable byte vector can also lend its storage as a direct argument to a Zen call with a non-slice result. That borrow starts when the callee is entered, after argument evaluation, and ends when the call returns. [Scoped borrow example](../tests/bootstrap/zen_scoped_borrow.z)
 - **Design:** operations that allocate take an explicit `Alloc`; authority starts at the `Env` passed to `main` and flows through explicit capabilities. Neither the allocator nor I/O authority is ambient.
 - **Planned actor runtime:** a `receive` handler handles one message synchronously and returns without blocking. I/O completion arrives in another message, not through `async`/`await`. Actors replace iterators with messages and an explicit `Done` variant; per-sender order prevents `Done` from overtaking earlier messages from that sender, but is not a total order across senders. `Ref<A>` and `iso`/`val`/`ref` express the intended transfer model. An actor owns an arena, its children stop with it, and a supervisor can restart an actor that traps. The runtime must define how shutdown, cleanup, and restart interact.
 - **Planned stage-3 safety:** `let` reads, `inout` borrows mutably only for the call, and `sink` moves ownership. Check escapes of arena-backed views through returns, storage, captures, and messages. Generation checks are intended to trap on a stale view before dereference; incrementing a counter alone is not a lifetime proof. The grammar does not have these parameter-mode keywords.
 
-## C and C++ interop
+## Choosing a module at compile time
 
-**Host bindings.** Declare the private Zen signature in the implementation file, then attach host bindings to that function.
+The [stdout example](../dev/examples/stdout/main.z) imports one `println` implementation. The caller uses the same signature on every target.
 
 ```zen
-emit_byte: (byte: u8) bool
+{target, Module} = @pkg.builtin
+{println} = stdout_provider()
 
-ffi.bind(emit_byte, .Posix, c.symbol("host_output.h", "host_emit_byte"))
-ffi.bind(emit_byte, .Browser, js.import("./host.js", "emitByte"))
+stdout_provider = () Module {
+    target.os ?
+        | .Web => @pkg.local.stdout_web
+        | _ => @pkg.local.stdout_stdio
+}
+
+greet* = () bool { println("Hello, Zen!") }
 ```
 
-Direct emission uses `--host posix` by default. `--host browser` selects `.Browser` independently of `--emit`. Each declaration requires a binding for the selected host. A repeated function and host pair is an error. Sema passes the selected C symbol into IR and reports an unsupported adapter when a JavaScript import is selected. A public Zen function can wrap a private foreign call and expose the library contract in its `.zh` interface. [Memory example](../std/mem.z)
+Zen evaluates the selector before loading interfaces. With `--target-os=web`, only `stdout_web.zh` is needed. The other branch uses `stdout_stdio.zh`. Zen supplies `@pkg.builtin` directly and removes the selector before lowering. [Run both versions](../dev/README.md#run-the-stdout-example).
 
-**C ABI.** A read-only slice passes a byte slice or vector as `const uint8_t *` and `size_t`. A mutable slice accepts a named mutable `Vec<u8, N>` and passes its storage and capacity as `uint8_t *` and `size_t`. Both borrow storage for the call. The C emitter includes the selected header and uses a C11 static assertion to check the imported function's type. [File read example](../dev/examples/zen_count_file_byte.z)
+A `Module` function is a private, pure, zero-argument function in the same file. Its body contains one module path, a `target.os` match or a call to another such function. Every module path must be explicit, including paths in unselected arms. Only the selected calls run and only the chosen interface is loaded. To put the match directly after `{println} =`, import just `{target} = @pkg.builtin`.
+
+The [target flags](compiler-reference.md#target-os-and-foreign-calls) also apply to matches in ordinary function bodies and constants. For example, `target.os ? | .Windows => 2 | _ => 1` becomes a single value before lowering.
+
+## C and C++ interop
+
+**Host bindings.** Inside the chosen module, declare the private Zen signature and bind it to one host operation. The [stdio provider](../dev/examples/stdout/stdout_stdio.z) uses the system header directly.
+
+```zen
+put: (byte: u8) usize
+ffi.bind(put, c.symbol("stdio.h", "putchar"))
+```
+
+The C emitter accepts `putchar`'s `int(int)` signature for this byte operation. The provider compares the return value with the byte written, so `EOF` makes `println` return `false`. The [web provider](../dev/examples/stdout/stdout_web.z) sends the whole message to the JavaScript console.
+
+```zen
+console = { log: (message: Slice<u8>) () }
+ffi.bind(console, js.import("console"))
+
+greet* = () () { console.log("Hello, Zen!") }
+```
+
+The one-argument form binds a private namespace. Declare each method with one `Slice<u8>` argument and a `()` result. The JS emitter decodes the bytes as UTF-8 and calls the corresponding method on the host object supplied to `instantiate`. Each namespace has its own member names. To bind one method under a local name, declare `log: (message: Slice<u8>) ()` and use `ffi.bind(log, js.import("console", "log"))`.
+
+The web binding requires the JavaScript backend. Native output cannot resolve `console.log`. The C++ bootstrap's older `--host` option applies to qualified foreign bindings only. Use `--target-os` for module selection.
+
+**C ABI.** Zen requires a typed declaration for each imported function. It does not parse arbitrary C headers into Zen declarations. The C emitter includes the named header and checks the function signature with C11 `_Generic` and `_Static_assert`. The usual read-only slice ABI passes `const uint8_t *` and `size_t`. A mutable slice accepts a named mutable `Vec<u8, N>` and passes its storage and capacity as `uint8_t *` and `size_t`. Both borrow storage for the call. [File read example](../dev/examples/zen_count_file_byte.z)
 
 The parse probe reads a whole file into a Zen-owned 64-byte vector and passes the filled length to Tree-sitter. The host frees the tree and parser before returning a syntax status. An I/O failure, capacity overflow, or parser setup failure returns `Res.None()`. [Parser fixture](../tests/bootstrap/zen_parse_file.z)
 
-The compiler probe copies CST rows with node kinds, Tree-sitter field roles, parent links, and 32-bit source offsets. The host releases the tree and parser when the binding returns. Zen checks each byte initializer before introducing its name into scope. It checks that a comparison guard's return value has the function's declared type. The checked function carries the ordered instruction list and tail as separate fields. Diagnostics point into the still-live source. [Zen compiler probe](../experiments/ir-to-c/compile_u8_binary.z)
+The host copies CST rows with node kinds, Tree-sitter field roles, parent links, and 32-bit source offsets. It releases the tree and parser before returning. The [AST builder](../src/compiler/ast_module.z) reads the [snapshot](../src/compiler/cst_snapshot.z) and preserves source offsets for semantic diagnostics.
 
 Use C++ classes, namespaces, overloaded functions, and templates in `.cpp` files that include their `.hpp` headers. Give each operation Zen calls a C-compatible declaration in a shared header and a C-linkage wrapper in the `.cpp` file. A wrapper's signature uses supported fixed-arity C ABI types. Return status values for failures and handle C++ exceptions inside the wrapper. Keep C++ objects behind opaque handles, with creation and destruction paired on the C++ side. Document whether the wrapper reads, mutates, retains, or consumes a pointer. A foreign declaration does not prove those behaviors. [C++ language linkage](https://eel.is/c++draft/dcl.link)
 
@@ -197,7 +313,7 @@ For example, [the C++ adapter in the compiler reference](compiler-reference.md#d
 ```zen
 clamp: (value: u32, ceiling: u32) u32
 
-ffi.bind(clamp, .Posix, c.symbol("clamp_abi.h", "zen_clamp_u32"))
+ffi.bind(clamp, c.symbol("clamp_abi.h", "zen_clamp_u32"))
 
 limit* = (value: u32) u32 {
     clamp(value, 4)
@@ -206,7 +322,8 @@ limit* = (value: u32) u32 {
 
 ## Tooling and syntax gaps
 
-`zen build` and `zen test` read a local `Package.z` manifest with standalone static libraries and test targets. Planned tooling includes a canonical formatter for generated ASTs, diagnostic fixes, and `build.z` for custom build steps. Fetching packages requires explicit authority and a hash-pinned lock. Features such as `.or_return(...)`, `self.defer()`, and `b.package(...)` use ordinary calls whose behavior comes from their definitions. [Build design](build-design.md)
+`zen build` and `zen test` accept `build.z` and `Package.z`. The optional `packages.fetch()` step reads `packages.z` and accepts vendored modules or Git sources pinned by commit. [Build design](build-design.md)
+
 
 | Design-note form | Current grammar / next decision |
 | --- | --- |

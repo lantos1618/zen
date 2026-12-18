@@ -1,0 +1,61 @@
+{HttpStatus, http_reason} = @pkg.std.http
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{append_text, append_usize} = @pkg.std.io
+{quoted} = @pkg.std.json
+
+Http = {
+    | version = "HTTP/1.1 "
+    | mime = "\r\nContent-Type: "
+    | length = "; charset=utf-8\r\nContent-Length: "
+    | policy = "\r\nContent-Security-Policy: default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    | close = "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    | json = "application/json"
+}
+
+PayloadFields = {
+    | output = "{\"output\":"
+    | error = "{\"error\":"
+    | elapsed = ",\"ms\":"
+}
+
+header = (out: MutPtr<DynVec<SystemAllocator>>, status: usize, mime: Slice<u8>, size: usize) bool {
+    append_text(out, Http.version) && append_usize(out, status) && append_text(out, " ") &&
+        append_text(out, http_reason(status)) && append_text(out, Http.mime) && append_text(out, mime) &&
+        append_text(out, Http.length) && append_usize(out, size) && append_text(out, Http.policy) && append_text(out, Http.close)
+}
+
+respond = (client: Socket, status: usize, mime: Slice<u8>, body: Slice<u8>) bool {
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    sent = header(out, status, mime, body.len()) && client.write(out.slice()) && client.write(body);
+    out.release();
+    sent
+}
+
+milliseconds = (out: MutPtr<DynVec<SystemAllocator>>, us: usize) bool {
+    !append_usize(out, us / 1000) ? false
+    us % 1000 == 0 || (append_text(out, ".") && append_usize(out, us / 100 % 10) &&
+        append_usize(out, us / 10 % 10) && append_usize(out, us % 10))
+}
+
+json_reply = (client: Socket, status: usize, text: Slice<u8>, us: usize) bool {
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    key = status == HttpStatus.ok ? | true => append_text(out, PayloadFields.output) | false => append_text(out, PayloadFields.error);
+    ready = key && quoted(out, text) && append_text(out, PayloadFields.elapsed) &&
+        milliseconds(out, us) && append_text(out, "}");
+    size = out.len();
+    // Put the header after the JSON in the same allocation, then send the two ranges in wire order.
+    built = ready && header(out, status, Http.json, size);
+    length = out.len() - size;
+    sent = built && client.write_range(out.slice(), size, length) && client.write_range(out.slice(), 0, size);
+    out.release();
+    sent
+}
+
+problem = (client: Socket, status: usize, message: Slice<u8>) bool {
+    json_reply(client, status, message, 0)
+}
+
+compiled = (client: Socket, success: bool, output: Slice<u8>, microseconds: usize) bool {
+    status :: usize = success ? | true => HttpStatus.ok | false => HttpStatus.unprocessable_content;
+    json_reply(client, status, output, microseconds)
+}

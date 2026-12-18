@@ -1,2 +1,2 @@
-{CycleA} = cycle_a
+{CycleA} = @pkg.local.cycle_a
 probe* = () u8 { 1 }

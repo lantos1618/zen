@@ -1,0 +1,80 @@
+{Actor, spawn} = @pkg.std.actor
+{Mailbox, Address, mailbox} = @pkg.std.mailbox
+{Socket, listen_local} = @pkg.std.sock
+{DynVec, SystemAllocator, system_allocator} = @pkg.std.mem
+{environment} = @pkg.std.process
+{output_limit} = @pkg.local.request
+{reserved_buffer} = @pkg.std.io
+{HttpLimit} = @pkg.local.http_policy
+{serve_client} = @pkg.local.site
+
+Pool = { | workers: usize = 2 | backlog: i32 = 32 | client: usize = 1 }
+Port = { | variable = "ZEN_PLAY_PORT" | invalid: usize = 65536 | digits: usize = 5 }
+
+prepare: (max_output: usize) bool
+report: (port: usize, started: bool) ()
+ffi.bind(prepare, c.symbol("launcher.h", "playground_prepare"))
+ffi.bind(report, c.symbol("launcher.h", "playground_report"))
+
+read_port = (text: Slice<u8>) usize {
+    (text.len() == 0 || Port.digits < text.len()) ? Port.invalid
+    number :: usize = 0;
+    i :: usize = 0;
+    while(i < text.len(), {
+        c = text[i];
+        c < '0' || '9' < c ? Port.invalid
+        number = number * 10 + (c - '0').as_usize();
+        i = i + 1;
+    });
+    number
+}
+
+main* = () u8 {
+    port = read_port(environment(Port.variable));
+    port < Port.invalid && prepare(output_limit()) && serve(port) ? 0
+    report(port, false);
+    1
+}
+
+// Each worker publishes its return address only when it can accept a socket.
+// The listener needs that credit before accepting a client. Each inbox has
+// at most one outstanding message and excess connections stay in the OS queue.
+actor_main* = (actor: Actor) () {
+    actor.kind != Pool.client ? ()
+    input ::= reserved_buffer<SystemAllocator>(system_allocator(), HttpLimit.header);
+    while(actor.parent.send_address(actor.inbox.address), {
+        fd = actor.inbox.receive();
+        fd < 0 ? input.release()
+        client = Socket(fd: fd);
+        input = serve_client(client, actor.argument, input);
+        client.finish();
+    });
+    input.release()
+}
+
+dispatch = (listener: Socket, ready: Mailbox) bool {
+    worker = ready.receive_address();
+    !worker.valid() ? false
+    client = listener.accept();
+    client.fd < 0 ? false
+    worker.send(client.fd) ? true
+    client.close();
+    false
+}
+
+serve = (port: usize) bool {
+    listener = listen_local(port, Pool.backlog);
+    listener.fd < 0 ? false
+    bound = listener.port();
+    ready = mailbox();
+    (!ready.valid() || bound == 0) ? false
+    index :: usize = 0;
+    while(index < Pool.workers, {
+        !spawn(ready.address, Pool.client, bound) ? false
+        index = index + 1;
+    });
+    report(bound, true);
+    while(dispatch(listener, ready), {});
+    listener.close();
+    false
+}

@@ -1,0 +1,12 @@
+// Values come from the platform headers. The enum tags exported by sock.zh
+// have no relationship to the system's integer constants.
+SocketConstants* = {
+    ipv4*: i32, ipv6*: i32,
+    stream*: i32, datagram*: i32,
+    read*: i32, write*: i32, both*: i32
+}
+sock_constants*: () SocketConstants
+
+// A nonempty view lives until release_receive_unchecked(), in reverse call order.
+// The C FFI cannot yet return a borrowed slice.
+sock_receive*: (fd: i32, limit: usize, wait: bool) Slice<u8>

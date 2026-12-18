@@ -1,0 +1,310 @@
+{argument, monotonic_ns, environment, launch, diagnostics, print_text} = @pkg.local.os
+{Index, new_index} = @pkg.local.index
+{system_allocator} = @pkg.local.mem
+{save, report} = @pkg.local.samples
+{compare_builds} = @pkg.local.compare
+
+Path = | Package | Direct | Native | Files | Inventory | Compare
+Scenario = | Rebuild | Cached | Warm | Fixed
+Options = { path: Path, runs: usize, profile: bool, install: bool }
+Cli = { | runs = "--runs=" | defaults: usize = 3 | profiles: usize = 5 }
+
+starts = (text: Slice<u8>, start: usize, word: Slice<u8>) bool {
+    text.len() < start + word.len() ? false
+    i :: usize = 0;
+    while(i < word.len(), {
+        text[start + i] != word[i] ? false
+        i = i + 1;
+    });
+    true
+}
+
+equal = (text: Slice<u8>, word: Slice<u8>) bool {
+    text.len() == word.len() && starts(text, 0, word)
+}
+
+decimal = (text: Slice<u8>, start: usize, end: usize) usize {
+    i ::= start;
+    n :: usize = 0;
+    while(i < end, {
+        byte = text[i].as_usize();
+        (byte < 48 || 57 < byte) ? 0
+        digit = byte - 48;
+        (0xffffffffffffffff - digit) / 10 < n ? 0
+        n = n * 10 + digit;
+        i = i + 1;
+    });
+    n
+}
+
+options = (argc: usize) Res<Options> {
+    package ::= false;
+    direct ::= false;
+    native ::= false;
+    files ::= false;
+    profile ::= false;
+    install ::= false;
+    runs ::= Cli.defaults;
+    i :: usize = 1;
+    while(i < argc, {
+        arg = argument(i);
+        is_runs = starts(arg, 0, Cli.runs);
+        is_package = equal(arg, "--package");
+        is_direct = equal(arg, "--direct");
+        is_native = equal(arg, "--native");
+        is_files = equal(arg, "--files");
+        is_profile = equal(arg, "--profile");
+        is_install = equal(arg, "--install");
+        !(is_package || is_direct || is_native || is_files || is_profile || is_install || is_runs) ? Res.None()
+        package = package || is_package;
+        direct = direct || is_direct;
+        native = native || is_native;
+        files = files || is_files;
+        profile = profile || is_profile;
+        install = install || is_install;
+        runs = is_runs ? | true => decimal(arg, Cli.runs.len(), arg.len()) | false => runs;
+        i = i + 1;
+    });
+    (runs == 0 || (direct && (native || files)) || (install && (native || direct || files))) ? Res.None()
+    (package && (direct || files || native || install || profile)) ? Res.None()
+    path = package ? | true => Path.Package() | false => select_path(direct, native, files);
+    Res.Some(Options(path: path, runs: runs, profile: profile, install: install))
+}
+
+select_path = (direct: bool, native: bool, files: bool) Path {
+    direct ? Path.Direct()
+    files ? Path.Files()
+    native ? Path.Native()
+    Path.Compare()
+}
+
+command = (path: Path) Slice<u8> {
+    path ?
+        | .Package => "./previous build ./zen --target macos_arm64"
+        | .Direct => "./dev/zen-native -o build/zen-native"
+        | .Native => "make -sj6 zen-native"
+        | .Files => "make -sj6 zen-native-files"
+        | .Inventory => "./previous --list-backends"
+        | .Compare => ""
+}
+
+name = (mode: Scenario) Slice<u8> {
+    mode ?
+        | .Rebuild => "fresh parent, rebuild host"
+        | .Cached => "fresh parent, host objects cached"
+        | .Warm => "warm parent, host objects cached"
+        | .Fixed => "same warm parent, host objects cached"
+}
+
+host = (cached: bool) bool {
+    cached ? set_host("false")
+    set_host("")
+}
+
+set_host = (compiler: Slice<u8>) bool {
+    environment("CC", compiler) && environment("CXX", compiler)
+}
+
+bootstrap = (path: Path, profile: bool) bool {
+    profile ? rebuild(path, "-DZEN_PROFILE_BUILD")
+    rebuild(path, "")
+}
+
+is_package = (path: Path) bool { path ? | .Package => true | _ => false }
+
+clean = (path: Path) bool {
+    is_package(path) ? launch("rm -rf zen/build", false)
+    launch("rm -rf build", false)
+}
+
+// Normalize the unique package output outside the timed interval.
+collect = (path: Path) bool {
+    !is_package(path) ? true
+    launch("find zen/build -type f -name zen -exec mv {} build/zen-native ;", false) &&
+        launch("find zen/build -type d -name zen-package.* -empty -delete", false)
+}
+
+rebuild = (path: Path, flag: Slice<u8>) bool {
+    environment("CPPFLAGS", flag) && environment("ZEN_PROFILE_BUILD", flag) &&
+        host(false) && clean(path) && launch(command(path), true) && collect(path) &&
+        launch("mv build/zen-native previous", false)
+}
+
+verify = (fixed: bool) bool {
+    !launch("cmp previous build/zen-native", false) ? false
+    fixed ? launch("rm build/zen-native", false)
+    launch("mv build/zen-native previous", false)
+}
+
+is_full = (value: Scenario) bool { value ? | .Rebuild => true | _ => false }
+is_fixed = (value: Scenario) bool { value ? | .Fixed => true | _ => false }
+is_warm = (value: Scenario) bool { value ? | .Warm => true | _ => false }
+is_direct = (value: Path) bool { value ? | .Direct => true | _ => false }
+
+measure = (config: Options, mode: Scenario) bool {
+    samples ::= new_index(system_allocator());
+    ok = series(samples, config, mode) && report(samples, 0, name(mode));
+    samples.release();
+    ok
+}
+
+series = (samples: MutPtr<Index>, config: Options, mode: Scenario) bool {
+    full = is_full(mode);
+    fixed = is_fixed(mode);
+    warm = is_warm(mode);
+    !host(!full && !is_package(config.path)) ? false
+    run = command(config.path);
+    i :: usize = 0;
+    while(i < config.runs, {
+        full && !clean(config.path) ? false
+        (warm || (fixed && i == 0)) && !launch(command(Path.Inventory()), true) ? false
+        start = monotonic_ns();
+        !launch(run, true) ? false
+        elapsed = monotonic_ns() - start;
+        (!collect(config.path) || !verify(fixed) || !save(samples, 0, elapsed)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+native_builds = (config: Options) bool {
+    direct = is_direct(config.path) || is_package(config.path);
+    bootstrap(config.path, false) && measure(config, Scenario.Rebuild()) &&
+        measure(config, Scenario.Cached()) && measure(config, Scenario.Warm()) &&
+        (!direct || measure(config, Scenario.Fixed())) && (!config.profile || profile_builds(config.path))
+}
+
+benchmark* = (argc: usize) bool {
+    options(argc) ? .Some(config) => run_benchmark(config)
+    print_text("usage: dev/benchmark-mac [--package | --direct | --native [--files] | --install] [--runs=N] [--profile]\n");
+    false
+}
+
+// Each timestamp uses the same CLOCK_MONOTONIC_RAW epoch as the launcher.
+Trace = { | prefix = "zen-phase " | newline: u8 = 10 | space: u8 = 32 }
+
+inventory = (path: Path) bool { path ? | .Inventory => true | _ => false }
+separate_link = (path: Path) bool { path ? | .Files => true | _ => false }
+
+phase = (path: Path, i: usize) Slice<u8> {
+    (i == 0) ? "main"
+    inventory(path) ? inventory_phase(i)
+    (i == 1) ? "inputs"
+    (i == 2) ? "projection"
+    (i == 3) ? "registry"
+    (i == 4) ? "discovery"
+    (i == 5) ? "compile"
+    files = separate_link(path);
+    (files && i == 6) ? "publish"
+    (files && i == 7) ? "main"
+    objects :: usize = files ? | true => 8 | false => 6;
+    (i == objects) ? "objects"
+    (i == objects + 1) ? "link_signed"
+    (!files && i == 8) ? "publish"
+    ""
+}
+
+inventory_phase = (i: usize) Slice<u8> {
+    (i == 1) ? "inventory"
+    ""
+}
+
+trace = (samples: MutPtr<Index>, path: Path) bool {
+    run = command(path);
+    start = monotonic_ns();
+    !launch(run, true) ? false
+    end = monotonic_ns();
+    !read_trace(samples, path, diagnostics(), start, end) ? trace_error()
+    inventory(path) ? launch("cmp inventory child.out", false)
+    verify(false)
+}
+
+trace_error = () bool {
+    print_text("Missing, unexpected or out-of-order compiler timestamp\n");
+    false
+}
+
+read_trace = (samples: MutPtr<Index>, path: Path, text: Slice<u8>, start: usize, stop: usize) bool {
+    previous ::= start;
+    column :: usize = 0;
+    line :: usize = 0;
+    while(line < text.len(), {
+        end ::= line;
+        while(end < text.len() && text[end] != Trace.newline, { end = end + 1; });
+        mark = starts(text, line, Trace.prefix);
+        expected = phase(path, column);
+        name_start = line + Trace.prefix.len();
+        space = name_start + expected.len();
+        mark && (expected.len() == 0 || !(space < end) || text[space] != Trace.space ||
+            !starts(text, name_start, expected)) ? false
+        time = mark ? | true => decimal(text, space + 1, end) | false => previous;
+        (time < previous || stop < time) ? false
+        mark && !save(samples, column, time - previous) ? false
+        previous = time;
+        column = column + mark.as_usize();
+        line = end + 1;
+    });
+    phase(path, column).len() == 0 && save(samples, column, stop - previous) &&
+        save(samples, column + 1, stop - start)
+}
+
+phase_title = (path: Path, column: usize, count: usize) Slice<u8> {
+    (column == 0) ? "launch to main"
+    (column + 1 == count) ? "total"
+    (column + 2 == count) ? "exit"
+    (separate_link(path) && column == 7) ? "batch end to linker main"
+    phase(path, column)
+}
+
+trace_summary = (samples: Ptr<Index>, path: Path, label: Slice<u8>) bool {
+    count = samples.len() / Cli.profiles;
+    column :: usize = 0;
+    while(column < count, {
+        print_text(label);
+        print_text(" ");
+        !report(samples, column, phase_title(path, column, count)) ? false
+        column = column + 1;
+    });
+    true
+}
+
+profile_builds = (path: Path) bool {
+    probe = Path.Inventory();
+    (!launch(command(probe), true) || !launch("mv child.out inventory", false) || !bootstrap(path, true)) ? false
+    full ::= new_index(system_allocator());
+    first ::= new_index(system_allocator());
+    second ::= new_index(system_allocator());
+    warm ::= new_index(system_allocator());
+    ok = profile_runs(path, full, first, second, warm) &&
+        trace_summary(full, path, "full") &&
+        trace_summary(first, probe, "first --list-backends") &&
+        trace_summary(second, probe, "second --list-backends") &&
+        trace_summary(warm, path, "warm parent, host objects cached");
+    full.release();
+    first.release();
+    second.release();
+    warm.release();
+    ok
+}
+
+profile_runs = (path: Path, full: MutPtr<Index>, first: MutPtr<Index>,
+                second: MutPtr<Index>, warm: MutPtr<Index>) bool {
+    i :: usize = 0;
+    while(i < Cli.profiles, {
+        (!launch("rm -rf build", false) || !trace(full, path)) ? false
+        i = i + 1;
+    });
+    !host(true) ? false
+    i = 0;
+    while(i < Cli.profiles, {
+        (!trace(first, Path.Inventory()) || !trace(second, Path.Inventory()) || !trace(warm, path)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+run_benchmark = (config: Options) bool {
+    config.path ?
+        | .Compare => compare_builds(config.runs, config.profile, config.install)
+        | _ => native_builds(config)
+}

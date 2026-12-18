@@ -1,0 +1,6 @@
+{VerifiedControl} = @pkg.local.ir
+{CompileError} = @pkg.local.diagnostic
+{CheckedBody} = @pkg.local.sema_checked_body
+{CheckedSignature} = @pkg.local.signature_table
+
+check_ownership*: (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signature: CheckedSignature) Res<CompileError>

@@ -8,3 +8,26 @@ two_locals* = (value: u8) u8 {
     second
 }
 
+Sample = {
+    byte: u8,
+    next = (sample: Sample) Sample { Sample(byte: sample.byte + 1) }
+}
+
+literal_scope* = (input: u8) usize {
+    bump = (x: u8) u8 { x + 1 }
+    bytes = ['A', '\n', 255];
+    fixed = [u8, 2]('B', 0);
+    identity = input;
+    value: u8;
+    value = @scope.identity(identity);
+    sum :: usize;
+    sum = bump(value).as_usize();
+    {
+        extra = ((x: u8) u8 { x + 1 })(fixed[0]);
+        sum = sum + extra.as_usize();
+        extra
+    }
+    item = Sample(byte: bytes[0]).next();
+    quote = '\'';
+    sum + quote.as_usize() + item.byte.as_usize() + bytes[1].as_usize() + @meta(item).field_count + @meta(x: Sample).field_count
+}

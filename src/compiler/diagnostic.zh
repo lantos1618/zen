@@ -1,4 +1,4 @@
-{Span} = syntax
+{Span} = @pkg.local.syntax
 
 DiagnosticCode* =
     | UnsupportedSyntax
@@ -7,7 +7,12 @@ DiagnosticCode* =
     | UnknownFunction
     | WrongArgumentCount
     | UnknownName
+    | InvalidNumericLiteral
+    | ExpectedNumericType
     | InvalidByteLiteral
+    | UninitializedLocal
+    | ExpectedMove
+    | ArrayLengthMismatch
     | AllocationFailed
     | WriteFailed
     | MissingReturnType
@@ -54,6 +59,7 @@ DiagnosticCode* =
     | ExpectedOptionalRecord
     | ExpectedResult
     | ExpectedResultMatch
+    | InvalidTraitParameter
     | ExpectedTraitSignature
     | UnsupportedTraitType
     | DuplicateTraitMethod
@@ -103,10 +109,16 @@ DiagnosticCode* =
     | TryAfterOwnedArgument
     | ExpectedBooleanArms
     | ExpectedArmExpression
+    | MissingGuardValue
     | ExpectedOptionalArms
     | UnsupportedOptionalMatchValue
     | InvalidStringEscape
     | UnsupportedMatchResult
+    | ObjectEmissionFailed
+    | PrivateInterfaceType
+    | MissingHeaderImport
+    | HeaderDataMismatch
+    | IncompatibleTarget
 
 DiagnosticSource* = | Input | Header | Interface
 CompileError* = { code*: DiagnosticCode, source*: DiagnosticSource, begin*: usize, end*: usize }

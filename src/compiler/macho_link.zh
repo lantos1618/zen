@@ -1,0 +1,2 @@
+// Concatenated length-prefixed Mach-O objects. The host owns the input bytes.
+link_mac*: (fd: usize, inputs: Slice<u8>) bool

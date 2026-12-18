@@ -1,0 +1,10 @@
+{target} = @pkg.builtin
+{points, Adjustment, extra} = @pkg.local
+{bonus} = target.os ?
+    | .Web => @pkg.local.lib
+    | _ => @pkg.remote.lib
+
+main* = () u8 {
+    points() + extra().amount + bonus() != 42 ? 1
+    0
+}

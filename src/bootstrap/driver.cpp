@@ -3,6 +3,7 @@
 #include "diagnostic.hpp"
 #include "emit_header.hpp"
 #include "package.hpp"
+#include "../host/zen_std.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -24,10 +25,22 @@
 extern "C" const TSLanguage* tree_sitter_zen();
 
 namespace zen {
+
+std::optional<std::string> standard_interface(std::string_view name) {
+    const auto* root = zen_std_root();
+    if (!root) return std::nullopt;
+    const auto path = (std::filesystem::path(root) / name).replace_extension(interface_extension);
+    if (!std::filesystem::is_regular_file(path)) return std::nullopt;
+    return path.string();
+}
+
 namespace {
 
 constexpr auto implementation_extension = ".z";
+constexpr auto package_declarations = "packages.z";
+constexpr std::string_view header_separator = "\n";
 constexpr std::string_view entry_name = "main";
+constexpr std::string_view standard_output = "stdout";
 constexpr std::string_view entry_adapter = R"c(
 int main(void) {
 #if defined(ZENRT_USES_FLOATS)
@@ -97,6 +110,7 @@ auto parse_source(TSParser* parser, Source&& source, ReadSyntax read)
 struct ModuleFiles {
     const char* input = nullptr;
     const char* header = nullptr;
+    TargetOs target_os;
     std::uint32_t header_start = 0;
     Tree header_tree{nullptr, ts_tree_delete};
 
@@ -106,7 +120,7 @@ struct ModuleFiles {
             error.span.end -= header_start;
             write_diagnostic(std::cerr, header, source.substr(header_start), error);
         } else {
-            if (header_start) source = source.substr(0, header_start - 1);
+            if (header_start) source = source.substr(0, header_start - header_separator.size());
             write_diagnostic(std::cerr, input, source, error);
         }
     }
@@ -128,27 +142,27 @@ TSPoint advance_point(TSPoint point, std::string_view text) {
 std::variant<Ast, Diagnostic> parse_module(TSParser* parser, ModuleFiles& files, std::string& source,
                                            SourceKind kind) {
     if (!files.header) {
-        return parse_source(parser, std::move(source), [kind](std::string&& text, TSNode root) {
-            return read_ast(std::move(text), root, kind);
+        return parse_source(parser, std::move(source), [kind, os = files.target_os](std::string&& text, TSNode root) {
+            return read_ast(std::move(text), root, kind, os);
         });
     }
     const auto header = read_source(files.header);
-    if (source.size() >= max_source_size || header.size() > max_source_size - source.size() - 1) {
+    constexpr auto max_payload = max_source_size - header_separator.size();
+    if (source.size() > max_payload || header.size() > max_payload - source.size()) {
         return Diagnostic{DiagnosticCode::SourceTooLarge, {}};
     }
 
     // Parse separate ranges so either file's spans can index the same backing string.
-    const auto body_end = advance_point({}, source);
-    const TSPoint header_begin{body_end.row + 1, 0};
-    files.header_start = static_cast<std::uint32_t>(source.size()) + 1;
-    source += '\n';
+    const TSRange body_range{{}, advance_point({}, source), 0, static_cast<std::uint32_t>(source.size())};
+    const auto header_begin = advance_point(body_range.end_point, header_separator);
+    source += header_separator;
+    files.header_start = static_cast<std::uint32_t>(source.size());
     source += header;
-    const TSRange body_range{{}, body_end, 0, files.header_start - 1};
     const TSRange header_range{header_begin, advance_point(header_begin, header), files.header_start,
                                static_cast<std::uint32_t>(source.size())};
     const auto body = parse_tree(parser, source, &body_range);
     files.header_tree = parse_tree(parser, source, &header_range);
-    return read_ast(std::move(source), ts_tree_root_node(body.get()), SourceKind::Implementation,
+    return read_ast(std::move(source), ts_tree_root_node(body.get()), kind, files.target_os,
                     ts_tree_root_node(files.header_tree.get()));
 }
 
@@ -196,12 +210,15 @@ std::optional<std::string> module_header(TSParser* parser, const ModuleFiles& fi
     auto& text = std::get<std::string>(generated);
     if (!files.header) return std::move(text);
     const auto authored = std::string_view(ast.source).substr(files.header_start);
-    const auto declared = read_interface_declarations(ast.source, ts_tree_root_node(files.header_tree.get()));
+    const auto declarations = [os = files.target_os](std::string_view source, TSNode root) {
+        return read_interface_declarations(source, root, os);
+    };
+    const auto declared = declarations(ast.source, ts_tree_root_node(files.header_tree.get()));
     if (const auto* error = std::get_if<Diagnostic>(&declared)) {
         files.report(ast.source, *error);
         return std::nullopt;
     }
-    const auto exports = parse_source(parser, text, read_interface_declarations);
+    const auto exports = parse_source(parser, text, declarations);
     const auto* actual = std::get_if<InterfaceDeclarations>(&exports);
     if (!actual) fail_internal(InternalErrorCode::InvalidGeneratedHeader);
     if (*actual == std::get<InterfaceDeclarations>(declared)) return std::string(authored);
@@ -213,13 +230,13 @@ class ImportLoader {
 public:
     ImportLoader(TSParser* parser, const DriverOptions& options)
         : parser_(parser), options_(options),
-          interface_only_(options.interfaces || options.package_interfaces.has_value()) {}
+          interface_only_(options.interfaces || options.package_import) {}
 
     std::optional<std::vector<ModuleRange>> load(const Ast& ast, const ModuleFiles& files) {
         std::vector<ModuleRange> imports;
         imports.reserve(ast.imports.size());
         for (const auto& imported : ast.imports) {
-            const auto range = load_one(ast, files, imported.module);
+            const auto range = load_one(ast, files, imported);
             if (!range) return std::nullopt;
             imports.push_back(*range);
         }
@@ -230,13 +247,10 @@ public:
     std::vector<std::string> paths;
 
 private:
-    std::optional<std::string> resolve(std::string_view name, const char* input) const {
-        if (options_.package_interfaces) {
-            for (const auto& file : *options_.package_interfaces) {
-                if (file.module == name) return file.path;
-            }
-            return std::nullopt;
-        }
+    std::optional<std::string> resolve(ImportScope scope, std::string_view name, const char* input) const {
+        if (options_.package_import) return options_.package_import(scope, name, input);
+        if (interface_only_ && scope == ImportScope::Standard) return standard_interface(name);
+        if (scope != ImportScope::Local) return std::nullopt;
         if (interface_only_) {
             return (std::filesystem::path(options_.interfaces) / name).replace_extension(interface_extension).string();
         }
@@ -249,11 +263,23 @@ private:
                 checked.constant_groups.size()};
     }
 
-    std::optional<ModuleRange> load_one(const Ast& ast, const ModuleFiles& files, Span name_span) {
-        const auto path = resolve(source_text(ast.source, name_span), files.input);
+    std::optional<ModuleRange> load_one(const Ast& ast, const ModuleFiles& files, const ImportDecl& imported) {
+        const auto name_span = imported.module;
+        const auto path = resolve(imported.scope, source_text(ast.source, name_span), files.input);
         if (!path) {
             files.report(ast.source, {DiagnosticCode::UndeclaredPackageImport, name_span});
             return std::nullopt;
+        }
+        if (imported.scope == ImportScope::Aggregate) {
+            // An aggregate projects to one local import per provider.
+            const auto module = std::filesystem::path(*path).stem().string();
+            for (const auto& named : ast.imports) {
+                if (named.scope == ImportScope::Aggregate || source_text(ast.source, named.module) != module) continue;
+                const bool paired = (named.module.begin < files.header_start) != (name_span.begin < files.header_start);
+                if (paired && named.scope == ImportScope::Local) continue;
+                files.report(ast.source, {DiagnosticCode::DuplicateImportedModule, name_span});
+                return std::nullopt;
+            }
         }
         if (std::filesystem::exists(*path) && std::filesystem::equivalent(files.input, *path)) {
             files.report(ast.source, {DiagnosticCode::ImportSelf, name_span});
@@ -269,10 +295,17 @@ private:
         }
 
         auto header = interface_only_ ? std::string{} : adjacent_header(path->c_str());
-        ModuleFiles library{path->c_str(), header.empty() ? nullptr : header.c_str()};
+        ModuleFiles library{path->c_str(), header.empty() ? nullptr : header.c_str(), options_.target_os};
         const auto kind = interface_only_ ? SourceKind::Interface : SourceKind::Implementation;
         const auto source = parse_file(parser_, library, kind);
         if (!source) return std::nullopt;
+        if (imported.scope == ImportScope::Standard) {
+            for (const auto& dependency : source->imports) {
+                if (dependency.scope == ImportScope::Standard) continue;
+                library.report(source->source, {DiagnosticCode::UndeclaredPackageImport, dependency.module});
+                return std::nullopt;
+            }
+        }
         if (interface_only_ ? !source->natives.empty() : !source->imports.empty()) {
             const auto code = interface_only_ ? DiagnosticCode::UnsupportedImportedInterface
                                               : DiagnosticCode::UnsupportedImportedModule;
@@ -316,7 +349,7 @@ void write_output(const ModuleFiles& input, const std::vector<std::string>& impo
         if (write(std::cout)) {
             std::cout.flush();
         }
-        if (!std::cout) fail_io(IoOperation::WriteOutput, "stdout", {errno, std::generic_category()});
+        if (!std::cout) fail_io(IoOperation::WriteOutput, standard_output, {errno, std::generic_category()});
         return;
     }
     if (std::filesystem::exists(output) && (input.contains(output) ||
@@ -344,8 +377,10 @@ void write_output(const ModuleFiles& input, const std::vector<std::string>& impo
 int compile(const DriverOptions& options) {
     const auto parser = make_parser();
     const auto inferred = options.header ? std::string{} : adjacent_header(options.input);
-    ModuleFiles input{options.input, inferred.empty() ? options.header : inferred.c_str()};
-    const auto ast = parse_file(parser.get(), input);
+    ModuleFiles input{options.input, inferred.empty() ? options.header : inferred.c_str(), options.target_os};
+    const auto* output = std::get_if<LibraryOutput>(&options.emit);
+    const auto kind = output && output->injected ? SourceKind::PackageModule : SourceKind::Implementation;
+    const auto ast = parse_file(parser.get(), input, kind);
     if (!ast) return 1;
 
     ImportLoader loader(parser.get(), options);
@@ -377,7 +412,6 @@ int compile(const DriverOptions& options) {
 
     const auto text = module_header(parser.get(), input, *ast, *checked);
     if (!text) return 1;
-    const auto* output = std::get_if<LibraryOutput>(&options.emit);
     write_output(input, loader.paths, output ? output->header : options.output, [&](std::ostream& out) {
         return static_cast<bool>(out << *text);
     });
@@ -385,15 +419,38 @@ int compile(const DriverOptions& options) {
     return 0;
 }
 
-int build_package(const PackageOptions& options) {
-    const auto source = read_source(options.manifest);
+std::vector<std::string> module_exports(const char* input) {
+    const auto header = adjacent_header(input);
+    const auto text = read_source(header.empty() ? input : header.c_str());
+    if (text.size() > max_source_size) return {};
     const auto parser = make_parser();
-    const auto parsed = parse_source(parser.get(), source, read_package);
+    const auto tree = parse_tree(parser.get(), text);
+    return exported_names(text, ts_tree_root_node(tree.get()));
+}
+
+static bool load_manifest(TSParser* parser, const char* path, Manifest& file, bool external) {
+    file.source = read_source(path);
+    auto parsed = parse_source(parser, file.source, [external](std::string_view source, TSNode root) {
+        return read_package(source, root, external);
+    });
     if (const auto* error = std::get_if<Diagnostic>(&parsed)) {
-        write_diagnostic(std::cerr, options.manifest, source, *error);
-        return 1;
+        write_diagnostic(std::cerr, path, file.source, *error);
+        return false;
     }
-    return execute_package(options, source, std::get<PackageTargets>(parsed));
+    file.targets = std::get<PackageTargets>(std::move(parsed));
+    return true;
+}
+
+int build_package(const PackageOptions& options) {
+    const auto parser = make_parser();
+    Manifest build, packages;
+    if (!load_manifest(parser.get(), options.manifest, build, false)) return 1;
+    const auto root = std::filesystem::canonical(options.manifest).parent_path();
+    if (std::any_of(build.targets.begin(), build.targets.end(), [](const auto& target) { return target.fetch; })) {
+        const auto path = root / package_declarations;
+        if (!load_manifest(parser.get(), path.c_str(), packages, true)) return 1;
+    }
+    return execute_package(options, build, packages, root);
 }
 
 }  // namespace zen

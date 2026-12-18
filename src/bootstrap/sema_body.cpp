@@ -29,8 +29,8 @@ bool BodyChecker::can_call_bound_method(RecordType type, const RecordMethod& met
     if (!method.trait || !generic_scope_ || !types_) return false;
     for (const auto& parameter : function_.type_parameters) {
         if (!parameter.trait) continue;
-        const auto trait = generic_scope_->traits.find(source_text(source_, *parameter.trait));
-        if (trait == generic_scope_->traits.end() || trait->second != *method.trait) continue;
+        const auto trait = records_.traits.find(source_text(source_, *parameter.trait));
+        if (trait == records_.traits.end() || trait->second != *method.trait) continue;
         const auto bound = types_->find(source_text(source_, parameter.name));
         if (bound != types_->end() && bound->second == GenericType{type}) return true;
     }
@@ -105,23 +105,28 @@ std::vector<CheckedStmt> BodyChecker::check_statements(const Block& block, const
                 constrain(expr.value, check_initializer(expr.value, default_integer));
                 return {expr.value};
             },
-            [&](ReturnGuard guard) -> CheckedStmt {
+            [&](const ReturnGuard& guard) -> CheckedStmt {
                 check_through(guard.condition);
                 const auto& type = pending_.at(guard.condition).type;
                 const auto span = function_.expressions.at(guard.condition).span;
-                if (guard.pattern) {
+                auto pattern = guard.pattern;
+                if (pattern) {
                     if (!type) throw Diagnostic{DiagnosticCode::ExpectedTaggedSubject, span};
-                    const auto index = tag_index(*type, guard.pattern->tag, true);
-                    if (tagged_case_count(*type, module_.variants) != 2 ||
-                        tagged_payload(*type, module_.variants, 1 - index)) {
-                        throw Diagnostic{DiagnosticCode::PatternGuardNeedsEmptyFallback, guard.pattern->tag};
+                    const auto index = tag_index(*type, pattern->tag, true);
+                    const auto fallback = guard_fallback(tagged_case_count(*type, module_.variants), index);
+                    if (!fallback || tagged_payload(*type, module_.variants, *fallback)) {
+                        throw Diagnostic{DiagnosticCode::PatternGuardNeedsEmptyFallback, pattern->tag};
                     }
-                    guard.pattern->case_index = index;
+                    pattern->case_index = index;
                 } else if (type != ValueType{ScalarType::Bool}) {
                     throw Diagnostic{DiagnosticCode::ExpectedGuardCondition, span};
                 }
-                check_return(guard.value, result);
-                return {guard};
+                scopes_.emplace_back();
+                if (pattern && pattern->binding) check_through(*pattern->binding);
+                auto body = check_statements(guard.body, result, default_integer);
+                check_return(*guard.body.tail, result);
+                scopes_.pop_back();
+                return {CheckedGuard{guard.condition, *guard.body.tail, pattern, std::move(body)}};
             },
             [&](const LoopStmt& loop) { return check_loop(loop, result, default_integer); },
         }, stmt.node));
@@ -190,6 +195,19 @@ CheckedStmt BodyChecker::check_loop(const LoopStmt& loop, const ValueType& resul
     return {CheckedLoop{loop.condition, std::move(body)}};
 }
 
+Span BodyChecker::slice_origin(ExprId value) const {
+    // Follow forwarded slice arguments down to the original view.
+    if (const auto* call = std::get_if<CheckedCall>(&pending_.at(value).node)) {
+        const auto [begin, count] = call->arguments;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto arg = function_.arguments.at(begin + i).value;
+            const auto& input = pending_.at(arg);
+            if (input.borrows_local && input.type == ValueType{ByteSliceType{}}) return slice_origin(arg);
+        }
+    }
+    return function_.expressions.at(value).span;
+}
+
 void BodyChecker::check_return(ExprId value, const ValueType& result) {
     check_through(value);
     const auto type = pending_.at(value).type;
@@ -199,7 +217,7 @@ void BodyChecker::check_return(ExprId value, const ValueType& result) {
     }
     constrain(value, result);
     if (pending_.at(value).borrows_local) {
-        throw Diagnostic{DiagnosticCode::SliceEscapesLocal, span};
+        throw Diagnostic{DiagnosticCode::SliceEscapesLocal, slice_origin(value)};
     }
 }
 

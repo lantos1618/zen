@@ -1,0 +1,32 @@
+{AllocatorTrait, DynVec} = @pkg.std.mem
+{contains_byte} = @pkg.std.bytes
+{append_text} = @pkg.std.io
+
+ProcessExit* = | Success | Nonzero | Timeout | OutputLimit | Failed
+Run* = { exit*: ProcessExit, elapsed_us*: usize }
+
+// Missing variables yield an empty slice. The environment owns the view.
+// Keep it immutable while sharing borrowed values with other threads.
+environment*: (name: Slice<u8>) Slice<u8>
+
+// One temporary working directory per thread. Pair each successful begin_job
+// with end_job, including on failure. Files must be direct children.
+begin_job*: () bool
+write_file*: (names: Slice<u8>, start: usize, length: usize, content: Slice<u8>) bool
+end_job*: () ()
+
+// Append one argument, joining prefix and value without shell parsing. The
+// first argument is the executable's absolute path. Discard the list on error.
+// run_job accepts up to 256 arguments, runs in the current job directory with
+// an empty environment and captures stdout and stderr together. max_output
+// bounds the mapped result. Use an OS file limit to bound disk usage.
+argument* = <A: AllocatorTrait>(args: MutPtr<DynVec<A>>, prefix: Slice<u8>, value: Slice<u8>) bool {
+    !contains_byte(prefix, 0) && !contains_byte(value, 0) && append_text<A>(args, prefix) &&
+        append_text<A>(args, value) && append_text<A>(args, "\0")
+}
+
+run_job*: (args: Slice<u8>, seconds: u32, max_output: usize) Run
+
+// The view belongs to this thread until read_file, run_job or end_job.
+output_bytes*: () Slice<u8>
+read_file*: (name: Slice<u8>, limit: usize) Slice<u8>

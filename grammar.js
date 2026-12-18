@@ -90,7 +90,7 @@ module.exports = grammar({
     ffi_binding: ($) =>
       seq(
         'ffi', '.', 'bind', '(', field('function', $.identifier), ',',
-        '.', field('host', $.identifier), ',',
+        optional(seq('.', field('host', $.identifier), ',')),
         field('adapter', choice($.c_symbol, $.js_import)), optional(','), ')',
       ),
 
@@ -99,8 +99,8 @@ module.exports = grammar({
           field('symbol', $.string_literal), ')'),
 
     js_import: ($) =>
-      seq('js', '.', 'import', '(', field('module', $.string_literal), ',',
-          field('symbol', $.string_literal), ')'),
+      seq('js', '.', 'import', '(', field('module', $.string_literal),
+          optional(seq(',', field('symbol', $.string_literal))), ')'),
 
     import_declaration: ($) =>
       seq(
@@ -109,7 +109,8 @@ module.exports = grammar({
         optional(','),
         '}',
         '=',
-        field('module', $.module_path),
+        field('module', choice($.builtin_path, $.local_path, $.local_root,
+                              $.remote_path, $.std_path, $.match_expression, $.call_expression)),
       ),
 
     import_name: ($) =>
@@ -118,7 +119,12 @@ module.exports = grammar({
         optional(field('exported', $.export_marker)),
       ),
 
-    module_path: ($) => seq($.identifier, repeat(seq('.', $.identifier))),
+    builtin_path: (_) => '@pkg.builtin',
+
+    local_path: ($) => seq('@pkg', '.', 'local', '.', $.identifier),
+    local_root: ($) => seq('@pkg', '.', alias('local', $.identifier)),
+    remote_path: ($) => seq('@pkg', '.', 'remote', '.', $.identifier),
+    std_path: ($) => seq('@pkg', '.', 'std', '.', $.identifier),
 
     // Allow other names here so the AST reader can report ExpectedImpl.
     impl_declaration: ($) =>
@@ -260,7 +266,7 @@ module.exports = grammar({
       prec.right(PREC.match, seq(
         field('condition', $._expression), '?',
         optional(seq(field('pattern', $.guard_pattern), '=>')),
-        field('value', $._expression), $._guard_end,
+        field('value', choice($.block, $._expression)), $._guard_end,
       )),
 
     guard_pattern: ($) =>
@@ -323,7 +329,6 @@ module.exports = grammar({
         $.array_type,
         $.function_signature,
         $.unit,
-        $.self_type,
         $.inferred_type,
         $.variadic_type,
       ),
@@ -356,12 +361,14 @@ module.exports = grammar({
     _expression: ($) =>
       choice(
         $.identifier,
+        $.local_path,
+        $.remote_path,
+        $.std_path,
         $.number_literal,
         $.string_literal,
         $.char_literal,
         $.boolean_literal,
         $.unit,
-        $.self_type,
         $.scope_expression,
         $.meta_expression,
         $.parenthesized_expression,
@@ -381,8 +388,6 @@ module.exports = grammar({
     parenthesized_expression: ($) => seq('(', $._expression, ')'),
 
     unit: (_) => seq('(', ')'),
-
-    self_type: (_) => '@Self',
 
     scope_expression: (_) => '@scope',
 
@@ -437,7 +442,6 @@ module.exports = grammar({
         $.call_expression,
         $.index_expression,
         $.parenthesized_expression,
-        $.self_type,
         $.scope_expression,
         $.meta_expression,
       ),

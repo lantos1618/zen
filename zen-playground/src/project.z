@@ -1,0 +1,42 @@
+same = (data: Slice<u8>, text: Slice<u8>) bool {
+    data.len() != text.len() ? false
+    i :: usize = 0;
+    while(i < text.len(), {
+        data[i] != text[i] ? false
+        i = i + 1;
+    });
+    true
+}
+
+between = (c: u8, low: u8, high: u8) bool { !(c < low || high < c) }
+lower = (c: u8) u8 {
+    between(c, 'A', 'Z') ? c | 0x20
+    c
+}
+
+valid_name = (name: Slice<u8>) bool {
+    n = name.len();
+    n < 3 || Project.max_stem + 2 < n || name[n - 2] != '.' || name[n - 1] != 'z' ? false
+    i :: usize = 0;
+    while(i < n - 2, {
+        c = name[i];
+        !(c == '_' || between(lower(c), 'a', 'z') || (i != 0 && between(c, '0', '9'))) ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Every stored name ends in .z and has no other dot. Compare without folding the actual path.
+available = (names: Slice<u8>, name: Slice<u8>) bool {
+    !valid_name(name) ? false
+    prior :: usize = 0;
+    while(prior < names.len(), {
+        n :: usize = 0;
+        while(n < name.len() && prior + n < names.len() && lower(names[prior + n]) == lower(name[n]), { n = n + 1; });
+        n == name.len() ? false
+        while(prior < names.len() && names[prior] != '.', { prior = prior + 1; });
+        !(prior + 1 < names.len()) || names[prior + 1] != 'z' ? false
+        prior = prior + 2;
+    });
+    true
+}

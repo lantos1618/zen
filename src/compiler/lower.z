@@ -1,0 +1,219 @@
+{TypeId, TypeCode, no_type} = @pkg.local.primitives
+{Arguments, ExprId} = @pkg.local.operands
+{CheckedExpr, CheckedTry, CheckedSelection, CheckedCall, CheckedLogical, CheckedMemoryCall,
+ memory_argument_type, memory_signature} = @pkg.local.sema_checked_body
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{lower_control, capture_value, lower_test, valid_test} = @pkg.local.lower_control
+{BranchWhen, IrBranch, IrSelection, IrTry, IrOperand, IrReplace, IrMemoryTarget, IrCallTarget, IrCallPlan,
+ IrNode, IrValue, VerifiedControl, verified_body} = @pkg.local.ir
+{Parameters, SignatureTable} = @pkg.local.signature_table
+{Records, records} = @pkg.local.storage
+{Span, BindingOrigin} = @pkg.local.syntax
+{binding_origin} = @pkg.local.ast_module
+{check_ownership} = @pkg.local.sema_ownership
+
+lower_branch = (checked: Ptr<CheckedBody>, logical: CheckedLogical, when: BranchWhen) IrNode {
+    condition = IrOperand(value: logical.left, temporary_type: checked.type_of(logical.left));
+    IrNode.Branch(IrBranch(condition: condition, right: logical.right, when: when))
+}
+
+invalid_body = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
+
+verify_function_call = (checked: Ptr<CheckedBody>,
+                        id: ExprId, expr: Ptr<CheckedExpr>, call: CheckedCall) Res<IrCallPlan, CompileError> {
+    !(call.callee.index < checked.table.len()) ? Res.Err(invalid_body(expr.span))
+    callee = checked.table.at(call.callee.index);
+    (callee.is_nominal() || callee.constants.count != 0 ||
+        callee.result_type.index != expr.type_id.index || callee.parameters.count != call.arguments.count) ?
+        Res.Err(invalid_body(expr.span))
+    plan = IrCallPlan(target: IrCallTarget.Function(call.callee), arguments: call.arguments,
+        capture_before: 0, propagates: expr.propagates);
+    verify_call_arguments(checked, callee.parameters, id, expr.span, plan)
+}
+
+verify_memory_call = (checked: Ptr<CheckedBody>,
+                      id: ExprId, expr: Ptr<CheckedExpr>, call: CheckedMemoryCall) Res<IrCallPlan, CompileError> {
+    signature = memory_signature(call.op);
+    (signature.result_type.index != expr.type_id.index || signature.arity + 1 != call.arguments.count) ?
+        Res.Err(invalid_body(expr.span))
+    plan = IrCallPlan(target: IrCallTarget.Memory(IrMemoryTarget(op: call.op)), arguments: call.arguments,
+        capture_before: 0, propagates: 0);
+    verify_call_arguments(checked, Parameters(start: 0, count: 0), id, expr.span, plan)
+}
+
+verify_call_arguments = (checked: Ptr<CheckedBody>, parameters: Parameters,
+                         id: ExprId, span: Span, plan: IrCallPlan) Res<IrCallPlan, CompileError> {
+    arguments = plan.arguments;
+    !checked.has_arguments(arguments) ? Res.Err(invalid_body(span))
+    index :: usize = 0;
+    previous :: usize = 0;
+    capture_before :: usize = 0;
+    saw_compound ::= false;
+    propagates ::= false;
+    while(index < arguments.count, {
+        argument = checked.argument(arguments, index);
+        (argument.slot != index || argument.binding.end != 0 || !(previous < argument.value.index) ||
+            !argument.value.valid_prefix(id)) ? Res.Err(invalid_body(span))
+        operand = checked.expression_at(argument.value);
+        expected = call_argument_type(checked.table, parameters, plan.target, index);
+        (expected.index == 0 || operand.type_id.index != expected.index) ? Res.Err(invalid_body(operand.span))
+        compound = !operand.is_simple();
+        // An ordinary call can evaluate its last compound operand inline after earlier temporaries.
+        capture_before = (compound && saw_compound) ?
+            | true => index
+            | false => capture_before;
+        saw_compound = saw_compound || compound;
+        propagates = propagates || operand.propagates != 0;
+        previous = argument.value.index;
+        index = index + 1;
+    });
+    propagates != (plan.propagates != 0) ? Res.Err(invalid_body(span))
+    cutoff = propagates ? | true => arguments.count | false => capture_before;
+    Res.Ok(IrCallPlan(target: plan.target, arguments: arguments, capture_before: cutoff, propagates: plan.propagates))
+}
+
+call_argument_type = (signatures: Ptr<SignatureTable>, parameters: Parameters, target: IrCallTarget, index: usize) TypeId {
+    target ?
+        | .Function(_) => signatures.parameter(parameters, index).type_id
+        | .Memory(memory) => memory_argument_type(index, memory_signature(memory.op).second_parameter)
+}
+
+valid_selection = (checked: Ptr<CheckedBody>, id: ExprId,
+                   type_id: TypeId, matched: CheckedSelection) bool {
+    matched.test.subject.valid_prefix(id) && matched.when_true.valid_prefix(id) &&
+        matched.when_false.valid_prefix(id) && valid_test(checked, matched.test) &&
+        checked.type_of(matched.when_true).index == type_id.index && checked.type_of(matched.when_false).index == type_id.index
+}
+
+valid_try = (checked: Ptr<CheckedBody>, id: ExprId,
+             type_id: TypeId, attempt: CheckedTry, return_type: TypeId) bool {
+    (attempt.return_type.index != return_type.index || !attempt.operand.valid_prefix(id)) ? false
+    checked.table.result_cases(checked.type_of(attempt.operand)) ? .Some(cases) =>
+        cases.ok.index == type_id.index && checked.table.result_error_matches(return_type, cases.error)
+    false
+}
+
+valid_fields = (checked: Ptr<CheckedBody>, fields: Arguments, id: ExprId) bool {
+    !checked.has_arguments(fields) ? false
+    index :: usize = 0;
+    while(index < fields.count, {
+        field = checked.argument(fields, index);
+        (!(field.slot < fields.count) || !field.value.valid_prefix(id)) ? false
+        index = index + 1;
+    });
+    true
+}
+
+// Lower and validate each operation together. Ownership follows the resulting
+// edges only after all references have passed their prefix and range checks.
+Lowering = {
+    control: VerifiedControl,
+    values:: Records<IrValue>,
+
+    append_value = (self: MutPtr<Lowering>, checked: Ptr<CheckedBody>,
+                    signature: Ptr<CheckedSignature>, id: ExprId, expr: CheckedExpr) Res<CompileError> {
+        expr.node ?
+            | .EmitArtifact(_) => Res.Some(invalid_body(expr.span))
+            | .Call(call) => self.store_call(expr, verify_function_call(checked, id, expr, call))
+            | .Memory(call) => self.store_call(expr, verify_memory_call(checked, id, expr, call))
+            | .Unit => self.store_value(expr, IrNode.Unit())
+            | .Decimal(literal) => self.store_value(expr, IrNode.Decimal(literal))
+            | .Negate(value) => self.store_checked(expr, IrNode.Negate(value), value.valid_prefix(id))
+            | .Integer(n) => self.store_value(expr, IrNode.Integer(n))
+            | .StaticBytes(bytes) => self.store_value(expr, IrNode.StaticBytes(bytes))
+            | .Parameter(n) => self.store_checked(expr, IrNode.Parameter(n), n < signature.parameters.count)
+            | .Local(local) => self.store_checked(expr, IrNode.Local(local), local.initializer.index < id.index &&
+                (local.initializer.index == 0 || checked.type_of(local.initializer).index == expr.type_id.index))
+            | .ByteArray(span) => self.store_checked(expr, IrNode.ByteArray(span), expr.type_id.index == TypeCode.slice &&
+                !(span.end < span.begin || checked.byte_count() < span.end))
+            | .Consume(value) => self.store_checked(expr, IrNode.Consume(value), value.valid_prefix(id) &&
+                checked.table.owns_storage(expr.type_id) && checked.type_of(value).index == expr.type_id.index)
+            | .Record(fields) => self.store_checked(expr, IrNode.Record(fields), valid_fields(checked, fields, id))
+            | .Tagged(value) => self.store_checked(expr, IrNode.Tagged(value), value.payload.index < id.index)
+            | .Field(field) => self.store_checked(expr, IrNode.Field(field), field.receiver.valid_prefix(id))
+            | .Borrow(value) => self.store_checked(expr, IrNode.Borrow(value), value.valid_prefix(id))
+            | .RecordBytes(value) => self.store_checked(expr, IrNode.RecordBytes(value), value.valid_prefix(id))
+            | .SliceLength(value) => self.store_checked(expr, IrNode.SliceLength(value), value.valid_prefix(id))
+            | .Not(value) => self.store_checked(expr, IrNode.Not(value), value.valid_prefix(id))
+            | .Widen(value) => self.store_checked(expr, IrNode.Widen(value), value.valid_prefix(id))
+            | .Shift(shift) => self.store_checked(expr, IrNode.Shift(shift), shift.value.valid_prefix(id))
+            | .Binary(op) => self.store_checked(expr, IrNode.Binary(op),
+                op.left.valid_prefix(id) && op.right.valid_prefix(id))
+            | .SliceIndex(op) => self.store_checked(expr, IrNode.SliceIndex(op),
+                op.slice.valid_prefix(id) && op.offset.valid_prefix(id))
+            | .RecordAt(op) => self.store_checked(expr, IrNode.RecordAt(op),
+                op.slice.valid_prefix(id) && op.offset.valid_prefix(id))
+            | .Replace(op) => self.store_checked(expr, IrNode.Replace(IrReplace(
+                replacement: IrOperand(value: op.value, temporary_type: expr.type_id), place: op.receiver)),
+                op.receiver.valid_prefix(id) && op.value.valid_prefix(id))
+            | .LogicalAnd(op) => self.store_checked(expr, lower_branch(checked, op, BranchWhen.True()),
+                op.left.valid_prefix(id) && op.right.valid_prefix(id))
+            | .LogicalOr(op) => self.store_checked(expr, lower_branch(checked, op, BranchWhen.False()),
+                op.left.valid_prefix(id) && op.right.valid_prefix(id))
+            | .Try(op) => self.store_checked(expr, IrNode.Try(IrTry(
+                operand: capture_value(checked, op.operand), return_type: op.return_type)),
+                valid_try(checked, id, expr.type_id, op, signature.result_type))
+            | .Select(op) => self.store_checked(expr, IrNode.Select(IrSelection(
+                test: lower_test(checked, op.test), when_true: op.when_true, when_false: op.when_false, result_type: expr.type_id)),
+                valid_selection(checked, id, expr.type_id, op))
+    },
+
+    store_checked = (self: MutPtr<Lowering>, expr: CheckedExpr, node: IrNode, valid: bool) Res<CompileError> {
+        !valid ? Res.Some(invalid_body(expr.span))
+        self.store_value(expr, node)
+    },
+
+    store_call = (self: MutPtr<Lowering>, expr: CheckedExpr, verified: Res<IrCallPlan, CompileError>) Res<CompileError> {
+        verified ?
+            | .Ok(plan) => self.store_value(expr, IrNode.Call(plan))
+            | .Err(error) => Res.Some(error)
+    },
+
+    store_value = (self: MutPtr<Lowering>, expr: CheckedExpr, node: IrNode) Res<CompileError> {
+        temp = expr.is_simple() ? | true => no_type() | false => expr.type_id;
+        !self.values.push_mut(IrValue(span: expr.span, type_id: expr.type_id, node: node,
+            temporary_type: temp, propagates: expr.propagates)) ?
+            Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+        Res.None()
+    },
+
+    verify_values = (self: MutPtr<Lowering>, checked: Ptr<CheckedBody>,
+                     signature: CheckedSignature) Res<CompileError> {
+        index :: usize = 0;
+        count = checked.expression_count();
+        while(index < count, {
+            index = index + 1;
+            id = ExprId(index: index);
+            expression = checked.expression_at(id);
+            self.append_value(checked, signature, id, expression) ? .Some(error) => Res.Some(error)
+        });
+        check_ownership(checked, self.control, signature)
+    },
+
+    reject = (self: Lowering, error: CompileError) Res<Lowering, CompileError> {
+        self.control.release();
+        self.values.release();
+        Res.Err(error)
+    },
+}
+
+lower_body = (checked: CheckedBody, signature: CheckedSignature) Res<VerifiedBody, CompileError> {
+    origin = signature.uses_interface_body() ?
+        | true => binding_origin(checked.table.sources().import_ranges, signature.name)
+        | false => BindingOrigin(shared: 0, local: 0);
+    lower_values(checked, signature) ?
+        | .Ok(builder) => Res.Ok(verified_body(origin, builder.control, checked.into_operands(), builder.values))
+        | .Err(error) => reject_body(checked, error)
+}
+
+lower_values = (checked: Ptr<CheckedBody>, signature: CheckedSignature) Res<Lowering, CompileError> {
+    flow = lower_control(checked, signature.result_type).try();
+    builder ::= Lowering(control: flow, values: records<IrValue>(checked.table.mem()));
+    builder.verify_values(checked, signature) ? .Some(error) => builder.reject(error)
+    Res.Ok(builder)
+}
+
+reject_body = (body: CheckedBody, error: CompileError) Res<VerifiedBody, CompileError> {
+    body.release();
+    Res.Err(error)
+}

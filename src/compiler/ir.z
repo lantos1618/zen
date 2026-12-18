@@ -1,70 +1,247 @@
-{TypeId, TypeCode, no_type} = primitives
-{Arguments, CheckedArgument, CheckedBody, CheckedExpr, CheckedReplace, CheckedTry, ExprId,
- ExpressionEvaluation, MemoryOp, CheckedSelection, CheckedCall, CheckedExprNode, CheckedLogical,
- CheckedMemoryCall, BindingKey, binding_key, local_key, parameter_key, evaluation_propagates,
- memory_argument_type, memory_signature} = checked_body
-{CompileError, DiagnosticCode, error_at} = diagnostic
-{IrFlowId, IrFlowStep, IrMatchArm, VerifiedControl, lower_control, valid_test} = ir_control
-{CheckedSignature, FunctionId, SignatureTable, Parameters, is_nominal_signature} = signature_table
-{Vector, new_dyn_vec, push_mut} = storage
-{Index, IndexEntry, new_index} = index
-{Span, empty_span} = syntax
-{check_ownership} = ownership
+{TypeId, no_type} = @pkg.local.primitives
+{Decimal, ExprId, Arguments, Argument, Assignment, MemoryOp, OperandData, LocalRef, Binary, Shift,
+ FieldRef, SliceIndex, Tagged, StaticBytes, PayloadBinding, BindingKey, local_key, parameter_key} = @pkg.local.operands
+{FunctionId, SignatureTable, SourceText, source_text} = @pkg.local.signature_table
+{Records} = @pkg.local.storage
+{Index} = @pkg.local.index
+{Span, BindingOrigin, StringByte, read_string_byte} = @pkg.local.syntax
+
+LiteralSource = { | empty = "" }
+
+IrFlowId* = { index*: usize }
+IrLoop* = { condition*: ExprId, body*: IrFlowId }
+IrArm* = { result*: ExprId, binding*: PayloadBinding }
+IrCaseTag* = { number*: usize }
+IrMatchArm* = { tags*: Arguments, exit*: IrArm }
+IrCapture* = { value*: ExprId, type_id*: TypeId }
+IrTestKind* = | Boolean | Optional | Address
+IrTest* = {
+    subject*: IrCapture, binding*: PayloadBinding, kind*: IrTestKind,
+    is_boolean* = (self: IrTest) bool { self.kind ? | .Boolean => true | _ => false },
+}
+// Exactly one exit is present. A block ends in its own return or exhaustive match.
+IrGuard* = { test*: IrTest, result*: ExprId, block*: IrFlowId }
+IrMatch* = { subject*: IrCapture, arms*: Arguments, is_result*: usize }
+
+IrFlowNode* =
+    | Let: Assignment
+    | Set: Assignment
+    | Evaluate: ExprId
+    | Return: ExprId
+    | Guard: IrGuard
+    | Loop: IrLoop
+    | Match: IrMatch
+
+IrFlowStep* = { next*: IrFlowId, node*: IrFlowNode, claimed*: u8 }
+
+VerifiedControl* = {
+    entry: IrFlowId,
+    steps:: Records<IrFlowStep>,
+    arms:: Records<IrMatchArm>,
+    tags:: Records<IrCaseTag>,
+
+    first* = (self: Ptr<VerifiedControl>) IrFlowId { self.entry },
+    step* = (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep { self.steps.at(id.index - 1) },
+    arm* = (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm { self.arms.at(arms.start + index) },
+    tag* = (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize { self.tags.at(tags.start + index).number },
+    release* = (self: VerifiedControl) () {
+        self.steps.release();
+        self.arms.release();
+        self.tags.release()
+    },
+}
+
+verified_control* = (entry: IrFlowId, steps: Records<IrFlowStep>, arms: Records<IrMatchArm>,
+                     tags: Records<IrCaseTag>) VerifiedControl {
+    VerifiedControl(entry: entry, steps: steps, arms: arms, tags: tags)
+}
 
 BranchWhen* = | True | False
-IrBranch* = { condition*: ExprId, right*: ExprId, when*: BranchWhen }
-IrOperands* = { left*: ExprId, right*: ExprId }
+IrBranch* = { condition*: IrOperand, right*: ExprId, when*: BranchWhen }
+IrSelection* = { test*: IrTest, when_true*: ExprId, when_false*: ExprId, result_type*: TypeId }
+IrTry* = { operand*: IrCapture, return_type*: TypeId }
+IrOperand* = { value*: ExprId, temporary_type*: TypeId }
+IrOperands* = { left*: IrOperand, right*: IrOperand }
+// Evaluate the replacement by value, then write through the destination without copying it.
+IrReplace* = { replacement*: IrOperand, place*: ExprId }
+IrTemporarySlot* = { | first: usize = 0 | second: usize = 1 }
 IrMemoryTarget* = { op*: MemoryOp }
 IrCallTarget* = | Function: FunctionId | Memory: IrMemoryTarget
-IrCallOperand* = { value*: ExprId, temporary_type*: TypeId }
-IrCallPlan* = { target*: IrCallTarget, arguments*: Arguments, capture_before*: usize, evaluation*: ExpressionEvaluation }
-IrStep* =
-    | Direct
-    | EvaluateFirst: ExprId
+IrCallPlan* = { target*: IrCallTarget, arguments*: Arguments, capture_before*: usize, propagates*: u8 }
+// One operation per value. Calls carry their capture plan, branches retain
+// their lazy operands, and unresolved meta requests cannot be represented.
+IrNode* =
+    | Parameter: usize
+    | Integer: usize
+    | Decimal: Decimal
+    | Negate: ExprId
+    | Tagged: Tagged
+    | StaticBytes: StaticBytes
+    | ByteArray: Span
+    | Consume: ExprId
+    | Local: LocalRef
     | Call: IrCallPlan
-    | OrderedOperands: IrOperands
-    | ReadRecord: IrOperands
-    | BuildRecord: Arguments
-    | Replace: CheckedReplace
+    | Replace: IrReplace
+    | Widen: ExprId
+    | Shift: Shift
+    | Record: Arguments
+    | Field: FieldRef
+    | Binary: Binary
+    | SliceLength: ExprId
+    | SliceIndex: SliceIndex
+    | RecordAt: SliceIndex
+    | RecordBytes: ExprId
+    | Try: IrTry
+    | Select: IrSelection
+    | Unit
+    | Borrow: ExprId
     | Branch: IrBranch
-    | ReturnError: CheckedTry
-    | Select: CheckedSelection
+    | Not: ExprId
 
-IrRegion* = { step*: IrStep, temporary_type*: TypeId }
+IrValue* = {
+    span*: Span, type_id*: TypeId, node*: IrNode, temporary_type*: TypeId, propagates*: u8,
 
+    // A borrow or replacement uses the original location instead of a copy.
+    is_place* = (self: IrValue) bool {
+        self.node ? | .Local(_) => true | .Parameter(_) => true | .Field(_) => true | _ => false
+    },
+    // Hosts can supply out-of-range values. A backend may already have
+    // checked its binary arithmetic while selecting the instruction.
+    requires_range_check* = (self: IrValue, table: Ptr<SignatureTable>, unchecked_binary: bool) bool {
+        self.node ?
+            | .Parameter(_) => true
+            | .Call(plan) => imported_call(table, plan.target)
+            | .Binary(_) => unchecked_binary
+            | .Negate(_) => true
+            | _ => false
+    },
+    is_simple* = (self: IrValue) bool { self.temporary_type.index == 0 },
+}
+
+imported_call = (table: Ptr<SignatureTable>, target: IrCallTarget) bool {
+    target ? | .Function(id) => table.at(id.index).body == 0 | .Memory(_) => false
+}
+
+binding_key* = (node: IrNode) usize {
+    node ?
+        | .Parameter(index) => parameter_key(index)
+        | .Local(local) => local_key(local.name)
+        | _ => BindingKey.missing
+}
+
+// The optimizer owns the verified values exclusively. Emission only sees a
+// read-only body once the binding index has been built from the final values.
+VerifiedBody* = {
+    origin: BindingOrigin,
+    control: VerifiedControl, operands: OperandData, values:: Records<IrValue>,
+
+    expression_count* = (self: Ptr<VerifiedBody>) usize { self.values.len() },
+    expr* = (self: Ptr<VerifiedBody>, id: ExprId) IrValue { self.values.at(id.index - 1) },
+    type_of* = (self: Ptr<VerifiedBody>, id: ExprId) TypeId {
+        (id.index == 0 || self.values.len() < id.index) ? no_type()
+        self.expr(id).type_id
+    },
+    install_constant* = (self: MutPtr<VerifiedBody>, index: usize, value: usize) bool {
+        !(index < self.values.len()) ? false
+        expr = self.values.at(index);
+        self.values.set_mut(index, IrValue(span: expr.span, type_id: expr.type_id, node: IrNode.Integer(value),
+            temporary_type: no_type(), propagates: 0))
+    },
+    release* = (self: VerifiedBody) () {
+        self.values.release();
+        self.operands.release();
+        self.control.release()
+    },
+}
+
+verified_body* = (origin: BindingOrigin, control: VerifiedControl,
+                  operands: OperandData, values: Records<IrValue>) VerifiedBody {
+    VerifiedBody(origin: origin, control: control, operands: operands, values: values)
+}
+
+// Ordering is a view of the operation. It cannot disagree with its operands.
+IrOrder* = | Direct | EvaluateFirst: ExprId | OrderedOperands: IrOperands
+
+payload_order = (id: ExprId) IrOrder {
+    id.index == 0 ? IrOrder.Direct()
+    IrOrder.EvaluateFirst(id)
+}
+
+BindingReads* = { key*: usize, last*: ExprId, count*: usize }
+
+// A body borrows its module's frozen signature rows. Both views expire
+// before the driver releases the module buffers.
 LoweredBody* = {
+    table*: SignatureTable,
     source*: Slice<u8>,
-    checked: CheckedBody,
-    control: VerifiedControl,
-    regions: Vector<IrRegion>,
+    ir: VerifiedBody,
     binding_uses: Index,
 
-    region* = (self: Ptr<LoweredBody>, value: ExprId) Res<IrRegion> {
-        (value.index == 0) ? Res.None()
-        self.regions.get(value.index - 1)
+    string_bytes* = (self: Ptr<LoweredBody>, bytes: StaticBytes) LiteralBytes {
+        origin = source_text(self.table.sources(), self.source, bytes.file);
+        LiteralBytes(source: origin.text, span: bytes.literal.contents, length: bytes.literal.length, from_source: true)
+    },
+
+    local_id* = (self: Ptr<LoweredBody>, name: Span) usize {
+        self.ir.origin.local + (name.begin - self.ir.origin.shared)
+    },
+
+    ordered* = (self: Ptr<LoweredBody>, left: ExprId, right: ExprId) IrOperands {
+        IrOperands(left: IrOperand(value: left, temporary_type: self.type_of(left)),
+            right: IrOperand(value: right, temporary_type: self.type_of(right)))
+    },
+
+    order* = (self: Ptr<LoweredBody>, node: IrNode) IrOrder {
+        node ?
+            | .Binary(binary) => IrOrder.OrderedOperands(self.ordered(binary.left, binary.right))
+            | .SliceIndex(index) => IrOrder.OrderedOperands(self.ordered(index.slice, index.offset))
+            | .RecordAt(index) => IrOrder.OrderedOperands(self.ordered(index.slice, index.offset))
+            | .Field(field) => IrOrder.EvaluateFirst(field.receiver)
+            | .Negate(value) => IrOrder.EvaluateFirst(value)
+            | .Not(value) => IrOrder.EvaluateFirst(value)
+            | .Shift(shift) => IrOrder.EvaluateFirst(shift.value)
+            | .Tagged(value) => payload_order(value.payload)
+            | .Widen(value) => IrOrder.EvaluateFirst(value)
+            | .Consume(value) => IrOrder.EvaluateFirst(value)
+            | .SliceLength(value) => IrOrder.EvaluateFirst(value)
+            | .Borrow(value) => IrOrder.EvaluateFirst(value)
+            | .RecordBytes(value) => IrOrder.EvaluateFirst(value)
+            | _ => IrOrder.Direct()
     },
 
     call_plan* = (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan> {
-        self.region(value) ? .Some(region) => region_call(region.step)
-        Res.None()
+        self.expr(value).node ? | .Call(plan) => Res.Some(plan) | _ => Res.None()
     },
 
-    call_operand* = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrCallOperand {
+    call_operand* = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrOperand {
         value = self.argument(plan.arguments, slot).value;
         temporary_type = (slot < plan.capture_before) ?
-            | true => self.regions.at(value.index - 1).temporary_type
+            | true => self.expr(value).temporary_type
             | false => no_type();
-        IrCallOperand(value: value, temporary_type: temporary_type)
+        IrOperand(value: value, temporary_type: temporary_type)
     },
 
-    expr* = (self: Ptr<LoweredBody>, value: ExprId) Res<CheckedExpr> { self.checked.expr(value) },
-    type_of* = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.checked.type_of(value) },
-    flow_step* = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.control.step(id) },
-    match_arm* = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.control.arm(arms, index) },
-    variant_tag* = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.control.tag(tags, index) },
-    argument* = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) CheckedArgument { self.checked.argument(arguments, index) },
-    entry* = (self: Ptr<LoweredBody>) IrFlowId { self.control.first() },
-    expression_count* = (self: Ptr<LoweredBody>) usize { self.checked.expression_count() },
+    expr* = (self: Ptr<LoweredBody>, value: ExprId) IrValue { self.ir.expr(value) },
+    is_unit_literal* = (self: Ptr<LoweredBody>, value: ExprId) bool {
+        self.expr(value).node ? | .Unit => true | _ => false
+    },
+    type_of* = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.ir.type_of(value) },
+    flow_step* = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.ir.control.step(id) },
+    match_arm* = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.ir.control.arm(arms, index) },
+    variant_tag* = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.ir.control.tag(tags, index) },
+    argument* = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) Argument { self.ir.operands.argument(arguments, index) },
+    entry* = (self: Ptr<LoweredBody>) IrFlowId { self.ir.control.first() },
+    byte_at* = (self: Ptr<LoweredBody>, index: usize) usize { self.ir.operands.byte_at(index) },
+    expression_count* = (self: Ptr<LoweredBody>) usize { self.ir.expression_count() },
+    // The use index groups all reads of one binding together, regardless of scope depth.
+    binding_reads* = (self: Ptr<LoweredBody>, first: usize) Res<BindingReads> {
+        !(first < self.binding_uses.len()) ? Res.None()
+        use = self.binding_uses.at(first);
+        end ::= first + 1;
+        while(end < self.binding_uses.len() && self.binding_uses.at(end).key == use.key, { end = end + 1; });
+        Res.Some(BindingReads(key: use.key, last: ExprId(index: use.value), count: end - first))
+    },
+
     uses_parameter* = (self: Ptr<LoweredBody>, index: usize) bool {
         last_binding_use(self.binding_uses, parameter_key(index)) != 0
     },
@@ -74,163 +251,28 @@ LoweredBody* = {
     },
 
     release* = (self: LoweredBody) () {
-        self.checked.release();
-        self.control.release();
-        self.regions.release();
+        self.ir.release();
         self.binding_uses.release()
     },
 }
 
-lower_branch = (logical: CheckedLogical, when: BranchWhen) IrStep {
-    IrStep.Branch(IrBranch(condition: logical.left, right: logical.right, when: when))
+// Array spans address the body's byte arena. String spans address their
+// original file and advance by the encoded width of each decoded byte.
+LiteralBytes* = {
+    source*: Slice<u8>, span*: Span, length*: usize, from_source*: bool,
+
+    read* = (self: Ptr<LiteralBytes>, body: Ptr<LoweredBody>, index: usize) StringByte {
+        self.from_source ? read_string_byte(self.source, index, self.span.end)
+        StringByte(value: body.byte_at(index), width: 1)
+    },
 }
 
-lower_step = (expression: CheckedExpr) IrStep {
-    expression.node ?
-        | .Binary(binary) => ordered_operands(binary.left, binary.right)
-        | .SliceIndex(index) => ordered_operands(index.slice, index.offset)
-        | .RecordAt(index) => IrStep.ReadRecord(IrOperands(left: index.slice, right: index.offset))
-        | .Record(fields) => IrStep.BuildRecord(fields)
-        | .Replace(op) => IrStep.Replace(op)
-        | .LogicalAnd(logical) => lower_branch(logical, BranchWhen.True())
-        | .LogicalOr(logical) => lower_branch(logical, BranchWhen.False())
-        | .Try(attempt) => IrStep.ReturnError(attempt)
-        | .Select(matched) => IrStep.Select(matched)
-        | .Field(field) => IrStep.EvaluateFirst(field.receiver)
-        | .Not(value) => IrStep.EvaluateFirst(value)
-        | .Shift(shift) => IrStep.EvaluateFirst(shift.value)
-        | .Tagged(value) => evaluate_payload(value.payload)
-        | .Widen(value) => IrStep.EvaluateFirst(value)
-        | .SliceLength(value) => IrStep.EvaluateFirst(value)
-        | .Borrow(value) => IrStep.EvaluateFirst(value)
-        | .RecordBytes(value) => IrStep.EvaluateFirst(value)
-        | _ => IrStep.Direct()
+array_bytes* = (span: Span) LiteralBytes {
+    LiteralBytes(source: LiteralSource.empty, span: span, length: span.end - span.begin, from_source: false)
 }
 
-evaluate_payload = (value: ExprId) IrStep {
-    (value.index == 0) ? IrStep.Direct()
-    IrStep.EvaluateFirst(value)
-}
-
-ordered_operands = (left: ExprId, right: ExprId) IrStep {
-    IrStep.OrderedOperands(IrOperands(left: left, right: right))
-}
-
-invalid_body = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
-
-verify_function_call = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                        id: ExprId, expr: CheckedExpr, call: CheckedCall) Res<IrCallPlan, CompileError> {
-    !(call.callee.index < signatures.len()) ? Res.Err(invalid_body(expr.span))
-    callee = signatures.at(call.callee.index);
-    (is_nominal_signature(callee) || callee.constants.count != 0 ||
-        callee.result_type.index != expr.type_id.index || callee.parameters.count != call.arguments.count) ?
-        Res.Err(invalid_body(expr.span))
-    plan = IrCallPlan(target: IrCallTarget.Function(call.callee), arguments: call.arguments,
-        capture_before: 0, evaluation: expr.evaluation);
-    verify_call_arguments(checked, signatures, callee.parameters, id, expr.span, plan)
-}
-
-verify_memory_call = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                      id: ExprId, expr: CheckedExpr, call: CheckedMemoryCall) Res<IrCallPlan, CompileError> {
-    signature = memory_signature(call.op);
-    (signature.result_type.index != expr.type_id.index || signature.arity + 1 != call.arguments.count) ?
-        Res.Err(invalid_body(expr.span))
-    plan = IrCallPlan(target: IrCallTarget.Memory(IrMemoryTarget(op: call.op)), arguments: call.arguments,
-        capture_before: 0, evaluation: ExpressionEvaluation.Inline());
-    verify_call_arguments(checked, signatures, Parameters(start: 0, count: 0), id, expr.span, plan)
-}
-
-verify_call_arguments = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, parameters: Parameters,
-                         id: ExprId, span: Span, plan: IrCallPlan) Res<IrCallPlan, CompileError> {
-    arguments = plan.arguments;
-    !checked.has_arguments(arguments) ? Res.Err(invalid_body(span))
-    index :: usize = 0;
-    previous :: usize = 0;
-    capture_before :: usize = 0;
-    saw_compound ::= false;
-    propagates ::= false;
-    while(index < arguments.count, {
-        argument = checked.argument(arguments, index);
-        (argument.slot != index || argument.binding.end != 0 || !(previous < argument.value.index) ||
-            !argument.value.valid_prefix(id)) ? Res.Err(invalid_body(span))
-        operand = checked.expression_at(argument.value);
-        expected = call_argument_type(signatures, parameters, plan.target, index);
-        (expected.index == 0 || operand.type_id.index != expected.index) ? Res.Err(invalid_body(operand.span))
-        compound = !operand.is_simple();
-        // An ordinary call can evaluate its last compound operand inline after earlier temporaries.
-        capture_before = (compound && saw_compound) ?
-            | true => index
-            | false => capture_before;
-        saw_compound = saw_compound || compound;
-        propagates = propagates || operand.propagates_error();
-        previous = argument.value.index;
-        index = index + 1;
-    });
-    propagates != evaluation_propagates(plan.evaluation) ? Res.Err(invalid_body(span))
-    cutoff = propagates ? | true => arguments.count | false => capture_before;
-    Res.Ok(IrCallPlan(target: plan.target, arguments: arguments, capture_before: cutoff, evaluation: plan.evaluation))
-}
-
-call_argument_type = (signatures: Ptr<SignatureTable>, parameters: Parameters, target: IrCallTarget, index: usize) TypeId {
-    target ?
-        | .Function(_) => signatures.parameter(parameters, index).type_id
-        | .Memory(memory) => memory_argument_type(index, memory_signature(memory.op).second_parameter)
-}
-
-valid_selection = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
-                   type_id: TypeId, matched: CheckedSelection) bool {
-    matched.test.subject.valid_prefix(id) && matched.when_true.valid_prefix(id) &&
-        matched.when_false.valid_prefix(id) && valid_test(checked, signatures, matched.test) &&
-        checked.type_of(matched.when_true).index == type_id.index && checked.type_of(matched.when_false).index == type_id.index
-}
-
-valid_try = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, id: ExprId,
-             type_id: TypeId, attempt: CheckedTry, return_type: TypeId) bool {
-    (attempt.return_type.index != return_type.index || !attempt.operand.valid_prefix(id)) ? false
-    signatures.result_cases(checked.type_of(attempt.operand)) ? .Some(cases) =>
-        cases.ok.index == type_id.index && signatures.result_error_matches(return_type, cases.error)
-    false
-}
-
-valid_region = (checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
-                id: ExprId, expression: CheckedExpr) bool {
-    expression.node ?
-        | .Parameter(parameter) => parameter < signature.parameters.count
-        | .Local(local) => local.initializer.index < id.index &&
-            (local.initializer.index == 0 || checked.type_of(local.initializer).index == expression.type_id.index)
-        | .Binary(binary) => binary.left.valid_prefix(id) && binary.right.valid_prefix(id)
-        | .SliceIndex(index) => index.slice.valid_prefix(id) && index.offset.valid_prefix(id)
-        | .RecordAt(index) => index.slice.valid_prefix(id) && index.offset.valid_prefix(id)
-        | .Try(attempt) => valid_try(checked, signatures, id, expression.type_id, attempt, signature.result_type)
-        | .Select(matched) => valid_selection(checked, signatures, id, expression.type_id, matched)
-        | _ => true
-}
-
-append_region = (regions: MutPtr<Vector<IrRegion>>, checked: Ptr<CheckedBody>, signatures: Ptr<SignatureTable>,
-                 id: ExprId, expression: CheckedExpr) Res<CompileError> {
-    expression.node ?
-        | .Call(call) => store_call(regions, expression, verify_function_call(checked, signatures, id, expression, call))
-        | .Memory(call) => store_call(regions, expression, verify_memory_call(checked, signatures, id, expression, call))
-        | _ => store_region(regions, expression, lower_step(expression))
-}
-
-store_call = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr,
-              verified: Res<IrCallPlan, CompileError>) Res<CompileError> {
-    verified ?
-        | .Ok(plan) => store_region(regions, expression, IrStep.Call(plan))
-        | .Err(error) => Res.Some(error)
-}
-
-store_region = (regions: MutPtr<Vector<IrRegion>>, expression: CheckedExpr, step: IrStep) Res<CompileError> {
-    temporary_type = expression.is_simple() ? | true => no_type() | false => expression.type_id;
-    regions.push_mut(IrRegion(step: step, temporary_type: temporary_type)) ?
-        .Some(_) => Res.Some(error_at(DiagnosticCode.AllocationFailed(), expression.span))
-    Res.None()
-}
-
-record_binding_use = (uses: MutPtr<Index>, expression: CheckedExpr, id: usize) bool {
-    key = binding_key(expression.node);
-    key == BindingKey.missing || uses.add(IndexEntry(key: key, value: id))
+indexed_body* = (body: VerifiedBody, uses: Index, source: Slice<u8>, table: Ptr<SignatureTable>) LoweredBody {
+    LoweredBody(table: table.view(), source: source, ir: body, binding_uses: uses)
 }
 
 last_binding_use = (uses: Ptr<Index>, key: usize) usize {
@@ -239,51 +281,4 @@ last_binding_use = (uses: Ptr<Index>, key: usize) usize {
     entry = uses.at(index);
     (entry.key != key) ? 0
     entry.value
-}
-
-discard_lowering = (checked: CheckedBody, control: VerifiedControl, regions: Vector<IrRegion>,
-                    uses: Index, error: CompileError) Res<LoweredBody, CompileError> {
-    control.release();
-    regions.release();
-    uses.release();
-    checked.release();
-    Res.Err(error)
-}
-
-lower_expressions = (checked: CheckedBody, control: VerifiedControl, signatures: Ptr<SignatureTable>,
-                     source: Slice<u8>, signature: CheckedSignature) Res<LoweredBody, CompileError> {
-    regions ::= new_dyn_vec<IrRegion>();
-    uses ::= new_index();
-    index :: usize = 0;
-    while(index < checked.expression_count(), {
-        id = ExprId(index: index + 1);
-        expression = checked.expression_at(id);
-        !valid_region(checked, signatures, signature, id, expression) ?
-            discard_lowering(checked, control, regions, uses, invalid_body(expression.span))
-        append_region(regions, checked, signatures, id, expression) ?
-            .Some(error) => discard_lowering(checked, control, regions, uses, error)
-        !record_binding_use(uses, expression, id.index) ?
-            discard_lowering(checked, control, regions, uses, error_at(DiagnosticCode.AllocationFailed(), expression.span))
-        index = index + 1;
-    });
-    !uses.sort() ? discard_lowering(checked, control, regions, uses, error_at(DiagnosticCode.AllocationFailed(), empty_span()))
-    check_ownership(checked, control, signatures, signature) ? .Some(error) =>
-        discard_lowering(checked, control, regions, uses, error)
-    Res.Ok(LoweredBody(source: source, checked: checked, control: control, regions: regions, binding_uses: uses))
-}
-
-lower_body* = (checked: CheckedBody, signatures: Ptr<SignatureTable>, source: Slice<u8>,
-              signature: CheckedSignature) Res<LoweredBody, CompileError> {
-    lower_control(checked, signatures, signature.result_type) ?
-        | .Ok(control) => lower_expressions(checked, control, signatures, source, signature)
-        | .Err(error) => discard_checked(checked, error)
-}
-
-discard_checked = (checked: CheckedBody, error: CompileError) Res<LoweredBody, CompileError> {
-    checked.release();
-    Res.Err(error)
-}
-
-region_call = (step: IrStep) Res<IrCallPlan> {
-    step ? | .Call(call) => Res.Some(call) | _ => Res.None()
 }

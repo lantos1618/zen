@@ -1,0 +1,13 @@
+{compiler, CompilerBuilder, CompilerInput} = @pkg.local.main
+{Optimization, TargetOs} = @pkg.local.build
+{CompileOutput} = @pkg.local.outputs
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+
+compile_js* = (input: CompilerInput) Res<Artifact, CompileError> {
+    compiler()
+        .target(CompileOutput.Js())
+        .target_os(TargetOs.Linux())
+        .optimization(Optimization.Standard())
+        .build(input)
+}

@@ -1,0 +1,9 @@
+sdl = NativeLibrary(
+    root: "../SDL2",
+    include_dirs: ["include"],
+    library_dirs: ["lib"],
+    libraries: ["SDL2"],
+    headers: ["SDL.h"]
+)
+
+game = Executable(source: "src/main.z", dependencies: [sdl])

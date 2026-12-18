@@ -6,9 +6,9 @@ This proposal gives Zen a Drizzle-style builder for statements that must hold ov
 
 The builder takes its API style from Drizzle's schema declarations and its distinction between a claim and a checked proof from Bend's laws. [Drizzle schema](https://orm.drizzle.team/docs/sql-schema-declaration) · [Bend laws and proofs](https://github.com/bendlang/bend/blob/main/guide/GUIDE.md#laws-and-proofs)
 
-## Airlock example
+## State invariants
 
-A cargo airlock has an inner door, an outer door, and a crate. The rule is that at least one door stays closed throughout play. Declare the law over move sequences, using the game's initial state and its actual replay function.
+Consider a game state with two doors and a crate. The rule is that at least one door stays closed throughout play. Declare the law over move sequences, using the game's initial state and its actual replay function.
 
 ```zen
 Move = | ToggleInner | ToggleOuter | MoveCrate | QuickCycle
@@ -71,7 +71,7 @@ A counterexample carries the original input type. For `LawResult<Slice<Move>>`, 
 ## First implementation
 
 1. Add the typed builder for enum IDs, universal inputs, resolved function calls, field projections, equality, and Boolean composition. Keep other predicates as library helpers until their behavior warrants a primitive.
-2. Check the airlock law over validated IR. Start with a finite state machine that supplies an initial state, an exhaustive move domain, and a deterministic transition function. Construct replay from the same transition function used by the game. The first checker can handle predicates over the result of that replay.
+2. Check a state invariant over validated IR. Start with a finite state machine that supplies an initial state, an exhaustive move domain, and a deterministic transition function. Construct replay from the same transition function used by the game. The first checker can handle predicates over the result of that replay.
 3. Search reachable states breadth-first and check the predicate at each state, including the initial state. Compare complete states when deciding whether a state has already been visited. Save the incoming move and predecessor for each new state. If a state fails, reconstruct the shortest move sequence. When the search exhausts the reachable states, every move from every reached state has been checked, which covers sequences of arbitrary length.
 4. Verify the demo with three versions. The original and the corrected quick cycle should satisfy the law. The buggy quick cycle should produce the two-move counterexample, and replaying that result in the game should open both doors.
 

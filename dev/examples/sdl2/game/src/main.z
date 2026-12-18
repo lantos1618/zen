@@ -1,0 +1,420 @@
+{SDL_Init, SDL_Quit, SDL_Window, SDL_Renderer, SDL_CreateWindowAndRenderer, SDL_SetWindowTitle,
+ SDL_DestroyWindow, SDL_DestroyRenderer, SDL_RenderSetLogicalSize,
+ SDL_Rect, SDL_RenderFillRect, SDL_SetRenderDrawColor, SDL_RenderClear, SDL_RenderPresent,
+ SDL_Event, SDL_Event_zero, SDL_Event_type, SDL_Event_key, SDL_Event_button, SDL_Event_motion,
+ SDL_KeyboardEvent, SDL_Keysym, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
+ SDL_PollEvent, SDL_GetTicks, SDL_Delay} = @pkg.local.sdl
+
+Display = {
+    | title = "Afterglow    /    Move for fireflies    /    Click or N for night    /    Space to pause    /    Esc to exit"
+    | width: i32 = 384
+    | height: i32 = 216
+    | horizon: i32 = 128
+    | scale: i32 = 3
+    | frame_ms: u32 = 16
+    | loop_ticks: i32 = 8192
+    | sun_x: i32 = 247
+}
+
+SDL = {
+    | video: u32 = 0x20
+    | resizable: u32 = 0x20
+    | quit: u32 = 0x100
+    | key_down: u32 = 0x300
+    | mouse_motion: u32 = 0x400
+    | mouse_down: u32 = 0x401
+    | left_button: u8 = 1
+}
+
+Key = {
+    | escape: i32 = 27
+    | space: i32 = 32
+    | n: i32 = 110
+}
+
+Point = { x: i32, y: i32 }
+Controls = {
+    paused: bool, night: bool, light: Point,
+
+    key = (c: MutPtr<Controls>, event: SDL_KeyboardEvent) bool {
+        event.repeat != 0 ? true
+        key = event.keysym.sym;
+        key == Key.escape ? false
+        (key != Key.space && key != Key.n) ? true
+        paused = key == Key.space ? | true => !c.paused | false => c.paused;
+        night = key == Key.n ? | true => !c.night | false => c.night;
+        c.replace(Controls(paused: paused, night: night, light: c.light));
+        true
+    },
+    // SDL maps mouse events to logical pixels. Ignore the letterbox bars.
+    point = (c: MutPtr<Controls>, x: i32, y: i32, click: bool) bool {
+        (x < 0 || y < 0 || !(x < Display.width) || !(y < Display.height)) ? true
+        night = click ? | true => !c.night | false => c.night;
+        c.replace(Controls(paused: c.paused, night: night, light: Point(x: x, y: y)));
+        true
+    },
+    click = (c: MutPtr<Controls>, event: SDL_MouseButtonEvent) bool {
+        event.button != SDL.left_button ? true
+        c.point(event.x, event.y, true)
+    },
+    move = (c: MutPtr<Controls>, event: SDL_MouseMotionEvent) bool {
+        c.point(event.x, event.y, false)
+    },
+    handle = (c: MutPtr<Controls>, event: SDL_Event) bool {
+        kind = SDL_Event_type(event);
+        kind == SDL.key_down ? c.key(SDL_Event_key(event))
+        kind == SDL.mouse_motion ? c.move(SDL_Event_motion(event))
+        kind == SDL.mouse_down ? c.click(SDL_Event_button(event))
+        kind != SDL.quit
+    },
+}
+
+Color = { r: u8, g: u8, b: u8 }
+rgb = (r: u8, g: u8, b: u8) Color { Color(r: r, g: g, b: b) }
+
+Canvas = {
+    renderer: SDL_Renderer, night: bool, failed: bool,
+
+    check = (c: MutPtr<Canvas>, status: i32) () {
+        status == 0 ? ()
+        c.replace(Canvas(renderer: c.renderer, night: c.night, failed: true));
+        ()
+    },
+    ink = (c: MutPtr<Canvas>, sunset: Color, moonlight: Color) () {
+        color = c.night ? | true => moonlight | false => sunset;
+        status = SDL_SetRenderDrawColor(c.renderer, color.r, color.g, color.b, 255);
+        c.check(status)
+    },
+    fill = (c: MutPtr<Canvas>, x: i32, y: i32, w: i32, h: i32) () {
+        (w == 0 || h == 0) ? ()
+        rect = SDL_Rect(x: x, y: y, w: w, h: h);
+        status = SDL_RenderFillRect(c.renderer, rect);
+        c.check(status)
+    },
+}
+
+sunset = (step: u8) Color {
+    step < 32 ? rgb(51 + 5 * step, 34 + 2 * step, 110 + step)
+    low = step - 32;
+    rgb(211 + low, 98 + low * 3, 142 - low)
+}
+
+gradient = (c: MutPtr<Canvas>) () {
+    step :: u8 = 0;
+    y :: i32 = 0;
+    while(y < Display.horizon, {
+        c.ink(sunset(step), rgb(12 + step, 14 + step * 2, 50 + step * 2));
+        c.fill(0, y, Display.width, 2);
+        step = step + 1;
+        y = y + 2;
+    });
+    step = 0;
+    while(y < Display.height, {
+        c.ink(rgb(165 - step * 3, 97 - step * 2, 126 - step), rgb(62 - step, 114 - step * 2, 154 - step * 2));
+        c.fill(0, y, Display.width, 2);
+        step = step + 1;
+        y = y + 2;
+    });
+    ()
+}
+
+wave = (t: i32, peak: i32) i32 {
+    phase = t % (peak * 2);
+    phase < peak ? phase
+    peak * 2 - phase
+}
+
+sky = (c: MutPtr<Canvas>, frame: i32) () {
+    c.ink(rgb(255, 208, 169), rgb(172, 249, 255));
+    i :: i32 = 0;
+    while(i < 60, {
+        x = (i * 63 + i * i * 14) % Display.width;
+        y = 4 + (i * i * 17 + i * 59) % 51;
+        radius = wave(frame / 4 + i * 17, 32) / 29;
+        c.fill(x - radius, y, 1 + radius * 2, 1);
+        c.fill(x, y - radius, 1, 1 + radius * 2);
+        i = i + 1;
+    });
+    c.ink(rgb(255, 242, 164), rgb(206, 255, 251));
+    // Grow the disk in horizontal strips, walking its edge with integer arithmetic.
+    radius :: i32 = 32;
+    dy :: i32 = 0;
+    while(dy < 32, {
+        while(1024 < radius * radius + dy * dy, { radius = radius - 1; });
+        c.fill(Display.sun_x - radius, 83 - dy, radius * 2, 1 + dy * 2);
+        dy = dy + 1;
+    });
+    c.ink(rgb(252, 154, 132), rgb(70, 146, 193));
+    i = 0;
+    while(i < 10, {
+        x = (i * 151 + frame / 16 + 86) % 512 - 110;
+        y = 35 + (i * i + i * 53) % 71;
+        length = 6 + i * 29 % 42;
+        c.fill(x, y, length + 26, 2);
+        c.fill(x + 12, y - 2, length, 2);
+        c.fill(x + 42, y + 4, length / 2, 1);
+        i = i + 1;
+    });
+    ()
+}
+
+lake = (c: MutPtr<Canvas>, frame: i32) () {
+    c.ink(rgb(210, 111, 120), rgb(78, 148, 180));
+    i :: i32 = 0;
+    while(i < 142, {
+        y = i * 47 % 88;
+        x = (i * i * 79 + i * 17) % Display.width + wave(i * 127 + frame / 4, 16) - 8;
+        c.fill(x, Display.horizon + y, 2 + i * 11 % 18, 1);
+        i = i + 1;
+    });
+    c.ink(rgb(255, 179, 109), rgb(121, 219, 228));
+    // Two bands of highlights shimmer at different speeds.
+    depth :: i32 = 0;
+    while(depth < 70, {
+        w = wave(frame / 2 + depth * 113, 32) / 2 + 17 - depth / 5;
+        c.fill(Display.sun_x - w, Display.horizon + depth, w * 2, 1);
+        depth = depth + 2;
+    });
+    c.ink(rgb(255, 239, 147), rgb(218, 255, 250));
+    depth = 0;
+    while(depth < 50, {
+        x = Display.sun_x + wave(frame / 4 + depth * 7, 16) - 8;
+        w :: i32 = 13 - depth / 4;
+        c.fill(x - w, Display.horizon + depth, w * 2, 2);
+        depth = depth + 4;
+    });
+    ()
+}
+
+// Three overlapping ridges leave a valley around the reflection.
+ridges = (c: MutPtr<Canvas>) () {
+    x :: i32 = 0;
+    c.ink(rgb(185, 99, 124), rgb(55, 94, 157));
+    while(x < Display.width, {
+        height = wave(x + 85, 83) / 2 + wave(x, 23) / 2 + wave(x, 7) / 2;
+        c.fill(x, Display.horizon - height, 2, height);
+        x = x + 2;
+    });
+    x = 0;
+    c.ink(rgb(134, 75, 129), rgb(39, 66, 126));
+    while(x < Display.width, {
+        height = wave(x + 55, 146) / 4 + wave(x + 15, 29) / 2 + wave(x, 3);
+        c.fill(x, Display.horizon - height, 2, height + 2);
+        x = x + 2;
+    });
+    x = 0;
+    c.ink(rgb(77, 48, 103), rgb(22, 41, 86));
+    while(x < Display.width, {
+        height = wave(x + 28, 128) / 5 + wave(x + 19, 32) / 4 + (x * x / 101 + x * 7) % 4;
+        c.fill(x, Display.horizon - height, 1, height + 4);
+        x = x + 1;
+    });
+    ()
+}
+
+pine = (c: MutPtr<Canvas>, x: i32, y: i32, height: i32) () {
+    c.fill(x - 1, y - height, 2, height);
+    row :: i32 = 1;
+    tier = height / 5;
+    while(row < height - tier, {
+        span = row / 7 + row % tier / 3;
+        c.fill(x - span, y - height + row, span * 2 + 1, 1);
+        row = row + 1;
+    });
+    ()
+}
+
+lantern = (c: MutPtr<Canvas>, x: i32, y: i32) () {
+    c.ink(rgb(255, 103, 52), rgb(249, 88, 69));
+    c.fill(x - 3, y, 7, 10);
+    c.fill(x - 4, y + 2, 9, 6);
+    c.ink(rgb(255, 230, 130), rgb(255, 206, 104));
+    c.fill(x - 2, y + 1, 5, 8);
+    c.fill(x, y + 11, 1, 4)
+}
+
+gate = (c: MutPtr<Canvas>) () {
+    c.ink(rgb(37, 23, 56), rgb(11, 15, 41));
+    c.fill(54, 70, 11, 95);
+    c.fill(121, 70, 11, 95);
+    c.fill(41, 89, 104, 5);
+    c.fill(88, 75, 10, 16);
+    c.fill(34, 67, 118, 8);
+    i :: i32 = 0;
+    while(i < 8, {
+        c.fill(22 + 5 * i, 60 + i, 8, 7);
+        c.fill(156 - 5 * i, 60 + i, 8, 7);
+        i = i + 1;
+    });
+    i = 0;
+    while(i < 30, {
+        drop = i * (30 - i) / 28;
+        c.fill(63 + i * 2, 98 + drop, 3, 2);
+        i = i + 1;
+    });
+    c.fill(73, 101, 1, 11);
+    c.fill(113, 101, 1, 11);
+    c.ink(rgb(215, 87, 62), rgb(121, 46, 80));
+    c.fill(62, 75, 3, 83);
+    c.fill(129, 75, 3, 83);
+    c.fill(34, 73, 118, 2);
+    c.fill(91, 77, 4, 9);
+    c.fill(41, 93, 104, 1);
+    c.ink(rgb(255, 177, 99), rgb(222, 155, 137));
+    c.fill(83, 106, 2, 6);
+    c.fill(92, 107, 2, 7);
+    c.fill(101, 106, 2, 6);
+    lantern(c, 73, 111);
+    lantern(c, 113, 111)
+}
+
+shore_height = (x: i32) i32 {
+    x < 33 ? 85 - x / 2
+    x < 135 ? 62
+    x < 216 ? (216 - x) * 3 / 4 + wave(x, 11) / 2
+    x < 254 ? 0
+    rise = x - 254;
+    rise * rise / 255 + wave(x, 17)
+}
+
+shore = (c: MutPtr<Canvas>) () {
+    c.ink(rgb(27, 20, 48), rgb(10, 15, 38));
+    x :: i32 = 0;
+    while(x < Display.width, {
+        edge = shore_height(x) + wave(x, 7) / 2;
+        c.fill(x, Display.height - edge, 3, edge);
+        x = x + 3;
+    });
+    pine(c, 10, 145, 97);
+    pine(c, 34, 156, 57);
+    pine(c, 150, 170, 49);
+    pine(c, 164, 183, 25);
+    pine(c, 332, 186, 42);
+    pine(c, 360, 166, 91);
+    pine(c, 382, 157, 55);
+    c.ink(rgb(91, 45, 84), rgb(31, 42, 83));
+    i :: i32 = 0;
+    while(i < 13, {
+        y = 155 + (i * i + i * 9) / 4;
+        width = 25 + i * i / 4;
+        c.fill(93 - width, y, width * 2, 1 + i / 5);
+        i = i + 1;
+    });
+    ()
+}
+
+bird = (c: MutPtr<Canvas>, x: i32, y: i32, tick: i32) () {
+    wing = wave(tick / 4, 8) / 3 - 1;
+    c.fill(x - 1, y, 3, 2);
+    c.fill(x - 3, y + wing, 2, 1);
+    c.fill(x + 2, y + wing, 2, 1);
+    c.fill(x - 5, y + 2 * wing, 2, 1);
+    c.fill(x + 4, y + 2 * wing, 2, 1)
+}
+
+wildlife = (c: MutPtr<Canvas>, tick: i32) () {
+    c.ink(rgb(53, 32, 80), rgb(13, 20, 54));
+    x = (tick / 4 + 226) % 512 - 39;
+    y = wave(tick / 8, 16) + 47;
+    bird(c, x, y, tick);
+    bird(c, x + 17, y - 7, tick + 8);
+    bird(c, x + 27, y + 2, tick + 19);
+    c.ink(rgb(255, 201, 93), rgb(113, 255, 215));
+    i :: i32 = 0;
+    while(i < 24, {
+        side = i < 15 ? | true => i * 67 % 177 | false => i * 41 % 84 + 294;
+        dx = wave(i * 55 + tick / 4, 8);
+        dy = wave(i * 21 + tick / 8, 16);
+        size = wave(tick / 4 + i * 13, 32) / 14;
+        c.fill(side + dx, 128 + i * 43 % 69 + dy, size, size);
+        i = i + 1;
+    });
+    ()
+}
+
+fireflies = (c: MutPtr<Canvas>, tick: i32, light: Point) () {
+    light.x < 0 ? ()
+    c.ink(rgb(255, 244, 154), rgb(149, 255, 221));
+    i :: i32 = 0;
+    while(i < 8, {
+        phase = tick / 3 + i * 17;
+        x = light.x + wave(phase, 32) - 16;
+        y = light.y + wave(phase + i * 7, 24) - 12;
+        glow = wave(phase, 16) / 12;
+        c.fill(x - glow, y, 1 + glow * 2, 1);
+        c.fill(x, y - glow, 1, 1 + glow * 2);
+        i = i + 1;
+    });
+    ()
+}
+
+frame = (renderer: SDL_Renderer, tick: i32, controls: Controls) bool {
+    // The clear color also fills letterboxing when the window is resized.
+    SDL_SetRenderDrawColor(renderer, 13, 15, 34, 255) < 0 || SDL_RenderClear(renderer) < 0 ? false
+    canvas ::= Canvas(renderer: renderer, night: controls.night, failed: false);
+    gradient(canvas);
+    sky(canvas, tick);
+    lake(canvas, tick);
+    ridges(canvas);
+    gate(canvas);
+    shore(canvas);
+    wildlife(canvas, tick);
+    fireflies(canvas, tick, controls.light);
+    canvas.failed ? false
+    SDL_RenderPresent(renderer);
+    true
+}
+
+pace = (start: u32) () {
+    end = SDL_GetTicks();
+    end < start ? () // The SDL millisecond counter wrapped.
+    elapsed = end - start;
+    elapsed < Display.frame_ms ? SDL_Delay(Display.frame_ms - elapsed)
+    ()
+}
+
+run = (window: SDL_Window, renderer: SDL_Renderer) u8 {
+    SDL_SetWindowTitle(window, Display.title);
+    SDL_RenderSetLogicalSize(renderer, Display.width, Display.height) < 0 ? 1
+    event ::= SDL_Event_zero();
+    tick :: i32 = 0;
+    controls ::= Controls(paused: false, night: false, light: Point(x: -1, y: -1));
+    while(true, {
+        start = SDL_GetTicks();
+        while(SDL_PollEvent(event) != 0, {
+            !controls.handle(event) ? 0
+        });
+        !frame(renderer, tick, controls) ? 1
+        tick = controls.paused ? | true => tick | false => (tick + 1) % Display.loop_ticks;
+        pace(start);
+    });
+    0
+}
+
+destroy_renderer = (renderer: SDL_Renderer) () {
+    renderer.address != 0 ? SDL_DestroyRenderer(renderer)
+    ()
+}
+
+destroy_window = (window: SDL_Window) () {
+    window.address != 0 ? SDL_DestroyWindow(window)
+    ()
+}
+
+open = () u8 {
+    window ::= SDL_Window(address: 0);
+    renderer ::= SDL_Renderer(address: 0);
+    created = SDL_CreateWindowAndRenderer(Display.width * Display.scale, Display.height * Display.scale,
+        SDL.resizable, window, renderer);
+    ready = created == 0 && window.address != 0 && renderer.address != 0;
+    status :: u8 = ready ? | true => run(window, renderer) | false => 1;
+    destroy_renderer(renderer);
+    destroy_window(window);
+    status
+}
+
+main* = () u8 {
+    status :: u8 = SDL_Init(SDL.video) < 0 ? | true => 1 | false => open();
+    SDL_Quit();
+    status
+}

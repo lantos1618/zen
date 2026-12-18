@@ -1,0 +1,330 @@
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{Records, records, at, len, push_mut, release} = @pkg.local.storage
+{ModuleAst} = @pkg.local.ast_module
+{Index, IndexEntry, new_index} = @pkg.local.index
+{Span, empty_span} = @pkg.local.syntax
+
+HeaderText = {
+    | import_open = "{"
+    | import_source = "} = "
+    | newline = "\n"
+    | parameters_end = ") "
+    | exported = "*"
+    | field_type = ":"
+    | record_open = "{ "
+    | record_end = " }\n\n"
+    | body_open = "{\n"
+    | indent = "    "
+    | body_end = "}\n\n"
+    | space = " "
+    | variant_arm = "| "
+    | blank_line = "\n\n"
+    | public_field = "*: "
+    | implementation = ".impl("
+    | implementation_end = " })\n"
+}
+
+// Preserve source spelling for types, but never copy function bodies or
+// implementation-only imports into the public interface.
+publishes = (tree: Ptr<ModuleAst>, key: usize) bool {
+    tree.exported(tree.name(key))
+}
+
+// Index sorts by section, then descending value. Reverse the declaration
+// key to keep source order within each section, including inline methods.
+Section = {
+    | records: usize = 0
+    | templates: usize = 1
+    | traits: usize = 2
+    | variants: usize = 3
+    | constants: usize = 4
+    | functions: usize = 5
+    | methods: usize = 6
+    | private_types: usize = 7
+    | imports: usize = 8
+}
+
+schedule = (order: MutPtr<Index>, tree: Ptr<ModuleAst>, key: usize) bool {
+    position = tree.len() - key;
+    tree.is_import_declaration(key) ? order.add(Section.imports, position)
+    tree.is_impl(key) ? order.add(Section.methods, position)
+    !tree.is_declaration(key) ? true
+    body = tree.value(key);
+    record = tree.is_record(body);
+    record && !order.add(Section.methods, position) ? false
+    !publishes(tree, key) ? !(record || tree.is_variant(body)) || order.add(Section.private_types, position)
+    tree.is_constant_group(body) ? order.add(Section.constants, position)
+    tree.is_variant(body) ? order.add(Section.variants, position)
+    (tree.is_function(body) || tree.is_signature(body)) ? order.add(Section.functions, position)
+    !record ? true
+    tree.is_trait_declaration(key) ? order.add(Section.traits, position)
+    section = tree.type_parameters(tree.name(key)) == tree.len() ? | true => Section.records | false => Section.templates;
+    order.add(section, position)
+}
+
+Header = {
+    file: ImplSource,
+    types:: Records<Span>,
+    order:: Index,
+
+    release = (self: Header) () { self.types.release(); self.order.release() },
+
+    annotation = (self: MutPtr<Header>, out: CompilerTextBuffer, node: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        end = tree.after(node);
+        key ::= node;
+        while(key < end, {
+            tree.is_identifier(key) && !self.file.bound_parameter(key) &&
+                !self.types.push_mut(tree.span(key)) ? out.fail()
+            key = key + 1;
+        });
+        out.append_span(self.file.text, tree.span(node))
+    },
+
+    reference = (self: Ptr<Header>, name: Span) Span {
+        i :: usize = 0;
+        while(i < self.types.len(), {
+            use = self.types.at(i);
+            name.same_name(self.file.text, use) ? use
+            i = i + 1;
+        });
+        empty_span()
+    },
+
+    private_reference = (self: Ptr<Header>) Span {
+        tree = self.file.ast;
+        i ::= self.order.lower_bound(Section.private_types);
+        while(i < self.order.len(), {
+            item = self.order.at(i);
+            item.key != Section.private_types ? empty_span()
+            key = tree.len() - item.value;
+            reference = self.reference(tree.member_name(key));
+            reference.end != 0 ? reference
+            i = i + 1;
+        });
+        empty_span()
+    },
+
+    imported_names = (self: Ptr<Header>, initial: CompilerTextBuffer, key: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        out ::= initial;
+        selected ::= tree.name(key);
+        count :: usize = 0;
+        while(selected < tree.len(), {
+            name = tree.span(tree.name(selected));
+            needed = self.reference(name).end != 0;
+            out = needed ?
+                | true => out.append_if(HeaderText.import_open, count == 0).comma(count).append_span(self.file.text, name)
+                | false => out;
+            count = count + needed.as_usize();
+            selected = tree.next_selection(selected);
+        });
+        count == 0 ? out
+        out.append_text(HeaderText.import_source).append_span(self.file.text, tree.span(tree.module(key))).newline()
+    },
+
+    imports = (self: Ptr<Header>, initial: CompilerTextBuffer) CompilerTextBuffer {
+        out ::= initial;
+        i ::= self.order.lower_bound(Section.imports);
+        while(i < self.order.len() && !out.failed, {
+            out = self.imported_names(out, self.file.ast.len() - self.order.at(i).value);
+            i = i + 1;
+        });
+        written = out.len() != 0;
+        out.append_if(HeaderText.newline, written)
+    },
+
+    signature = (self: MutPtr<Header>, initial: CompilerTextBuffer, function: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        params = self.fields(initial.open_paren(), tree.parameters(function));
+        self.annotation(params.append_text(HeaderText.parameters_end), tree.result(function))
+    },
+
+    // Record fields and parameters share a name and annotation. Only record
+    // members carry visibility or mutability, and methods have no field type.
+    fields = (self: MutPtr<Header>, initial: CompilerTextBuffer, body: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        record = tree.is_record(body);
+        out ::= initial;
+        count :: usize = 0;
+        member ::= tree.first(body);
+        while(member < tree.len(), {
+            annotation = tree.type_key(member);
+            out = self.field(out, member, annotation, count, record);
+            count = count + (annotation != tree.len()).as_usize();
+            member = tree.next(member);
+        });
+        out
+    },
+
+    field = (self: MutPtr<Header>, out: CompilerTextBuffer, member: usize, annotation: usize,
+             count: usize, record: bool) CompilerTextBuffer {
+        tree = self.file.ast;
+        annotation == tree.len() ? out
+        name = record ? | true => tree.member_name(member) | false => tree.span(tree.name(member));
+        public = record && publishes(tree, member);
+        mutable = record && !tree.is_immutable_parameter(tree.mutability(member));
+        prefix = out.comma(count).append_span(self.file.text, name)
+            .append_if(HeaderText.exported, public).append_if(HeaderText.field_type, mutable);
+        self.annotation(prefix.colon_space(), annotation)
+    },
+
+    trait = (self: MutPtr<Header>, initial: CompilerTextBuffer, body: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        out ::= initial.append_text(HeaderText.body_open);
+        member ::= tree.first(body);
+        while(member < tree.len(), {
+            name = tree.member_name(member);
+            out = out.append_text(HeaderText.indent).append_span(self.file.text, name).colon_space();
+            out = self.signature(out, tree.type_key(member)).newline();
+            member = tree.next(member);
+        });
+        out.append_text(HeaderText.body_end)
+    },
+
+    payload = (self: MutPtr<Header>, out: CompilerTextBuffer, node: usize) CompilerTextBuffer {
+        node == self.file.ast.len() ? out
+        annotation = self.file.ast.type_key(node);
+        self.annotation(out.colon_space(), annotation)
+    },
+
+    variant = (self: MutPtr<Header>, initial: CompilerTextBuffer, body: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        out ::= initial;
+        first = tree.first(body);
+        member ::= first;
+        while(member < tree.len(), {
+            out = out.append_if(HeaderText.space, member != first).append_text(HeaderText.variant_arm);
+            out = out.append_span(self.file.text, tree.span(tree.name(member)));
+            out = self.payload(out, tree.payload(member));
+            member = tree.next(member);
+        });
+        out.append_text(HeaderText.blank_line)
+    },
+
+    contract = (self: MutPtr<Header>, out: CompilerTextBuffer, node: usize) CompilerTextBuffer {
+        node == self.file.ast.len() ? out
+        self.annotation(out, node).comma_space()
+    },
+
+    // A trait implementation is public only when every member is public.
+    // For a plain record, begin at the first exported method.
+    first_method = (self: MutPtr<Header>, block: usize, contract: usize) usize {
+        tree = self.file.ast;
+        member ::= tree.first(block);
+        first ::= tree.len();
+        while(member < tree.len(), {
+            visible = publishes(tree, member);
+            !visible && contract != tree.len() ? tree.len()
+            found = visible && tree.is_function(tree.value(member)) && first == tree.len();
+            found && contract == tree.len() ? member
+            first = found ? | true => member | false => first;
+            member = tree.next(member);
+        });
+        first
+    },
+
+    methods = (self: MutPtr<Header>, initial: CompilerTextBuffer, key: usize, body: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        explicit = tree.is_impl(key);
+        owner = explicit ? | true => tree.span(tree.target(key))
+                           | false => tree.member_name(key);
+        contract = tree.trait(key);
+        block = explicit ? | true => tree.body(key) | false => body;
+        member ::= self.first_method(block, contract);
+        member == tree.len() ? initial
+        prefix = initial.newline().append_span(self.file.text, owner).append_text(HeaderText.implementation);
+        header = self.contract(prefix, contract);
+        out ::= header.append_text(HeaderText.record_open);
+        index :: usize = 0;
+        while(member < tree.len(), {
+            function = tree.value(member);
+            visible = tree.is_function(function) && publishes(tree, member);
+            out = visible ?
+                | true => self.signature(out.comma(index).append_span(self.file.text, tree.member_name(member))
+                    .append_text(HeaderText.public_field), function)
+                | false => out;
+            index = index + visible.as_usize();
+            member = tree.next(member);
+        });
+        out.append_text(HeaderText.implementation_end)
+    },
+
+    type_parameters = (self: MutPtr<Header>, out: CompilerTextBuffer, params: usize) CompilerTextBuffer {
+        params == self.file.ast.len() ? out
+        out.append_span(self.file.text, self.file.ast.span(params))
+    },
+
+    // Preserve the group's spelling, replacing each target match with its chosen literal.
+    constants = (self: MutPtr<Header>, initial: CompilerTextBuffer, key: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        text = self.file.text;
+        group = tree.span(key);
+        begin ::= group.begin;
+        out ::= initial;
+        member ::= tree.first(tree.value(key));
+        while(member < tree.len(), {
+            literal = tree.discriminant(member);
+            start = tree.body_root(literal);
+            out = (start == 0) ?
+                | true => out
+                | false => out.append_span(text, Span(begin: begin, end: start)).append_span(text, tree.span(literal));
+            begin = (start == 0) ? | true => begin | false => tree.span(member).end;
+            member = tree.next(member);
+        });
+        out.append_span(text, Span(begin: begin, end: group.end)).append_text(HeaderText.blank_line)
+    },
+
+    declaration = (self: MutPtr<Header>, out: CompilerTextBuffer, item: IndexEntry) CompilerTextBuffer {
+        tree = self.file.ast;
+        key = tree.len() - item.value;
+        body = tree.value(key);
+        item.key == Section.methods ? self.methods(out, key, body)
+        item.key == Section.constants ? self.constants(out, key)
+        declared = tree.name(key);
+        prefix = out.append_span(self.file.text, tree.span(tree.name(declared))).append_text(HeaderText.exported);
+        item.key == Section.functions ? self.signature(prefix.colon_space(), body).newline()
+        start = self.type_parameters(prefix, tree.type_parameters(declared)).assignment();
+        item.key == Section.traits ? self.trait(start, body)
+        item.key == Section.variants ? self.variant(start, body)
+        self.fields(start.append_text(HeaderText.record_open), body).append_text(HeaderText.record_end)
+    },
+
+    declarations = (self: MutPtr<Header>, initial: CompilerTextBuffer) CompilerTextBuffer {
+        tree = self.file.ast;
+        key ::= tree.first(0);
+        while(key < tree.len(), {
+            !schedule(self.order, tree, key) ? initial.fail()
+            key = tree.next(key);
+        });
+        !self.order.sort() ? initial.fail()
+        out ::= initial;
+        i :: usize = 0;
+        limit = self.order.lower_bound(Section.private_types);
+        while(i < limit && !out.failed, {
+            item = self.order.at(i);
+            out = self.declaration(out, item);
+            i = i + 1;
+        });
+        out
+    },
+}
+
+emit_header = (mem: SystemAllocator, local: ImplSource, authored: ImplSource) Res<Artifact, CompileError> {
+    authored.ast.len() != 0 ? compiler_text_buffer(mem).append_text(authored.text).finish()
+    header ::= Header(file: local, types: records<Span>(mem), order: new_index(mem));
+    out = header.declarations(compiler_text_buffer(mem));
+    out.failed ? reject_header(header, out, error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    private_type = header.private_reference();
+    private_type.end != 0 ? reject_header(header, out, error_at(DiagnosticCode.PrivateInterfaceType(), private_type))
+    imports = header.imports(compiler_text_buffer(mem));
+    header.release();
+    imports.append_writer(out).finish()
+}
+
+reject_header = (header: Header, out: CompilerTextBuffer, error: CompileError) Res<Artifact, CompileError> {
+    header.release();
+    out.release();
+    Res.Err(error)
+}

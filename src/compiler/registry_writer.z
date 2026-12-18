@@ -1,0 +1,30 @@
+{Artifact} = @pkg.local.artifact
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{system_allocator} = @pkg.local.mem
+{RegistrySource, RegistryAscii, RegistryByte, RegistrySection, RegistrySinkTrait, RegistryWriter, registry_writer} = @pkg.local.registry_template
+{empty_span} = @pkg.local.syntax
+
+RegistryText* = { buffer:: CompilerTextBuffer }
+
+RegistryText.impl(RegistrySinkTrait, {
+    write* = (out: MutPtr<RegistryText>, text: Slice<u8>) bool {
+        buffer = out.buffer.take(system_allocator());
+        out.buffer.save(buffer.append_text(text)) ? .Some(_) => false
+        true
+    }
+})
+
+new_output = (names: Slice<u8>) RegistryWriter<RegistryText> {
+    sink = RegistryText(buffer: compiler_text_buffer(system_allocator()));
+    registry_writer<RegistryText>(sink, names)
+}
+
+registry_text* = (names: Slice<u8>, imports: Slice<u8>, header: bool) Res<Artifact, CompileError> {
+    out ::= new_output(names);
+    ok = out.write_registry(imports, header);
+    result = out.into_sink();
+    (ok || result.buffer.failed) ? result.buffer.finish()
+    result.buffer.release();
+    Res.Err(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+}

@@ -1,0 +1,25 @@
+{AddressFamily, Shutdown, Socket, SocketKind, listen_local, open_socket} = @pkg.std.sock
+
+// Closing a listener should release its port for another listener.
+rebind = (listener: Socket) bool {
+    port = listener.port();
+    listener.close();
+    port == 0 ? false
+    reopened = listen_local(port, 1);
+    reopened.fd < 0 ? false
+    ok = reopened.port() == port;
+    reopened.close();
+    ok
+}
+
+main* = () u8 {
+    invalid = listen_local(65536, 1);
+    (!(invalid.fd < 0) || invalid.shutdown(Shutdown.Both())) ? 1
+    datagram = open_socket(AddressFamily.IPv4(), SocketKind.Datagram());
+    datagram.fd < 0 ? 1
+    datagram.close();
+    listener = listen_local(0, 1);
+    listener.fd < 0 ? 1
+    rebind(listener) ? 0
+    1
+}

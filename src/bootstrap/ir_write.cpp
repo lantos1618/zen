@@ -17,10 +17,9 @@ namespace {
 
 constexpr char register_prefix = 'r';
 constexpr std::string_view c_wide_unsigned_suffix = "ULL";
-
-std::string_view result_case_name(std::uint32_t index) {
-    return builtin_name(index == result_case_index(ResultCase::Ok) ? Builtin::ResOk : Builtin::ResErr);
-}
+constexpr std::string_view c_unit = "0";
+constexpr std::string_view c_signed_min_start = "(-";
+constexpr std::string_view c_signed_min_end = "LL - 1)";
 
 namespace ir_text {
 
@@ -73,8 +72,17 @@ constexpr std::string_view set_local = "set_local ";
 constexpr std::string_view bind_payload = " as ";
 constexpr std::string_view project_payload = "payload ";
 constexpr std::string_view block_open = " {\n";
+constexpr std::string_view unit = "()";
+constexpr std::string_view block_close = "}\n";
+constexpr std::string_view checked_negate = "checked_neg ";
+constexpr std::string_view float_negate = "fneg ";
+constexpr std::string_view else_payload = "} else as ";
 
 }  // namespace ir_text
+
+std::string_view result_case_name(std::uint32_t index) {
+    return builtin_name(index == result_case_index(ResultCase::Ok) ? Builtin::ResOk : Builtin::ResErr);
+}
 
 }  // namespace
 
@@ -112,7 +120,7 @@ std::ostream& IrWriter::write_ir_type(std::ostream& out, const ValueType& type, 
             return out << builtin_name(builtin) << ir_text::type_arguments_open
                        << module.records_.at(type.record.index).name << ir_text::type_arguments_close;
         },
-        [&](UnitType) -> std::ostream& { return out << "()"; },
+        [&](UnitType) -> std::ostream& { return out << ir_text::unit; },
     }, type);
 }
 
@@ -135,7 +143,7 @@ std::ostream& IrWriter::write_register(std::ostream& out, std::size_t id) {
 }
 
 std::ostream& IrWriter::write_value(std::ostream& out, const IrModule::Value& value, Emit emit) {
-    if (std::holds_alternative<UnitValue>(value)) return out << (emit == Emit::C ? "0" : "()");
+    if (std::holds_alternative<UnitValue>(value)) return out << (emit == Emit::C ? c_unit : ir_text::unit);
     if (const auto* reg = std::get_if<IrModule::Reg>(&value)) {
         return write_register(out, reg->id);
     }
@@ -149,16 +157,12 @@ std::ostream& IrWriter::write_value(std::ostream& out, const IrModule::Value& va
     }
     const auto& constant = std::get<IrModule::Constant>(value);
     const auto number = constant.value;
-    if (constant.negative) {
-        if (emit == Emit::C && number > std::numeric_limits<std::int64_t>::max()) {
-            return out << "(-9223372036854775807LL - 1)";
-        }
-        return out << '-' << number;
-    }
+    constexpr auto max_signed = std::numeric_limits<std::int64_t>::max();
+    const bool wide = emit == Emit::C && number > max_signed;
+    if (wide && constant.negative) return out << c_signed_min_start << max_signed << c_signed_min_end;
+    if (constant.negative) out << '-';
     out << number;
-    if (emit == Emit::C && number > std::numeric_limits<std::int64_t>::max()) {
-        out << c_wide_unsigned_suffix;
-    }
+    if (wide) out << c_wide_unsigned_suffix;
     return out;
 }
 
@@ -244,7 +248,8 @@ void IrWriter::write_condition(std::ostream& out, const IrModule& module, const 
         const bool ok = tagged->first_case == result_case_index(ResultCase::Ok);
         write_value(out << (ok ? ir_text::if_ok_prefix : ir_text::if_err_prefix), tagged->subject);
     } else {
-        write_value(out << (tagged->first_case == 0 ? ir_text::if_some_prefix : ir_text::if_none_prefix), tagged->subject);
+        const bool some = tagged->first_case == optional_case_index(OptionalCase::Some);
+        write_value(out << (some ? ir_text::if_some_prefix : ir_text::if_none_prefix), tagged->subject);
     }
     if (tagged->first) write_register(out << ir_text::bind_payload, tagged->first->reg.id);
 }
@@ -266,7 +271,7 @@ void IrWriter::write_steps(std::ostream& out, const IrModule& module, const IrMo
                 out << ir_text::block_open;
                 write_region(out, module, fn, guard.when_true, indent + ir_text::indent_width,
                              writer_text::return_prefix);
-                write_indent(out, indent) << "}\n";
+                write_indent(out, indent) << ir_text::block_close;
                 if (const auto* tagged = std::get_if<IrModule::TaggedCondition>(&guard.condition);
                     tagged && tagged->second) {
                     write_register(write_indent(out, indent), tagged->second->reg.id)
@@ -292,7 +297,7 @@ void IrWriter::write_steps(std::ostream& out, const IrModule& module, const IrMo
                 write_region(out, module, fn, loop.condition, inner, ir_text::yield_prefix);
                 write_indent(out, indent) << ir_text::loop_body;
                 write_steps(out, module, fn, loop.body, inner);
-                write_indent(out, indent) << "}\n";
+                write_indent(out, indent) << ir_text::block_close;
             },
         }, step.node);
     }
@@ -314,7 +319,8 @@ void IrWriter::write_instruction(std::ostream& out, const IrModule& module, cons
             write_value(out, op.right);
         },
         [&](const IrModule::UnaryNegation& negate) {
-            write_value(out << (is_integer(instruction.type) ? "checked_neg " : "fneg "), negate.operand);
+            const auto opcode = is_integer(instruction.type) ? ir_text::checked_negate : ir_text::float_negate;
+            write_value(out << opcode, negate.operand);
         },
         [&](const IrModule::ZeroExtend& extend) {
             write_value(out << ir_text::zero_extend << ' ', extend.from);
@@ -327,7 +333,7 @@ void IrWriter::write_instruction(std::ostream& out, const IrModule& module, cons
             const auto branch_indent = indent + ir_text::indent_width;
             write_region(out, module, fn, choice.when_true, branch_indent, ir_text::yield_prefix);
             if (tagged && tagged->second) {
-                write_register(write_indent(out, indent) << "} else as ", tagged->second->reg.id);
+                write_register(write_indent(out, indent) << ir_text::else_payload, tagged->second->reg.id);
                 out << ir_text::block_open;
             } else {
                 write_indent(out, indent) << writer_text::else_branch;
@@ -427,7 +433,8 @@ bool IrWriter::write(std::ostream& out, const IrModule& module) {
                 write_ir_type(out, native_value_type(*type), module);
             } else if (std::holds_alternative<NativeReadPointer>(native.parameters[i])) {
                 out << builtin_name(Builtin::ResType) << '<' << builtin_name(Builtin::PtrType)
-                    << '<' << scalar_primitive(ScalarType::U8).name << ">>";
+                    << '<' << scalar_primitive(ScalarType::U8).name
+                    << ir_text::type_arguments_close << ir_text::type_arguments_close;
             } else {
                 const auto slice = std::holds_alternative<ByteSliceType>(native.parameters[i])
                     ? Builtin::SliceType : Builtin::MutSliceType;
@@ -435,7 +442,7 @@ bool IrWriter::write(std::ostream& out, const IrModule& module) {
             }
         });
         write_ir_type(out << ir_text::result_arrow, native.result_type, module);
-        out << ir_text::c_symbol << native.symbol << "\n\n";
+        out << ir_text::c_symbol << native.symbol << writer_text::declaration_end;
     }
     for (const auto& record : module.records_) {
         out << ir_text::record << ' ' << record.name << ir_text::block_open;
@@ -443,7 +450,7 @@ bool IrWriter::write(std::ostream& out, const IrModule& module) {
             write_indent(out, ir_text::indent_width) << field.name << ir_text::type_separator;
             write_ir_type(out, field.type, module) << '\n';
         }
-        out << "}\n\n";
+        out << '}' << writer_text::declaration_end;
     }
     for (const auto& variant : module.variants_) {
         out << ir_text::variant << variant.name << ir_text::block_open;
@@ -452,7 +459,7 @@ bool IrWriter::write(std::ostream& out, const IrModule& module) {
             if (alternative.payload) write_ir_type(out << '(', *alternative.payload, module) << ')';
             out << '\n';
         }
-        out << "}\n\n";
+        out << '}' << writer_text::declaration_end;
     }
     for (std::uint32_t i = 0; i < module.functions_.size(); ++i) {
         if (i != 0) out << '\n';

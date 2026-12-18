@@ -15,8 +15,8 @@ enum class BinaryOp { And, Or, ShiftLeft, Equal, NotEqual, LessThan, Add, Subtra
 enum class Builtin { SliceType, VecType, WidenU16, BorrowSlice, SliceLen, ResType, ResSome,
                      ResNone, MutSliceType, WidenUSize, OwnedPtrType, MutPtrType, PtrType,
                      BorrowHeapSlice, StoreByte, CopyBytes, ResOk, ResErr, ReplaceRecord,
-                     RecordBytes, ReadRecord, RecordAt, Count };
-enum class BuiltinKind { Type, Constructor, Method, Function };
+                     RecordBytes, ReadRecord, RecordAt, Implementations, Count };
+enum class BuiltinKind { Type, Constructor, Method, Function, MetaMethod };
 
 struct ScalarPrimitive {
     ScalarType type;
@@ -55,12 +55,16 @@ inline bool accepts_float(BinaryOp op) { return !binary_primitive(op).ir_float.e
            (width >= std::numeric_limits<std::uint64_t>::digits || (value >> width) == 0);
 }
 
+[[nodiscard]] constexpr std::uint64_t signed_min_magnitude(unsigned width) {
+    return std::uint64_t{1} << (width - 1);
+}
+
 [[nodiscard]] inline bool fits_integer_literal(ScalarType type, std::uint64_t magnitude, bool negative) {
     const auto& primitive = scalar_primitive(type);
     const unsigned width = primitive.bits;
     if (primitive.kind == ScalarKind::Signed) {
-        return negative ? magnitude <= (std::uint64_t{1} << (width - 1))
-                        : fits_unsigned_width(magnitude, width - 1);
+        const auto limit = signed_min_magnitude(width);
+        return negative ? magnitude <= limit : magnitude < limit;
     }
     return !negative && fits_unsigned_width(magnitude, width);
 }

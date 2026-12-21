@@ -72,6 +72,7 @@ check-zen-self-build: build/relinked/zen-ffi-write.c build/zen-ffi-write.c
 
 check-interface-discovery: build/zen build/zen-compiler build/zen-relinked
 	CC="$(CC)" sh $(BOOTSTRAP_TESTS)/check-interface-discovery.sh $^
+	sh $(BOOTSTRAP_TESTS)/check-adjacent-header.sh $^
 
 check-zen-ir: build/zen-compiler build/zen-relinked
 	node $(BOOTSTRAP_TESTS)/check-zen-ir.js ./build/zen-compiler ./build/zen-relinked
@@ -93,6 +94,7 @@ check-zen-control-flow: $(call zen_acceptance_paths,$(ZEN_CONTROL_FLOW_C)) \
 	    done
 
 check-zen-compiler: $(ZEN_ACCEPTANCE_BINS) check-zen-control-flow
+	sh $(BOOTSTRAP_TESTS)/check-output-limits.sh ./build/zen-compiler ./build/zen-relinked
 	@set -eu; output=$$(mktemp -d build/zen-compiler-check.XXXXXX); \
 	    trap 'rm -rf "$$output"' EXIT; \
 	    ulimit -c 0; \
@@ -108,6 +110,7 @@ check-zen-compiler: $(ZEN_ACCEPTANCE_BINS) check-zen-control-flow
 	        compiler=./build/zen-compiler; \
 	        if [ "$$directory" = build/relinked ]; then compiler=./build/zen-relinked; fi; \
 	        printf 'Checking %s\n' "$$compiler"; \
+	        sh $(BOOTSTRAP_TESTS)/check-layout-cycle.sh "$$compiler"; \
 	        "./$$harness"; \
 	        reject reject_forward_arity.z '26-28: wrong number of arguments'; \
 	        reject reject_missing_return_type.z '0-19: expected a return type'; \

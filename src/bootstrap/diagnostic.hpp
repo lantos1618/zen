@@ -255,7 +255,10 @@ enum class InternalErrorCode {
 void write_diagnostic(std::ostream& out, std::string_view path,
                       std::string_view source, Diagnostic error);
 
-enum class IoOperation { OpenInput, ReadInput, OverwriteSource, OpenOutput, WriteOutput, CloseOutput };
+enum class IoOperation {
+    OpenInput, ReadInput, OverwriteSource, OverwriteAdjacentHeader, OverwriteExplicitHeader,
+    OpenOutput, WriteOutput, CloseOutput
+};
 enum class DriverError { Io, OutOfMemory, Internal, Build };
 
 [[noreturn]] void fail_io(IoOperation operation, std::string_view path, std::error_code error);

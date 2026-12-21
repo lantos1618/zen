@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "main.hpp"
+#include "zen_host_file.h"
 #include "zen_host_parse.h"
 
 #include <errno.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,8 +36,10 @@ struct parsed_source {
 
 static const char interface_extension[] = ".zh";
 static const char implementation_extension[] = ".z";
-static const char standard_input_name[] = "source";
 static const char interface_catalog_name[] = "interface catalog";
+static const char source_input[] = "source";
+static const char adjacent_input[] = "automatically discovered header";
+static const char explicit_input[] = "explicit header";
 static const char usage[] =
     "usage: zen-compiler [--emit=c|ir] [input.z] [-o output] [--header own.zh]\n"
     "                    [--interfaces directory]\n"
@@ -67,6 +71,18 @@ static bool check_destination(struct output_file *output) {
     if (errno == ENOENT) return true;
     fprintf(stderr, "zen-compiler: could not inspect output %s: %s\n", output->path, strerror(errno));
     return false;
+}
+
+// Let write(2) report EFBIG so finish_output can remove an incomplete file.
+static void file_limit(int signum) { (void)signum; }
+
+static bool prepare_writes(void) {
+    struct sigaction current;
+    if (sigaction(SIGXFSZ, NULL, &current) != 0) return false;
+    if (current.sa_handler != SIG_DFL) return true;
+    struct sigaction action = { .sa_handler = file_limit };
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGXFSZ, &action, NULL) == 0;
 }
 
 static int open_output(struct output_file *output) {
@@ -119,9 +135,10 @@ static bool read_source(FILE *input, uint8_t **source, size_t *length) {
     }
 }
 
-static bool parse_source(FILE *input, const char *path, const struct output_file *output, struct parsed_source *parsed) {
+static bool parse_source(FILE *input, const char *path, const struct output_file *output,
+                         struct parsed_source *parsed, const char *role) {
     if (same_file(output->identity, parsed->identity)) {
-        fprintf(stderr, "zen-compiler: output would overwrite the source: %s\n", output->path);
+        fprintf(stderr, "zen-compiler: output would overwrite the %s: %s\n", role, output->path);
         return false;
     }
     if (!read_source(input, &parsed->bytes, &parsed->length)) {
@@ -176,14 +193,14 @@ static struct zen_slice_u8 interface_name(const char *path) {
     return (struct zen_slice_u8){(const uint8_t *)start, length - extension};
 }
 
-static bool read_path(const char *path, const struct output_file *output, struct parsed_source *parsed) {
+static bool read_path(const char *path, const struct output_file *output, struct parsed_source *parsed, const char *role) {
     FILE *input = fopen(path, "rb");
     if (!input) {
         fprintf(stderr, "zen-compiler: could not open %s\n", path);
         return false;
     }
     parsed->identity = identify_file(input);
-    const bool ok = parse_source(input, path, output, parsed);
+    const bool ok = parse_source(input, path, output, parsed, role);
     fclose(input);
     return ok;
 }
@@ -375,7 +392,7 @@ static bool load_interface(struct interface_loader *loader, struct interface_ent
     source.identity = entry->identity;
     bool loaded = false;
     const bool parsed = check_interface_target(loader, entry, request) &&
-        parse_source(input, entry->path, loader->output, &source);
+        parse_source(input, entry->path, loader->output, &source, source_input);
     fclose(input);
     if (!parsed) goto release;
 
@@ -444,7 +461,7 @@ static bool discover_catalog(const struct compiler_options *options, const struc
                              const struct parsed_source *header, struct parsed_source *catalog) {
     if (!start_interface_catalog(catalog)) return false;
     struct interface_loader loader = {catalog, options->directory, &options->destination, header->identity, NULL, ZEN_CST_ROW_BYTES};
-    const bool ok = discover_imports(&loader, options->input ? options->input : standard_input_name, source) &&
+    const bool ok = discover_imports(&loader, options->input ? options->input : source_input, source) &&
         discover_imports(&loader, options->header, header);
     while (loader.entries) {
         struct interface_entry *entry = loader.entries;
@@ -516,11 +533,16 @@ int main(int argc, char **argv) {
         options.header = inferred_header;
     }
     if (!options.input) source.identity = identify_file(stdin);
-    const bool source_loaded = options.input ? read_path(options.input, &options.destination, &source) :
-        parse_source(stdin, standard_input_name, &options.destination, &source);
+    const char *header_role = inferred_header ? adjacent_input : explicit_input;
+    const bool source_loaded = options.input ? read_path(options.input, &options.destination, &source, source_input) :
+        parse_source(stdin, source_input, &options.destination, &source, source_input);
     if (!source_loaded ||
-        (options.header && !read_path(options.header, &options.destination, &header)) ||
+        (options.header && !read_path(options.header, &options.destination, &header, header_role)) ||
         (options.directory && !discover_catalog(&options, &source, &header, &interface))) goto release_inputs;
+    if (!prepare_writes()) {
+        perror("zen-compiler: sigaction(SIGXFSZ)");
+        goto release_inputs;
+    }
     const int fd = open_output(&options.destination);
     if (fd < 0) goto release_inputs;
     const struct zen_slice_u8 bytes = {source.bytes, source.length};
@@ -530,8 +552,14 @@ int main(int argc, char **argv) {
         (struct zen_slice_u8){interface.snapshot, interface.snapshot_length},
         (struct zen_slice_u8){header.bytes, header.length},
         (struct zen_slice_u8){header.snapshot, header.snapshot_length});
-    if (error.present) report_compile_error(&options, &interface, error.value);
-    status = finish_output(options.destination, fd, !error.present) ? 0 : 1;
+    const int write_error = zen_host_write_error();
+    if (write_error) {
+        fprintf(stderr, "zen-compiler: could not write output %s: %s\n",
+                options.destination.path ? options.destination.path : "stdout", strerror(write_error));
+    } else if (error.present) {
+        report_compile_error(&options, &interface, error.value);
+    }
+    status = finish_output(options.destination, fd, !error.present && !write_error) ? 0 : 1;
 
 release_inputs:
     release_source(header);

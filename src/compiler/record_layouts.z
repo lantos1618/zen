@@ -74,7 +74,7 @@ order_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<Check
                 discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.AllocationFailed(), record.name))
             slot = slot + 1;
         });
-        (order.len() == before) ? report_recursive_layout(entries, order)
+        (order.len() == before) ? report_recursive_layout(entries, fields, order)
     });
     Res.Ok(order)
 }
@@ -89,11 +89,35 @@ variant_storage_flags = (fields: Ptr<Vector<CheckedRecordField>>, entry: Checked
     StorageProperty.checks_tag
 }
 
-report_recursive_layout = (entries: Ptr<SignatureBuilder>, order: Vector<RecordId>) Res<Vector<RecordId>, CompileError> {
+blocked_field = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
+                 order: Ptr<Vector<RecordId>>, record: CheckedSignature) usize {
+    index :: usize = 0;
+    while(index < record.record.count, {
+        type_id = fields.at(record.record.start + index).type_id;
+        (field_storage_properties(entries, order, type_id) == LayoutProperty.unresolved) ?
+            type_id.index - TypeCode.first_record
+        index = index + 1;
+    });
+    entries.nominal_count()
+}
+
+// A blocked record may only contain a cycle. Follow the first blocked field
+// until a record repeats, marking visits in the order we are about to discard.
+report_recursive_layout = (entries: Ptr<SignatureBuilder>, fields: Ptr<Vector<CheckedRecordField>>,
+                           initial: Vector<RecordId>) Res<Vector<RecordId>, CompileError> {
+    order ::= initial;
     slot :: usize = 0;
     while(layout_contains(order, nominal_entry_index(entries, slot)), { slot = slot + 1; });
-    record = entries.at(nominal_entry_index(entries, slot));
-    discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.RecursiveRecordLayout(), record.name))
+    while(slot < entries.nominal_count(), {
+        index = nominal_entry_index(entries, slot);
+        record = entries.at(index);
+        layout_contains(order, index) ?
+            discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.RecursiveRecordLayout(), record.name))
+        !add_layout(order, index, LayoutProperty.unresolved) ?
+            discard_layout_order(order, declaration_error(record.origin, DiagnosticCode.AllocationFailed(), record.name))
+        slot = blocked_field(entries, fields, order, record);
+    });
+    discard_layout_order(order, error_at(DiagnosticCode.InvalidCheckedBody(), empty_span()))
 }
 
 build_record_layouts = (entries: Ptr<SignatureBuilder>, fields: Vector<CheckedRecordField>) Res<RecordLayouts, CompileError> {

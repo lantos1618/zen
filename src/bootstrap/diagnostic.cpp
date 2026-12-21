@@ -253,6 +253,8 @@ std::string_view io_message(IoOperation operation) {
     case IoOperation::OpenInput: return "could not open input";
     case IoOperation::ReadInput: return "could not read input";
     case IoOperation::OverwriteSource: return "output would overwrite the source";
+    case IoOperation::OverwriteAdjacentHeader: return "output would overwrite the automatically discovered header";
+    case IoOperation::OverwriteExplicitHeader: return "output would overwrite the explicit header";
     case IoOperation::OpenOutput: return "could not open output";
     case IoOperation::WriteOutput: return "could not write output";
     case IoOperation::CloseOutput: return "could not close output";

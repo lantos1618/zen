@@ -4,7 +4,6 @@
 #include "emit_header.hpp"
 #include "package.hpp"
 
-#include <algorithm>
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +96,7 @@ auto parse_source(TSParser* parser, Source&& source, ReadSyntax read)
 struct ModuleFiles {
     const char* input = nullptr;
     const char* header = nullptr;
+    IoOperation header_conflict = IoOperation::OverwriteExplicitHeader;
     std::uint32_t header_start = 0;
     Tree header_tree{nullptr, ts_tree_delete};
 
@@ -109,11 +109,6 @@ struct ModuleFiles {
             if (header_start) source = source.substr(0, header_start - 1);
             write_diagnostic(std::cerr, input, source, error);
         }
-    }
-
-    bool contains(const char* path) const {
-        return (input && std::filesystem::equivalent(input, path)) ||
-               (header && std::filesystem::equivalent(header, path));
     }
 };
 
@@ -319,12 +314,14 @@ void write_output(const ModuleFiles& input, const std::vector<std::string>& impo
         if (!std::cout) fail_io(IoOperation::WriteOutput, "stdout", {errno, std::generic_category()});
         return;
     }
-    if (std::filesystem::exists(output) && (input.contains(output) ||
-        std::any_of(import_paths.begin(), import_paths.end(), [&](const std::string& path) {
-            return std::filesystem::equivalent(path, output);
-        }))) {
-        fail_io(IoOperation::OverwriteSource, output,
-                std::make_error_code(std::errc::invalid_argument));
+    if (std::filesystem::exists(output)) {
+        const auto protect = [output](const char* path, IoOperation operation) {
+            if (path && std::filesystem::equivalent(path, output))
+                fail_io(operation, output, std::make_error_code(std::errc::invalid_argument));
+        };
+        protect(input.input, IoOperation::OverwriteSource);
+        protect(input.header, input.header_conflict);
+        for (const auto& path : import_paths) protect(path.c_str(), IoOperation::OverwriteSource);
     }
     std::ofstream file;
     errno = 0;
@@ -345,6 +342,7 @@ int compile(const DriverOptions& options) {
     const auto parser = make_parser();
     const auto inferred = options.header ? std::string{} : adjacent_header(options.input);
     ModuleFiles input{options.input, inferred.empty() ? options.header : inferred.c_str()};
+    if (!inferred.empty()) input.header_conflict = IoOperation::OverwriteAdjacentHeader;
     const auto ast = parse_file(parser.get(), input);
     if (!ast) return 1;
 

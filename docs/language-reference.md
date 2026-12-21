@@ -25,7 +25,16 @@ add* = (a: u32, b: u32) u32 {
 
 **Bootstrap imports.** An entry file can use `{Span, make_span} = spans` to select a record and a function from a sibling `spans.z`. A file can use one import clause per module. Mark functions and records with `*` to make them importable. Only selected names enter the caller's scope. Generated Zen functions and record tags must have distinct C names within their respective namespaces. [Two-file record example](../tests/bootstrap/modules/span_caller.z) · [Standard library client](../tests/bootstrap/mem_client.z)
 
-**Generated interfaces.** `zen --emit=zh spans.z -o spans.zh` emits exported type declarations and function signatures from the checked source. Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. Imports from an implementation and its own header share the module's scope. [Signature interface](../src/compiler/signatures.zh) · [Build design](build-design.md)
+**Generated interfaces.** The bootstrap emits exported type declarations and function signatures from the checked source. To repeat the export, write to a separate directory.
+
+```sh
+mkdir -p build/interfaces
+./build/zen --emit=zh tests/bootstrap/modules/spans.z -o build/interfaces/spans.zh
+```
+
+An adjacent `spans.zh` becomes an input on the next invocation. Zen protects that file and any header selected with `--header` from being overwritten, even through another path to the same file. Changing `-o` leaves header discovery active.
+
+Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. Imports from an implementation and its own header share the module's scope. [Signature interface](../src/compiler/signatures.zh) · [Build design](build-design.md)
 
 A generic record can be exported as `Name*<T> = { ... }` and used as a concrete specialization in a public signature. Each specialization resolves field types in the declaration's module and gets the same C type name in its callers. [Typed vector declaration](../src/compiler/storage.zh) · [Typed signature access](../src/compiler/signatures.zh)
 

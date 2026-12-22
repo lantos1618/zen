@@ -1,38 +1,28 @@
 {DiagnosticCode, error_at, header_error_at, CompileError} = @pkg.local.diagnostic
-{Specialization, select_specialization} = @pkg.local.sema_generics
+{select_specialization, no_specialization} = @pkg.local.sema_generics
 {ImplSource} = @pkg.local.impls
-{ResolvedImport, resolve_imports, implementation_only} = @pkg.local.imports
+{ResolvedImport, resolve_imports, implementation_only, find_header_export} = @pkg.local.imports
 {ModuleItem, read_module_item, next_module_item} = @pkg.local.ast
-{RecordUnit, collect_constant_group, read_c_record, js_module_binding, js_namespace} = @pkg.local.signature_entries
+{RecordUnit, collect_constants, bind_c_record, js_namespace} = @pkg.local.signature_entries
 {Records, records} = @pkg.local.storage
-{collect_records, register_catalog_function, collect_requested_template, index_local_calls, collect_factory_result} = @pkg.local.signature_imports
+{collect_records, register_catalog_function, collect_requested_template, index_local_calls, collect_factory_result, collect_runtime_requests, collect_method_types} = @pkg.local.signature_imports
 {check_module_trait, collect_catalog_record_types, collect_catalog_declaration_types,
  collect_record_instances, resolve_layouts} = @pkg.local.signature_records
-{FunctionId, NativeBinding, DeclarationOrigin, RecordLayouts, new_signature_builder, ModuleSources, SignatureBuilder} = @pkg.local.signature_table
-{CallableKind, check_header_declaration, collect_function, collect_methods, has_declaration, collect_js_namespace} = @pkg.local.signature_types
+{FunctionId, DeclarationOrigin, new_signature_builder, ModuleSources, SignatureBuilder} = @pkg.local.signature_table
+{check_header_declaration, collect_function, collect_methods, collect_header_ffi, collect_js_namespace} = @pkg.local.signature_types
 {Span} = @pkg.local.syntax
 {ModuleAst} = @pkg.local.ast_module
 {SystemAllocator} = @pkg.local.mem
 {no_type} = @pkg.local.primitives
 
-bind_record = (table: SignatureBuilder, sources: ModuleSources, row: usize, name: Span, id: FunctionId) Res<SignatureBuilder, CompileError> {
-    read_c_record(table, sources, row, name, id) ?
-        | .Ok(binding) => save_record_binding(table, id, binding)
-        | .Err(error) => table.reject(error)
-}
-
-save_record_binding = (table: SignatureBuilder, id: FunctionId, binding: NativeBinding) Res<SignatureBuilder, CompileError> {
-    result ::= table;
-    !result.bind_record(id.index, binding) ? result.reject(error_at(DiagnosticCode.AllocationFailed(), binding.symbol))
-    Res.Ok(result)
-}
-
-check_ffi_declaration = (signatures: SignatureBuilder, sources: ModuleSources, row: usize, name: Span) Res<SignatureBuilder, CompileError> {
-    js_module_binding(sources.local.ast, row) ? collect_js_namespace(signatures, sources, name)
-    has_declaration(sources, sources.local.text, name, CallableKind.Prototype()) ? Res.Ok(signatures)
+check_ffi_declaration = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSources, row: usize, name: Span) Res<void, CompileError> {
+    header = sources.header.ast;
+    selected = find_header_export(sources, sources.local.text, name, 0);
+    selected < header.len() && header.is_signature(header.value(selected)) ?
+        collect_header_ffi(signatures, sources, row, selected)
     signatures.lookup_signature(sources, sources.local.text, name, no_type()) ? .Some(id) =>
-        bind_record(signatures, sources, row, name, id)
-    signatures.reject(error_at(DiagnosticCode.UnknownFFIDeclaration(), name))
+        bind_c_record(signatures, sources, sources.local.ast.value(row), name, id)
+    Res.Err(error_at(DiagnosticCode.UnknownFFIDeclaration(), name))
 }
 
 // An authored header defines exported data itself. Only functions and
@@ -41,29 +31,32 @@ data_declaration = (item: ModuleItem) bool {
     item ? | .Record(_) => true | .Variant => true | .Constants(_) => true | _ => false
 }
 
-collect_declaration = (table: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+collect_declaration = (table: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, row: usize) Res<void, CompileError> {
     sources = unit.sources;
     tree = sources.local.ast;
     item = read_module_item(tree, row);
     (sources.header.ast.len() != 0 && data_declaration(item) && tree.exported(tree.name(row))) ?
-        table.reject(error_at(DiagnosticCode.HeaderDataMismatch(), tree.member_name(row)))
+        Res.Err(error_at(DiagnosticCode.HeaderDataMismatch(), tree.member_name(row)))
     item ?
-        | .Import => Res.Ok(table)
-        | .Variant => Res.Ok(table)
+        | .Import => Res.Ok(void)
+        | .Variant => Res.Ok(void)
         | .Nested(declaration) => collect_function(table, sources, declaration, true)
         | .Function(declaration) => collect_function(table, sources, declaration, false)
         | .Implementation(key) => collect_methods(table, sources, key)
-        | .Record(key) => collect_record_methods(table, sources, key)
-        | .Constants(key) => collect_constant_group(table, unit, key)
+        | .Record(key) => collect_record_methods(table, unit, key)
+        | .Constants(key) => collect_constants(table, unit, key)
         | .Foreign(name) => check_ffi_declaration(table, sources, row, name)
-        | .Invalid(span) => table.reject(error_at(DiagnosticCode.UnsupportedSyntax(), span))
+        | .Invalid(span) => Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), span))
 }
 
-collect_record_methods = (table: SignatureBuilder, sources: ModuleSources, key: usize) Res<SignatureBuilder, CompileError> {
+collect_record_methods = (table: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, key: usize) Res<void, CompileError> {
+    sources = unit.sources;
     tree = sources.local.ast;
+    js_namespace(sources.local, key) ? collect_js_namespace(table, unit, key)
+    tree.is_immutable_parameter(tree.operator(key)) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFIAdapter(), tree.span(key)))
     !tree.is_trait_declaration(key) ? collect_methods(table, sources, key)
-    (sources.header.ast.len() == 0 || js_namespace(sources.local, key)) ? Res.Ok(table)
-    table.reject(error_at(DiagnosticCode.UnsupportedSyntax(), tree.span(key)))
+    sources.header.ast.len() == 0 ? Res.Ok(void)
+    Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), tree.span(key)))
 }
 
 check_header_row = (sources: ModuleSources, row: usize) Res<CompileError> {
@@ -108,85 +101,73 @@ ImportPass = | Constants | Types | Functions
 
 // Import resolution is complete. Reuse each selected declaration as the
 // dependencies for constants, nominal types and finally functions become ready.
-collect_imports = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, resolved: Ptr<Records<ResolvedImport>>,
-                   pass: ImportPass) Res<SignatureBuilder, CompileError> {
-    table ::= storage;
+collect_imports = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, resolved: Ptr<Records<ResolvedImport>>,
+                   pass: ImportPass) Res<void, CompileError> {
     index :: usize = 0;
     while(index < resolved.len(), {
-        table = collect_import(table, unit, resolved.at(index), pass).try();
+        collect_import(storage, unit, resolved.at(index), pass).try();
         index = index + 1;
     });
-    Res.Ok(table)
+    Res.Ok(void)
 }
 
-collect_import = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, item: ResolvedImport,
-                  pass: ImportPass) Res<SignatureBuilder, CompileError> {
+collect_import = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: ResolvedImport,
+                  pass: ImportPass) Res<void, CompileError> {
     pass ?
-        | .Constants => collect_constant_group(storage, unit, item.node)
+        | .Constants => collect_constants(storage, unit, item.node)
         | .Types => collect_import_types(storage, unit, item.node)
         | .Functions => register_catalog_function(storage, unit, item)
 }
 
-collect_import_types = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, node: usize) Res<SignatureBuilder, CompileError> {
-    table = collect_catalog_declaration_types(storage, unit, node).try();
-    collect_factory_result(table, unit, node)
+collect_import_types = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize) Res<void, CompileError> {
+    collect_catalog_declaration_types(storage, unit, node).try();
+    collect_factory_result(storage, unit, node)
 }
 
-finish_signatures = (storage: SignatureBuilder, layouts: RecordLayouts, header: Ptr<RecordUnit>,
-                     imported: Ptr<RecordUnit>, local: Ptr<RecordUnit>, first: usize,
-                     resolved: Ptr<Records<ResolvedImport>>) Res<SignatureBuilder, CompileError> {
-    table ::= storage;
-    table.install_layouts(layouts);
-    sources = header.sources;
-    check_header(sources) ? .Some(error) => table.reject(error)
-    table = collect_imports(table, imported, resolved, ImportPass.Functions()).try();
-    table = collect_requested_template(table, header, imported).try();
-    row ::= first;
-    tree = sources.local.ast;
-    while(row < tree.len(), {
-        table = collect_declaration(table, local, row).try();
-        row = next_module_item(tree, row);
-    });
-    Res.Ok(table)
-}
-
-load_specialized_declarations = (imports: SignatureBuilder, sources: ModuleSources, first: usize, binding: Specialization,
-                                 resolved: Ptr<Records<ResolvedImport>>) Res<SignatureBuilder, CompileError> {
+collect_module = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, first: usize,
+                  resolved: Ptr<Records<ResolvedImport>>, checked: Res<CompileError>) Res<void, CompileError> {
+    // Keep diagnostics from earlier constant groups ahead of a later import error.
+    unit = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceConstant());
+    collect_imports(storage, unit, resolved, ImportPass.Constants()).try();
+    checked ? .Some(error) => Res.Err(error)
+    storage.set_specialization(select_specialization(sources.header).try());
     imported = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceRecord());
     header = RecordUnit(sources: sources, origin: DeclarationOrigin.Header());
     local = RecordUnit(sources: sources, origin: DeclarationOrigin.Implementation());
-    storage ::= imports;
-    storage.set_specialization(binding);
-    storage = collect_records(imported, storage).try();
-    storage = collect_records(header, storage).try();
-    storage = collect_records(local, storage).try();
-    storage = collect_record_instances(storage, imported, header, sources.header.ast.first(0), sources.header.ast.len()).try();
-    storage = collect_record_instances(storage, imported, local, first, sources.local.ast.len()).try();
+    collect_records(storage, imported).try();
+    collect_records(storage, header).try();
+    collect_records(storage, local).try();
+    collect_record_instances(storage, imported, header, sources.header.ast.first(0), sources.header.ast.len()).try();
+    collect_record_instances(storage, imported, local, first, sources.local.ast.len()).try();
     dependencies = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceDependency());
-    index_local_calls(storage, sources) ? .Some(error) => storage.reject(error)
-    types = collect_imports(storage, dependencies, resolved, ImportPass.Types()).try();
-    collected = collect_catalog_record_types(types, dependencies).try();
-    resolve_layouts(collected, sources) ?
-        | .Ok(layouts) => finish_signatures(collected, layouts, header, imported, local, first, resolved)
-        | .Err(error) => collected.reject(error)
+    index_local_calls(storage, sources).try();
+    collect_imports(storage, dependencies, resolved, ImportPass.Types()).try();
+    collect_runtime_requests(storage, dependencies).try();
+    collect_method_types(storage, dependencies).try();
+    collect_catalog_record_types(storage, dependencies).try();
+    layouts = resolve_layouts(storage, sources).try();
+    storage.install_layouts(layouts);
+    check_header(sources) ? .Some(error) => Res.Err(error)
+    collect_imports(storage, imported, resolved, ImportPass.Functions()).try();
+    collect_requested_template(storage, header, imported).try();
+    row ::= first;
+    tree = sources.local.ast;
+    while(row < tree.len(), {
+        collect_declaration(storage, local, row).try();
+        row = next_module_item(tree, row);
+    });
+    Res.Ok(void)
 }
 
+// The builder owns every arena throughout collection. On failure discard it
+// once, including any partially registered declarations and their indexes.
 load_signatures* = (sources: ModuleSources, first: usize, allocator: SystemAllocator) Res<SignatureBuilder, CompileError> {
+    storage ::= new_signature_builder(allocator, no_specialization()).try();
     resolved ::= records<ResolvedImport>(allocator);
     checked = resolve_imports(resolved, sources);
-    result = collect_module(sources, first, allocator, resolved, checked);
+    result = collect_module(storage, sources, first, resolved, checked);
     resolved.release();
-    result
-}
-
-collect_module = (sources: ModuleSources, first: usize, allocator: SystemAllocator,
-                  resolved: Ptr<Records<ResolvedImport>>, checked: Res<CompileError>) Res<SignatureBuilder, CompileError> {
-    storage = new_signature_builder(allocator).try();
-    // Keep diagnostics from earlier constant groups ahead of a later import error.
-    unit = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceConstant());
-    imports = collect_imports(storage, unit, resolved, ImportPass.Constants()).try();
-    checked ? .Some(error) => imports.reject(error)
-    select_specialization(sources.header) ?
-        | .Ok(binding) => load_specialized_declarations(imports, sources, first, binding, resolved)
-        | .Err(error) => imports.reject(error)
+    result ?
+        | .Ok(_) => Res.Ok(storage)
+        | .Err(error) => storage.reject(error)
 }

@@ -1,14 +1,14 @@
 {DiagnosticCode, error_at, CompileError} = @pkg.local.diagnostic
-{ArmCode, FixedOp, arm_code, function_code, Branch, TargetLabel, Register, RuntimeCall, Access,
- ArithmeticOperand, FunctionCode} = @pkg.local.emit_arm64_code
+{ArmCode, arm_code, function_code, Branch, TargetLabel, Register, RuntimeCall, Access,
+ ArithmeticOperand, FunctionCode, negate_value, numeric_op} = @pkg.local.emit_arm64_code
 {Records, records} = @pkg.local.storage
 {CheckedSignature, SignatureTable} = @pkg.local.signature_table
 {TypeId, TypeCode, BinaryOp} = @pkg.local.primitives
 {Shape, Layouts, align_up, type_layouts, field_offset, variant_tag, ArgumentsAbi, first_argument} = @pkg.local.apple_abi
-{ExprId, FieldRef, SliceIndex, Binary, Tagged, Assignment, Arguments, ResultSlot, MemoryOp, PayloadBinding,
+{ExprId, ResolvedFunction, FieldRef, SliceIndex, Binary, Tagged, Assignment, Arguments, ResultSlot, MemoryOp, PayloadBinding,
  local_key, parameter_key, BindingKey} = @pkg.local.operands
 {IrValue, binding_key, BranchWhen, IrCallPlan, IrBranch, IrSelection, IrTry, BindingReads, IrTestKind,
- IrFlowId, IrFlowStep, IrFlowNode, IrGuard, IrLoop, IrMatch, IrTest, LoweredBody} = @pkg.local.ir
+ IrFlowId, IrFlowStep, IrFlowNode, IrGuard, IrLoop, IrMatch, IrTest, LoweredBody, ConstantId, Constants} = @pkg.local.ir
 {Arm64Options} = @pkg.local.build
 {DynVec, SystemAllocator} = @pkg.local.mem
 
@@ -22,12 +22,12 @@ ArmSelector* = {
         self.all_representable || supported_layouts(self.shapes.slice(), index, body)
     },
 
-    select* = (self: Ptr<ArmSelector>, index: usize, body: Ptr<LoweredBody>) Res<FunctionCode, CompileError> {
+    select* = (self: Ptr<ArmSelector>, index: usize, body: Ptr<LoweredBody>, binary: bool) Res<FunctionCode, CompileError> {
         self.shapes.len() == 0 ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), body.table.at(index).name))
-        Res.Ok(select_function(self.shapes.slice(), self.offsets.slice(), index, body, self.options))
+        Res.Ok(select_function(self.shapes.slice(), self.offsets.slice(), index, body, self.options, binary))
     },
 
-    release* = (self: ArmSelector) () { self.shapes.release(); self.offsets.release() }
+    release* = (self: ArmSelector) void { self.shapes.release(); self.offsets.release() }
 }
 
 arm_selector* = (table: Ptr<SignatureTable>, options: Arm64Options) ArmSelector {
@@ -37,7 +37,8 @@ arm_selector* = (table: Ptr<SignatureTable>, options: Arm64Options) ArmSelector 
         offsets: layouts.into_offsets(), options: options)
 }
 
-select_function = (shapes: Slice<u8>, offsets: Slice<u8>, index: usize, body: Ptr<LoweredBody>, options: Arm64Options) FunctionCode {
+select_function = (shapes: Slice<u8>, offsets: Slice<u8>, index: usize, body: Ptr<LoweredBody>,
+                   options: Arm64Options, binary: bool) FunctionCode {
     fn = body.table.at(index);
     result = shape_of(shapes, fn.result_type);
     calls = call_frame(shapes, body, fn);
@@ -47,7 +48,7 @@ select_function = (shapes: Slice<u8>, offsets: Slice<u8>, index: usize, body: Pt
     proc ::= Procedure(shapes: shapes, offsets: offsets, options: options, result: result, hidden: hidden,
         bindings: records<Binding>(mem), register_count: RegisterCount(bindings: 0),
         lives: records<RegisterLife>(mem), cursor: body.entry(),
-        code: arm_code(mem, index), frame: Frame(cursor: start, peak: start));
+        code: arm_code(mem, index, binary), frame: Frame(cursor: start, peak: start));
     // Reserve TargetLabel.exit and TargetLabel.trap before any flow labels.
     proc.code.fresh();
     proc.code.fresh();
@@ -56,13 +57,11 @@ select_function = (shapes: Slice<u8>, offsets: Slice<u8>, index: usize, body: Pt
     proc.flow(body, body.entry());
     proc.code.label(TargetLabel.exit);
     proc.restore(start, calls.leaf);
-    header ::= arm_code(mem, index);
+    header ::= arm_code(mem, index, binary);
     // Even a leaf needs a frame if it spilled or read stack arguments.
     framed = !options.native || !calls.leaf || proc.frame.peak != 0;
-    prologue(header, proc.frame.peak, framed);
-    epilogue(proc.code, framed);
-    proc.code.fixed(FixedOp.Return());
-    proc.code.end();
+    header.prologue(align_up(proc.frame.peak, 16), framed);
+    proc.code.end(framed);
     proc.lives.release();
     proc.bindings.release();
     function_code(header, proc.code)
@@ -146,7 +145,7 @@ update_target = (body: Ptr<LoweredBody>, key: usize, plan: IrCallPlan) Update {
     plan.arguments.count != 1 ? no_update()
     input = body.argument(plan.arguments, 0);
     binding_key(body.expr(input.value).node) != key ? no_update()
-    plan.target ? | .Function(id) => Update(key: key, target: id.index) | _ => no_update()
+    plan.target ? | .Function(fn) => Update(key: key, target: fn.id.index) | _ => no_update()
 }
 
 returns_binding = (body: Ptr<LoweredBody>, node: IrFlowNode, key: usize) bool {
@@ -159,11 +158,10 @@ Procedure = {
     bindings:: Records<Binding>, register_count:: RegisterCount, lives:: Records<RegisterLife>, cursor:: IrFlowId,
     code:: ArmCode, frame:: Frame,
 
-    seek = (self: MutPtr<Procedure>, offset: usize) () {
+    seek = (self: MutPtr<Procedure>, offset: usize) void {
         peak = self.frame.peak;
         high = (peak < offset) ? | true => offset | false => peak;
         self.frame.replace(Frame(cursor: offset, peak: high));
-        ()
     },
 
     slot = (self: MutPtr<Procedure>, size: usize) usize {
@@ -172,9 +170,8 @@ Procedure = {
         start
     },
 
-    bind = (self: MutPtr<Procedure>, key: usize, home: Home) () {
+    bind = (self: MutPtr<Procedure>, key: usize, home: Home) void {
         !self.bindings.push_mut(Binding(key: key, home: home)) ? self.code.fail()
-        ()
     },
 
     missing = (self: MutPtr<Procedure>) usize { self.code.fail(); 0 },
@@ -191,8 +188,8 @@ Procedure = {
 
     // Plan the register homes first, so conditional declarations cannot
     // skip saving a callee-saved register or clobber another live binding.
-    allocate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, leaf: bool) () {
-        !self.options.allocate_registers ? ()
+    allocate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, leaf: bool) void {
+        !self.options.allocate_registers ? void
         first :: usize = 0;
         more ::= true;
         while(more, {
@@ -203,7 +200,6 @@ Procedure = {
             first = next;
         });
         self.register_count.replace(RegisterCount(bindings: self.bindings.len()));
-        ()
     },
 
     reuse = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, expr: IrValue) usize {
@@ -256,14 +252,13 @@ Procedure = {
         true
     },
 
-    restore = (self: MutPtr<Procedure>, start: usize, leaf: bool) () {
-        leaf ? ()
+    restore = (self: MutPtr<Procedure>, start: usize, leaf: bool) void {
+        leaf ? void
         index :: usize = 0;
         while(index < self.lives.len(), {
             self.load(RegisterBank.first_saved + index, start + 8 * index, 8);
             index = index + 1;
         });
-        ()
     },
 
     assigned = (self: MutPtr<Procedure>, key: usize) Res<usize> {
@@ -276,11 +271,11 @@ Procedure = {
         Res.None()
     },
 
-    read = (self: MutPtr<Procedure>, reg: usize, home: Home, size: usize) () {
+    read = (self: MutPtr<Procedure>, reg: usize, home: Home, size: usize) void {
         home ? | .Register(src) => self.code.move_register(reg, src) | .Stack(at) => self.load(reg, at, size)
     },
 
-    copy_from = (self: MutPtr<Procedure>, dst: usize, home: Home, size: usize) () {
+    copy_from = (self: MutPtr<Procedure>, dst: usize, home: Home, size: usize) void {
         home ? | .Register(reg) => self.store(reg, dst, size) | .Stack(src) => self.copy(dst, src, size)
     },
 
@@ -289,15 +284,15 @@ Procedure = {
         home ? | .Stack(at) => at | .Register(_) => self.missing()
     },
 
-    load = (self: MutPtr<Procedure>, reg: usize, at: usize, size: usize) () { self.code.access(Access.Load(), reg, Register.sp, at, size) },
-    store = (self: MutPtr<Procedure>, reg: usize, at: usize, size: usize) () { self.code.access(Access.Store(), reg, Register.sp, at, size) },
+    load = (self: MutPtr<Procedure>, reg: usize, at: usize, size: usize) void { self.code.access(Access.Load(), reg, Register.sp, at, size) },
+    store = (self: MutPtr<Procedure>, reg: usize, at: usize, size: usize) void { self.code.access(Access.Store(), reg, Register.sp, at, size) },
 
-    copy = (self: MutPtr<Procedure>, dst: usize, src: usize, size: usize) () {
-        (dst == src) ? ()
+    copy = (self: MutPtr<Procedure>, dst: usize, src: usize, size: usize) void {
+        (dst == src) ? void
         self.transfer(Register.sp, dst, Register.sp, src, size)
     },
 
-    transfer = (self: MutPtr<Procedure>, to: usize, dst: usize, from: usize, src: usize, size: usize) () {
+    transfer = (self: MutPtr<Procedure>, to: usize, dst: usize, from: usize, src: usize, size: usize) void {
         // AArch64 pair offsets are signed, scaled by eight. Keep the base
         // register x12 and any outgoing argument registers intact.
         paired = !(size < PairCopy.stride) && can_pair(src, size) && can_pair(dst, size);
@@ -315,10 +310,9 @@ Procedure = {
             self.code.access(Access.Store(), 11, to, dst + pos, width);
             pos = pos + width;
         });
-        ()
     },
 
-    large_copy = (self: MutPtr<Procedure>, to: usize, dst: usize, from: usize, src: usize, size: usize) () {
+    large_copy = (self: MutPtr<Procedure>, to: usize, dst: usize, from: usize, src: usize, size: usize) void {
         self.code.address(0, to, dst);
         self.code.address(1, from, src);
         self.code.constant(2, size);
@@ -328,7 +322,7 @@ Procedure = {
     // The caller owns a private copy of each indirect argument through
     // return. Keep its address. Every incoming ABI value now fits in two
     // words, so spilling a stack argument cannot require a call to memcpy.
-    receive = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, fn: CheckedSignature, leaf: bool) () {
+    receive = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, fn: CheckedSignature, leaf: bool) void {
         self.save_result_address();
         abi ::= first_argument();
         index :: usize = 0;
@@ -338,10 +332,9 @@ Procedure = {
             self.incoming(abi.take(id, arg, false), parameter_key(index), arg, leaf && id.index == TypeCode.usize);
             index = index + 1;
         });
-        ()
     },
 
-    incoming = (self: MutPtr<Procedure>, abi: ArgumentsAbi, key: usize, shape: Shape, retain: bool) () {
+    incoming = (self: MutPtr<Procedure>, abi: ArgumentsAbi, key: usize, shape: Shape, retain: bool) void {
         retain && abi.in_registers() ? self.bind(key, Home.Register(abi.reg))
         self.assigned(key) ? .Some(reg) => self.incoming_register(abi, reg)
         dst = self.slot(shape.size);
@@ -350,44 +343,42 @@ Procedure = {
         self.argument_words(Access.Store(), abi, dst, shape, 8)
     },
 
-    receive_float = (self: MutPtr<Procedure>, fp: usize, at: usize, width: usize) () {
+    receive_float = (self: MutPtr<Procedure>, fp: usize, at: usize, width: usize) void {
         self.code.from_float(9, fp, width == 8);
         self.store(9, at, width)
     },
 
-    send_float = (self: MutPtr<Procedure>, fp: usize, at: usize, width: usize) () {
+    send_float = (self: MutPtr<Procedure>, fp: usize, at: usize, width: usize) void {
         self.load(9, at, width);
         self.code.to_float(fp, 9, width == 8)
     },
 
-    incoming_register = (self: MutPtr<Procedure>, abi: ArgumentsAbi, reg: usize) () {
+    incoming_register = (self: MutPtr<Procedure>, abi: ArgumentsAbi, reg: usize) void {
         abi.in_registers() ? self.code.move_register(reg, abi.reg)
         self.code.access(Access.Load(), reg, Register.fp, 16 + abi.stack, 8)
     },
 
-    save_result_address = (self: MutPtr<Procedure>) () {
+    save_result_address = (self: MutPtr<Procedure>) void {
         self.result.indirect() ? self.store(8, self.hidden, 8)
-        ()
     },
 
     // FP lanes are packed by width. GP spills occupy full words even for narrow loads.
-    argument_words = (self: MutPtr<Procedure>, op: Access, abi: ArgumentsAbi, at: usize, shape: Shape, width: usize) () {
+    argument_words = (self: MutPtr<Procedure>, op: Access, abi: ArgumentsAbi, at: usize, shape: Shape, width: usize) void {
         count = shape.registers();
         index :: usize = 0;
         while(index < count, {
             self.argument_lane(op, abi.reg + index, at, index, shape.fp_width, width);
             index = index + 1;
         });
-        ()
     },
 
-    argument_lane = (self: MutPtr<Procedure>, op: Access, reg: usize, at: usize, index: usize, fp_width: usize, width: usize) () {
+    argument_lane = (self: MutPtr<Procedure>, op: Access, reg: usize, at: usize, index: usize, fp_width: usize, width: usize) void {
         fp_width == 0 ? self.code.access(op, reg, Register.sp, at + index * 8, width)
         offset = at + index * fp_width;
         op ? | .Load => self.send_float(reg, offset, fp_width) | .Store => self.receive_float(reg, offset, fp_width)
     },
 
-    send = (self: MutPtr<Procedure>, abi: ArgumentsAbi, src: usize, shape: Shape) () {
+    send = (self: MutPtr<Procedure>, abi: ArgumentsAbi, src: usize, shape: Shape) void {
         !abi.in_registers() ? self.stack_output(abi.stack, src, shape)
         shape.indirect() ? self.code.address(abi.reg, Register.sp, src)
         // A full aggregate never straddles x7 and the stack. A C slice can.
@@ -395,18 +386,18 @@ Procedure = {
         self.argument_words(Access.Load(), abi, src, shape, register_width(shape.size))
     },
 
-    send_split_slice = (self: MutPtr<Procedure>, src: usize, offset: usize) () {
+    send_split_slice = (self: MutPtr<Procedure>, src: usize, offset: usize) void {
         self.load(7, src, 8);
         self.copy(offset, src + 8, 8)
     },
 
-    stack_output = (self: MutPtr<Procedure>, offset: usize, src: usize, shape: Shape) () {
+    stack_output = (self: MutPtr<Procedure>, offset: usize, src: usize, shape: Shape) void {
         !shape.indirect() ? self.copy(offset, src, shape.size)
         self.code.address(9, Register.sp, src);
         self.store(9, offset, 8)
     },
 
-    call = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: CallResult, plan: IrCallPlan) () {
+    call = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: CallResult, plan: IrCallPlan) void {
         // Nested calls may overwrite every argument register. Stage effectful
         // operands in order, then load immutable inputs directly into ABI slots.
         start = self.frame.cursor;
@@ -418,51 +409,49 @@ Procedure = {
             index = index + 1;
         });
         plan.target ?
-            | .Function(id) => self.invoke(body, id.index, plan.arguments, dst, start)
+            | .Function(fn) => self.invoke(body, fn, plan.arguments, dst, start)
             | .Memory(memory) => self.memory_call(dst, start, memory.op)
     },
 
     stage = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId,
-             function: bool, last: bool) () {
+             function: bool, last: bool) void {
         expr = body.expr(id);
-        function && !staged_argument(expr, shape_of(self.shapes, expr.type_id), last) ? ()
+        function && !staged_argument(expr, shape_of(self.shapes, expr.type_id), last) ? void
         self.materialize_value(body, id, expr);
-        ()
     },
 
     // Darwin requires the caller to extend narrow signed arguments.
-    extend_argument = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, ty: TypeId) () {
+    extend_argument = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, ty: TypeId) void {
         abi.in_registers() && shape.size < 4 && ty.is_signed() ? self.code.sign_extend(abi.reg, ty.scalar_bits())
-        ()
     },
 
-    send_argument = (self: MutPtr<Procedure>, abi: ArgumentsAbi, src: usize, shape: Shape, expr: IrValue, staged: bool) () {
+    send_argument = (self: MutPtr<Procedure>, abi: ArgumentsAbi, src: usize, shape: Shape, expr: IrValue, staged: bool) void {
         staged ? self.send(abi, src, shape)
         expr.node ?
             | .Integer(value) => self.send_constant(abi, shape, value)
             | _ => self.send_binding(abi, shape, binding_key(expr.node))
     },
 
-    send_binding = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, key: usize) () {
+    send_binding = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, key: usize) void {
         home = self.lookup(key);
         home ?
             | .Register(reg) => self.send_register(abi, reg, shape)
             | .Stack(src) => self.send(abi, src, shape)
     },
 
-    send_register = (self: MutPtr<Procedure>, abi: ArgumentsAbi, reg: usize, shape: Shape) () {
+    send_register = (self: MutPtr<Procedure>, abi: ArgumentsAbi, reg: usize, shape: Shape) void {
         abi.in_registers() ? self.code.move_register(abi.reg, reg)
         self.store(reg, abi.stack, shape.size)
     },
 
-    send_constant = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, value: usize) () {
+    send_constant = (self: MutPtr<Procedure>, abi: ArgumentsAbi, shape: Shape, value: usize) void {
         abi.in_registers() ? self.code.constant(abi.reg, value)
         self.store_constant(abi.stack, value, shape.size)
     },
 
-    invoke = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, target: usize,
-              arguments: Arguments, dst: CallResult, start: usize) () {
-        fn = body.table.at(target);
+    invoke = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, target: ResolvedFunction,
+              arguments: Arguments, dst: CallResult, start: usize) void {
+        fn = body.table.at(target.id.index);
         abi ::= first_argument();
         src ::= start;
         index :: usize = 0;
@@ -471,7 +460,7 @@ Procedure = {
             expr = body.expr(body.argument(arguments, index).value);
             shape = shape_of(self.shapes, expr.type_id);
             staged = staged_argument(expr, shape, self.options.native && index + 1 == arguments.count);
-            slot = abi.take(expr.type_id, shape, fn.native.symbol.end != 0);
+            slot = abi.take(expr.type_id, shape, target.foreign());
             self.send_argument(slot, src, shape, expr, staged);
             self.extend_argument(slot, shape, expr.type_id);
             src = src + staged.as_usize() * align_up(shape.size, 8);
@@ -479,53 +468,74 @@ Procedure = {
         });
         result = shape_of(self.shapes, fn.result_type);
         self.pass_destination(dst, result);
-        self.code.call(target);
+        self.invoke_symbol(body.table, fn, target.id.index);
         dst ?
             | .Return => self.code.jump(Branch.Always(), TargetLabel.exit)
             | .Slot(offset) => self.save_call_result(offset, result)
             | .Register(reg) => self.code.move_register(reg, 0)
     },
 
+    invoke_symbol = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, fn: CheckedSignature, index: usize) void {
+        fn.native.abi ?
+            | .ByteRange => self.call_range(table, index)
+            | .Load => self.call_load(table, index)
+            | _ => self.code.call(table, index)
+    },
+
+    // (fd, {address, size}, start, length) -> (fd, address + start, length)
+    call_range = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, index: usize) void {
+        self.code.checked_arithmetic(2, 2, ArithmeticOperand.Register(3), true);
+        self.code.checked_arithmetic(2, 2, ArithmeticOperand.Register(4), true);
+        self.code.checked_arithmetic(1, 1, ArithmeticOperand.Register(3), false);
+        self.code.move_register(2, 4);
+        self.code.call(table, index)
+    },
+
+    call_load = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, index: usize) void {
+        self.code.call(table, index);
+        self.code.access(Access.Load(), 0, 0, 0, 4)
+    },
+
     // Direct returns already use x0/x1 or v0-v3. Forward the caller's result buffer
     // through x8 for indirect returns, avoiding a second aggregate copy.
-    pass_destination = (self: MutPtr<Procedure>, dst: CallResult, shape: Shape) () {
-        !shape.indirect() ? ()
+    pass_destination = (self: MutPtr<Procedure>, dst: CallResult, shape: Shape) void {
+        !shape.indirect() ? void
         dst ?
             | .Return => self.load(8, self.hidden, 8)
             | .Slot(offset) => self.code.address(8, Register.sp, offset)
             | .Register(_) => self.code.fail()
     },
 
-    save_call_result = (self: MutPtr<Procedure>, dst: usize, shape: Shape) () {
-        shape.indirect() ? ()
+    save_call_result = (self: MutPtr<Procedure>, dst: usize, shape: Shape) void {
+        shape.indirect() ? void
         self.argument_words(Access.Store(), first_argument(), dst, shape, 8)
     },
 
-    finish = (self: MutPtr<Procedure>, src: usize) () {
+    finish = (self: MutPtr<Procedure>, src: usize) void {
         self.return_value(src);
         self.code.jump(Branch.Always(), TargetLabel.exit)
     },
 
-    return_value = (self: MutPtr<Procedure>, src: usize) () {
+    return_value = (self: MutPtr<Procedure>, src: usize) void {
         !self.result.indirect() ? self.send(first_argument(), src, self.result)
         self.load(Register.address, self.hidden, 8);
         self.transfer(Register.address, 0, Register.sp, src, self.result.size)
     },
 
-    memory_call = (self: MutPtr<Procedure>, dst: CallResult, start: usize, op: MemoryOp) () {
+    memory_call = (self: MutPtr<Procedure>, dst: CallResult, start: usize, op: MemoryOp) void {
         dst ?
             | .Slot(offset) => self.memory(offset, start, op)
             | .Return => self.return_memory(start, op)
             | .Register(_) => self.code.fail()
     },
 
-    return_memory = (self: MutPtr<Procedure>, start: usize, op: MemoryOp) () {
+    return_memory = (self: MutPtr<Procedure>, start: usize, op: MemoryOp) void {
         dst = self.slot(self.result.size);
         self.memory(dst, start, op);
         self.finish(dst)
     },
 
-    memory = (self: MutPtr<Procedure>, dst: usize, start: usize, op: MemoryOp) () {
+    memory = (self: MutPtr<Procedure>, dst: usize, start: usize, op: MemoryOp) void {
         self.copy(dst, start, 8);
         op ?
             | .View => self.copy(dst + 8, start + 8, 8)
@@ -533,24 +543,24 @@ Procedure = {
             | .Copy => self.copy_bytes(start)
     },
 
-    store_byte = (self: MutPtr<Procedure>, start: usize) () {
+    store_byte = (self: MutPtr<Procedure>, start: usize) void {
         self.load(9, start, 8);
         self.load(10, start + 8, 8);
         self.load(11, start + 16, 1);
-        self.code.fixed(FixedOp.StoreIndexedByte())
+        self.code.store_indexed_byte()
     },
 
-    copy_bytes = (self: MutPtr<Procedure>, start: usize) () {
+    copy_bytes = (self: MutPtr<Procedure>, start: usize) void {
         // Address, destination offset, two-word slice, source offset, count.
         done = self.code.fresh();
         self.load(2, start + 40, 8);
         self.code.jump(Branch.Zero(2), done);
         self.load(0, start, 8);
         self.load(9, start + 8, 8);
-        self.code.fixed(FixedOp.AddDestinationOffset());
+        self.code.add_destination_offset();
         self.load(1, start + 16, 8);
         self.load(9, start + 32, 8);
-        self.code.fixed(FixedOp.AddSourceOffset());
+        self.code.add_source_offset();
         self.code.runtime(RuntimeCall.Move());
         self.code.label(done)
     },
@@ -591,7 +601,7 @@ Procedure = {
     },
 
     expression = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId,
-                  expr: IrValue, dst: usize, shape: Shape) () {
+                  expr: IrValue, dst: usize, shape: Shape) void {
         expr.node ?
             | .Call(plan) => self.call(body, CallResult.Slot(dst), plan)
             | .Branch(branch) => self.branch(body, dst, branch)
@@ -604,8 +614,7 @@ Procedure = {
             | .Decimal(literal) => self.store_constant(dst, literal.bits, 8)
             | .Negate(value) => self.negate(body, dst, value, expr.type_id, shape.size)
             | .Integer(value) => self.store_constant(dst, value, 8)
-            | .ByteArray(span) => self.slice_literal(id, dst, span.end - span.begin)
-            | .StaticBytes(bytes) => self.slice_literal(id, dst, bytes.literal.length)
+            | .Constant(literal) => self.slice_literal(body, literal, dst)
             | .Consume(value) => self.copy_value(body, dst, value)
             | .Tagged(tagged) => self.tagged(body, dst, expr.type_id, shape, tagged)
             | .Field(field) => self.field(body, dst, field, shape.size)
@@ -618,66 +627,65 @@ Procedure = {
             | .SliceLength(_) => self.copy_value(body, dst, id)
             | .SliceIndex(index) => self.indexed(body, dst, index, expr.type_id, shape.size)
             | .RecordAt(index) => self.indexed(body, dst, index, expr.type_id, shape.size)
-            | .Unit => ()
+            | .Unit => void
     },
 
-    read_parameter = (self: MutPtr<Procedure>, dst: usize, key: usize, shape: Shape) () {
+    read_parameter = (self: MutPtr<Procedure>, dst: usize, key: usize, shape: Shape) void {
         !shape.indirect() ? self.read_local(dst, key, shape.size)
         self.parameter_address(key, shape);
         self.transfer(Register.sp, dst, Register.address, 0, shape.size)
     },
 
-    parameter_address = (self: MutPtr<Procedure>, key: usize, shape: Shape) () {
+    parameter_address = (self: MutPtr<Procedure>, key: usize, shape: Shape) void {
         !shape.indirect() ? self.local_address(key)
         src = self.lookup(key);
         self.read(Register.address, src, 8)
     },
 
-    read_local = (self: MutPtr<Procedure>, dst: usize, key: usize, size: usize) () {
+    read_local = (self: MutPtr<Procedure>, dst: usize, key: usize, size: usize) void {
         src = self.lookup(key);
         self.copy_from(dst, src, size)
     },
 
-    local_address = (self: MutPtr<Procedure>, key: usize) () {
+    local_address = (self: MutPtr<Procedure>, key: usize) void {
         home = self.lookup(key);
         src = self.stack_offset(home);
         self.code.address(Register.address, Register.sp, src)
     },
 
-    temporary = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) () {
+    temporary = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) void {
         src = self.value(body, id);
         self.code.address(Register.address, Register.sp, src)
     },
 
-    finish_value = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId, fallthrough: bool) () {
+    finish_value = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId, fallthrough: bool) void {
         body.call_plan(id) ? .Some(plan) => self.call(body, CallResult.Return(), plan)
         ty = body.type_of(id);
         !(ty.index < TypeCode.slice || body.table.is_record_borrow(ty)) ? self.finish_aggregate(body, id)
         self.scalar(body, 0, id);
         self.finish_register(ty);
-        fallthrough ? ()
+        fallthrough ? void
         self.code.jump(Branch.Always(), TargetLabel.exit)
     },
 
-    finish_aggregate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) () {
+    finish_aggregate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) void {
         src = self.source(body, id);
         at = self.stack_offset(src);
         self.finish(at)
     },
 
-    finish_register = (self: MutPtr<Procedure>, ty: TypeId) () {
+    finish_register = (self: MutPtr<Procedure>, ty: TypeId) void {
         ty.is_float() ? self.code.to_float(0, 0, ty.index == TypeCode.f64)
         ty.is_signed() ? self.code.sign_extend(0, ty.scalar_bits())
-        ()
     },
 
-    copy_value = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) () {
+    copy_value = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) void {
         src = self.source(body, id);
         self.copy_from(dst, src, shape_of(self.shapes, body.type_of(id)).size)
     },
 
     // Consume a scalar in a register without a temporary spill for immediates.
-    scalar = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, id: ExprId) () {
+    scalar = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, id: ExprId) void {
         expr = body.expr(id);
         expr.node ?
             | .Integer(value) => self.code.constant(reg, value)
@@ -687,58 +695,51 @@ Procedure = {
             | _ => self.load_source(body, reg, id, shape_of(self.shapes, expr.type_id).size)
     },
 
-    load_source = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, id: ExprId, size: usize) () {
+    load_source = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, id: ExprId, size: usize) void {
         slot = self.source(body, id);
         self.read(reg, slot, size)
     },
 
-    store_constant = (self: MutPtr<Procedure>, dst: usize, value: usize, size: usize) () {
+    store_constant = (self: MutPtr<Procedure>, dst: usize, value: usize, size: usize) void {
         self.code.constant(9, value);
         self.store(9, dst, size)
     },
 
-    negate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId, ty: TypeId, size: usize) () {
+    negate = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId, ty: TypeId, size: usize) void {
         self.scalar(body, 9, id);
         negate_value(self.code, ty);
         self.store(9, dst, size)
     },
 
-    invert = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) () {
+    invert = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) void {
         self.load_source(body, 9, id, 1);
-        self.code.fixed(FixedOp.InvertBoolean());
+        self.code.invert_boolean();
         self.store(9, dst, 1)
     },
 
     shift = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-             id: ExprId, count: usize, size: usize) () {
+             id: ExprId, count: usize, size: usize) void {
         self.scalar(body, 9, id);
         self.code.left(count);
         self.store(9, dst, size)
     },
 
     binary = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-              op: Binary, size: usize) () {
+              op: Binary, size: usize) void {
         self.binary_register(body, 9, op, size);
         self.store(9, dst, size)
     },
 
     binary_register = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize,
-                       op: Binary, size: usize) () {
+                       op: Binary, size: usize) void {
         input = body.type_of(op.left);
         self.options.native && size == 8 && (input.index == TypeCode.usize || input.index == TypeCode.u64) &&
-            self.direct_arithmetic(body, reg, op) ? ()
+            self.direct_arithmetic(body, reg, op) ? void
         left = self.first_source(body, op.left, op.right);
         self.scalar(body, 10, op.right);
         self.read(9, left, shape_of(self.shapes, input).size);
-        self.numeric_op(op.op, input, size);
+        numeric_op(self.code, op.op, input, size);
         self.code.move_register(reg, 9)
-    },
-
-    numeric_op = (self: MutPtr<Procedure>, op: BinaryOp, input: TypeId, size: usize) () {
-        input.is_signed() ? signed_op(self.code, op, input)
-        input.is_float() ? float_op(self.code, op, input.index == TypeCode.f64)
-        binary_op(self.code, op);
-        self.check_width(op, size)
     },
 
     // Read the left operand first. The right operand must be a literal or
@@ -790,14 +791,8 @@ Procedure = {
         Home.Stack(self.materialize_value(body, left, expr))
     },
 
-    check_width = (self: MutPtr<Procedure>, op: BinaryOp, size: usize) () {
-        (size == 8 || !needs_width_check(op)) ? ()
-        self.code.high_bits(size * 8);
-        self.code.trap(Branch.Nonzero(10))
-    },
-
     // Use the original storage for places, including nested fields of a borrowed record.
-    place = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) () {
+    place = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) void {
         expr = body.expr(id);
         body.table.is_record_borrow(expr.type_id) ? self.load_source(body, Register.address, id, 8)
         expr.node ?
@@ -813,24 +808,24 @@ Procedure = {
         field_offset(self.offsets, shape, field.slot)
     },
 
-    field_address = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, field: FieldRef) () {
+    field_address = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, field: FieldRef) void {
         offset = self.place_field(body, field);
         self.code.address(Register.address, Register.address, offset)
     },
 
     field = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-             field: FieldRef, size: usize) () {
+             field: FieldRef, size: usize) void {
         offset = self.place_field(body, field);
         self.transfer(Register.sp, dst, Register.address, offset, size)
     },
 
-    borrow = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) () {
+    borrow = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) void {
         self.place(body, id);
         self.store(Register.address, dst, 8)
     },
 
     replace_at = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-                  receiver: ExprId, replacement: ExprId, size: usize) () {
+                  receiver: ExprId, replacement: ExprId, size: usize) void {
         src = self.value(body, replacement);
         pointer = self.slot(8);
         self.borrow(body, pointer, receiver);
@@ -840,7 +835,7 @@ Procedure = {
     },
 
     record = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-              shape: Shape, fields: Arguments) () {
+              shape: Shape, fields: Arguments) void {
         index :: usize = 0;
         while(index < fields.count, {
             arg = body.argument(fields, index);
@@ -848,53 +843,50 @@ Procedure = {
             self.copy_value(body, dst + offset, arg.value);
             index = index + 1;
         });
-        ()
     },
 
-    record_bytes_at = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) () {
+    record_bytes_at = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) void {
         self.borrow(body, dst, id);
         self.store_constant(dst + 8, shape_of(self.shapes, body.type_of(id)).size, 8)
     },
 
     indexed = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-               index: SliceIndex, id: TypeId, size: usize) () {
+               index: SliceIndex, id: TypeId, size: usize) void {
         home = self.first_source(body, index.slice, index.offset);
         src = self.stack_offset(home);
         self.scalar(body, 10, index.offset);
         self.load(9, src + 8, 8);
         self.load_indexed(src, dst, size);
-        !body.table.needs_tag_validation(id) ? ()
+        !body.table.needs_tag_validation(id) ? void
         self.validate_layout(body.table, dst, id)
     },
 
-    load_indexed = (self: MutPtr<Procedure>, src: usize, dst: usize, size: usize) () {
+    load_indexed = (self: MutPtr<Procedure>, src: usize, dst: usize, size: usize) void {
         (size == 1) ? self.byte_at(src, dst)
         self.code.constant(11, size);
-        self.code.fixed(FixedOp.ElementCount());
+        self.code.element_count();
         self.check_index(src);
-        self.code.fixed(FixedOp.ElementAddress());
+        self.code.element_address();
         self.transfer(Register.sp, dst, Register.address, 0, size)
     },
 
     // x9 is the element count and x10 is the index for both paths.
-    check_index = (self: MutPtr<Procedure>, src: usize) () {
-        self.code.fixed(FixedOp.CompareIndex());
-        self.code.trap(Branch.Carry());
+    check_index = (self: MutPtr<Procedure>, src: usize) void {
+        self.code.check_index();
         self.load(Register.address, src, 8)
     },
 
-    byte_at = (self: MutPtr<Procedure>, src: usize, dst: usize) () {
+    byte_at = (self: MutPtr<Procedure>, src: usize, dst: usize) void {
         self.check_index(src);
-        self.code.fixed(FixedOp.LoadIndexedByte());
+        self.code.load_indexed_byte();
         self.store(9, dst, 1)
     },
 
-    validate_layout = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, at: usize, id: TypeId) () {
+    validate_layout = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, at: usize, id: TypeId) void {
         table.record_for(id) ? .Some(record) => self.validate_record(table, at, record)
-        ()
     },
 
-    validate_record = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, at: usize, record: CheckedSignature) () {
+    validate_record = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, at: usize, record: CheckedSignature) void {
         shape = shape_of(self.shapes, record.result_type);
         self.validate_tag(at, shape, record);
         index :: usize = 0;
@@ -903,18 +895,17 @@ Procedure = {
             self.validate_field(table, at, record, shape, index, field.type_id);
             index = index + 1;
         });
-        ()
     },
 
-    validate_tag = (self: MutPtr<Procedure>, at: usize, shape: Shape, record: CheckedSignature) () {
-        !record.is_variant() ? ()
+    validate_tag = (self: MutPtr<Procedure>, at: usize, shape: Shape, record: CheckedSignature) void {
+        !record.is_variant() ? void
         self.compare_tag(at, shape, record.constants.count);
         self.code.trap(Branch.Carry())
     },
 
     validate_field = (self: MutPtr<Procedure>, table: Ptr<SignatureTable>, at: usize, record: CheckedSignature,
-                      shape: Shape, index: usize, id: TypeId) () {
-        (id.index == 0 || !table.needs_tag_validation(id)) ? ()
+                      shape: Shape, index: usize, id: TypeId) void {
+        (id.index == 0 || !table.needs_tag_validation(id)) ? void
         !record.is_variant() ? self.validate_layout(table, at + field_offset(self.offsets, shape, index), id)
         next = self.code.fresh();
         self.skip_other_tag(at, shape, variant_tag(table, record, index), next);
@@ -922,27 +913,28 @@ Procedure = {
         self.code.label(next)
     },
 
-    slice_literal = (self: MutPtr<Procedure>, id: ExprId, dst: usize, length: usize) () {
+    slice_literal = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ConstantId, dst: usize) void {
+        span = body.constants.span(id);
         self.code.literal(id);
         self.store(9, dst, 8);
-        self.store_constant(dst + 8, length, 8)
+        self.store_constant(dst + 8, span.end - span.begin, 8)
     },
 
     tagged = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-              id: TypeId, shape: Shape, value: Tagged) () {
+              id: TypeId, shape: Shape, value: Tagged) void {
         (id.index == TypeCode.optional_address) ? self.nullable(body, dst, value.payload)
         self.store_constant(dst, tag_number(body.table, id, value), shape.tag_size);
-        (value.payload.index == 0) ? ()
+        (value.payload.index == 0) ? void
         self.copy_value(body, dst + shape.payload, value.payload)
     },
 
-    nullable = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) () {
+    nullable = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, id: ExprId) void {
         (id.index == 0) ? self.store_constant(dst, 0, 8)
         self.copy_value(body, dst, id)
     },
 
     attempt = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize,
-               attempt: IrTry, size: usize) () {
+               attempt: IrTry, size: usize) void {
         src = self.value(body, attempt.operand.value);
         id = attempt.operand.type_id;
         origin = shape_of(self.shapes, id);
@@ -957,7 +949,7 @@ Procedure = {
         self.copy(dst, src + origin.payload, size)
     },
 
-    branch = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, branch: IrBranch) () {
+    branch = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, branch: IrBranch) void {
         end = self.code.fresh();
         self.scalar(body, 9, branch.condition.value);
         self.store(9, dst, 1);
@@ -967,27 +959,30 @@ Procedure = {
         self.code.label(end)
     },
 
-    select = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, selection: IrSelection) () {
+    select = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, dst: usize, selection: IrSelection) void {
         other = self.code.fresh();
         done = self.code.fresh();
-        self.test(body, selection.test, other);
+        payload = self.test(body, selection.test, other);
         self.copy_value(body, dst, selection.when_true);
         self.code.jump(Branch.Always(), done);
         self.code.label(other);
+        self.capture(selection.error, payload);
         self.copy_value(body, dst, selection.when_false);
         self.code.label(done)
     },
 
-    test = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, test: IrTest, other: usize) () {
-        test.is_boolean() ? self.boolean_test(body, test.subject.value, other)
+    test = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, test: IrTest, other: usize) usize {
+        test.is_boolean() ? { self.boolean_test(body, test.subject.value, other); 0 }
         home = self.source(body, test.subject.value);
         at = self.stack_offset(home);
         self.load(9, at, test_width(test.kind));
         self.code.jump(Branch.Zero(9), other);
-        self.capture(test.binding, at + shape_of(self.shapes, test.subject.type_id).payload)
+        payload = at + shape_of(self.shapes, test.subject.type_id).payload;
+        self.capture(test.binding, payload);
+        payload
     },
 
-    boolean_test = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, value: ExprId, other: usize) () {
+    boolean_test = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, value: ExprId, other: usize) void {
         optimized = self.options.native ? | true => word_test(body, value) | false => Res.None();
         optimized ? .Some(test) => self.branch_zero(body, test, other)
         self.scalar(body, 9, value);
@@ -995,21 +990,21 @@ Procedure = {
     },
 
     branch_zero = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, test: WordTest,
-                   other: usize) () {
+                   other: usize) void {
         reg = self.word_register(body, test.subject, 9);
         test.mask != 0 ? self.branch_bit(reg, test, other)
         condition = test.equal ? | true => Branch.Nonzero(reg) | false => Branch.Zero(reg);
         self.code.jump(condition, other)
     },
 
-    branch_bit = (self: MutPtr<Procedure>, reg: usize, test: WordTest, other: usize) () {
+    branch_bit = (self: MutPtr<Procedure>, reg: usize, test: WordTest, other: usize) void {
         self.code.test_word(reg, test.mask);
         branch = test.equal ? | true => Branch.Different() | false => Branch.Equal();
         self.code.jump(branch, other)
     },
 
-    capture = (self: MutPtr<Procedure>, binding: PayloadBinding, src: usize) () {
-        (binding.name.end == 0) ? ()
+    capture = (self: MutPtr<Procedure>, binding: PayloadBinding, src: usize) void {
+        (binding.name.end == 0) ? void
         size = shape_of(self.shapes, binding.type_id).size;
         key = local_key(binding.name);
         self.assigned(key) ? .Some(reg) => self.load(reg, src, size)
@@ -1018,13 +1013,13 @@ Procedure = {
         self.copy(dst, src, size)
     },
 
-    compare_tag = (self: MutPtr<Procedure>, src: usize, shape: Shape, tag: usize) () {
+    compare_tag = (self: MutPtr<Procedure>, src: usize, shape: Shape, tag: usize) void {
         self.load(9, src, shape.tag_size);
         self.code.constant(10, tag);
-        self.code.fixed(FixedOp.CompareTag())
+        self.code.compare_tag()
     },
 
-    matches = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, matched: IrMatch) () {
+    matches = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, matched: IrMatch) void {
         shape = shape_of(self.shapes, matched.subject.type_id);
         src = self.value(body, matched.subject.value);
         mark = self.frame.cursor;
@@ -1043,7 +1038,7 @@ Procedure = {
     },
 
     arm_test = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, matched: IrMatch,
-                tags: Arguments, src: usize, shape: Shape, index: usize, next: usize) () {
+                tags: Arguments, src: usize, shape: Shape, index: usize, next: usize) void {
         (matched.is_result != 0) ? self.skip_other_tag(src, shape, (index == ResultSlot.ok).as_usize(), next)
         hit = self.code.fresh();
         slot :: usize = 0;
@@ -1057,27 +1052,26 @@ Procedure = {
         self.code.label(hit)
     },
 
-    skip_other_tag = (self: MutPtr<Procedure>, src: usize, shape: Shape, tag: usize, next: usize) () {
+    skip_other_tag = (self: MutPtr<Procedure>, src: usize, shape: Shape, tag: usize, next: usize) void {
         self.compare_tag(src, shape, tag);
         self.code.jump(Branch.Different(), next)
     },
 
-    flow = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, first: IrFlowId) () {
+    flow = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, first: IrFlowId) void {
         next ::= first;
         top = first.index == body.entry().index && self.options.native;
         while(next.index != 0 && !self.code.failed(), {
             step = body.flow_step(next);
             self.mark_statement(body, step.node);
-            top && self.select_return(body, step.node, step.next) ? ()
+            top && self.select_return(body, step.node, step.next) ? void
             mark = self.frame.cursor;
             next = self.emit_step(body, step, top);
             self.end_statement(step.node, mark);
         });
-        ()
     },
 
-    mark_statement = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, node: IrFlowNode) () {
-        !self.options.debug ? ()
+    mark_statement = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, node: IrFlowNode) void {
+        !self.options.debug ? void
         value = statement_value(node);
         self.code.source_position(body.expr(value).span.begin)
     },
@@ -1096,14 +1090,14 @@ Procedure = {
     updates = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, call: Update, first: IrFlowId, top: bool) IrFlowId {
         home = self.lookup(call.key);
         self.read(0, home, 8);
-        self.code.call(call.target);
+        self.code.call(body.table, call.target);
         next ::= first;
         while(next.index != 0 && !self.code.failed(), {
             step = body.flow_step(next);
             top && step.next.index == 0 && returns_binding(body, step.node, call.key) ? step.next
             following = update_call(body, step.node);
             following.key != call.key ? self.commit_update(home, next)
-            self.code.call(following.target);
+            self.code.call(body.table, following.target);
             next = step.next;
         });
         self.commit_update(home, next)
@@ -1114,41 +1108,41 @@ Procedure = {
         next
     },
 
-    write_update = (self: MutPtr<Procedure>, home: Home) () {
+    write_update = (self: MutPtr<Procedure>, home: Home) void {
         home ? | .Register(reg) => self.code.move_register(reg, 0) | .Stack(at) => self.store(0, at, 8)
     },
 
-    end_statement = (self: MutPtr<Procedure>, node: IrFlowNode, mark: usize) () {
-        node ? | .Let(_) => () | _ => self.seek(mark)
+    end_statement = (self: MutPtr<Procedure>, node: IrFlowNode, mark: usize) void {
+        node ? | .Let(_) => void | _ => self.seek(mark)
     },
 
-    declare = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, binding: Assignment) () {
+    declare = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, binding: Assignment) void {
         key = local_key(binding.name);
         self.assigned(key) ? .Some(reg) => self.write_register(body, reg, binding.value)
         dst = self.value(body, binding.value);
         self.bind(key, Home.Stack(dst))
     },
 
-    write_register = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, value: ExprId) () {
+    write_register = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, value: ExprId) void {
         mark = self.frame.cursor;
         self.assign_scalar(body, reg, value);
         self.seek(mark)
     },
 
-    assign_scalar = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, value: ExprId) () {
+    assign_scalar = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, reg: usize, value: ExprId) void {
         // Full-width scalars already arrive in x0. Keep them off the stack.
         body.call_plan(value) ? .Some(plan) => self.call(body, CallResult.Register(reg), plan)
         self.scalar(body, reg, value)
     },
 
-    assign = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, binding: Assignment) () {
+    assign = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, binding: Assignment) void {
         dst = self.lookup(local_key(binding.name));
         dst ?
             | .Register(reg) => self.write_register(body, reg, binding.value)
             | .Stack(at) => self.copy_value(body, at, binding.value)
     },
 
-    execute = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, node: IrFlowNode, tail: bool) () {
+    execute = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, node: IrFlowNode, tail: bool) void {
         node ?
             | .Let(binding) => self.declare(body, binding)
             | .Set(binding) => self.assign(body, binding)
@@ -1159,9 +1153,8 @@ Procedure = {
             | .Match(matched) => self.matches(body, matched)
     },
 
-    discard = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) () {
+    discard = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, id: ExprId) void {
         self.value(body, id);
-        ()
     },
 
     // Select only already available values. With matching checked operations,
@@ -1200,19 +1193,19 @@ Procedure = {
         true
     },
 
-    guard = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, guard: IrGuard) () {
+    guard = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, guard: IrGuard) void {
         next = self.code.fresh();
         self.test(body, guard.test, next);
         self.guard_exit(body, guard);
         self.code.label(next)
     },
 
-    guard_exit = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, guard: IrGuard) () {
+    guard_exit = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, guard: IrGuard) void {
         guard.block.index != 0 ? self.flow(body, guard.block)
         self.finish_value(body, guard.result, false)
     },
 
-    repeat = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, loop: IrLoop) () {
+    repeat = (self: MutPtr<Procedure>, body: Ptr<LoweredBody>, loop: IrLoop) void {
         start = self.code.fresh();
         done = self.code.fresh();
         self.code.label(start);
@@ -1293,130 +1286,6 @@ literal_mask = (expr: IrValue, subject: ExprId, test: WordTest) Res<WordTest> {
 
 mask_literal = (expr: IrValue) usize { expr.node ? | .Integer(mask) => mask | _ => 0 }
 
-// Full-width arithmetic already traps on underflow and division by zero.
-// Only addition and multiplication can exceed a narrow unsigned result.
-needs_width_check = (op: BinaryOp) bool {
-    op ? | .Add => true | .Multiply => true | _ => false
-}
-
-// All signed operations run at full width. Narrow results must round trip
-// through sign extension, including MIN / -1 and unary negation.
-check_signed = (code: MutPtr<ArmCode>, ty: TypeId) () {
-    !(ty.index < TypeCode.i64) ? ()
-    code.fixed(width_check(ty));
-    code.trap(Branch.Different())
-}
-
-width_check = (ty: TypeId) FixedOp {
-    (ty.index == TypeCode.i8) ? FixedOp.CheckByte()
-    (ty.index == TypeCode.i16) ? FixedOp.CheckHalf()
-    FixedOp.CheckWord()
-}
-
-negate_value = (code: MutPtr<ArmCode>, ty: TypeId) () {
-    ty.is_float() ? code.fixed(float_width(ty.index == TypeCode.f64, FixedOp.NegateSingle(), FixedOp.NegateDouble()))
-    code.sign_extend(9, ty.scalar_bits());
-    signed_arithmetic(code, FixedOp.Negate(), ty)
-}
-
-signed_arithmetic = (code: MutPtr<ArmCode>, operation: FixedOp, ty: TypeId) () {
-    code.fixed(operation);
-    code.trap(Branch.Overflow());
-    check_signed(code, ty)
-}
-
-signed_op = (code: MutPtr<ArmCode>, op: BinaryOp, ty: TypeId) () {
-    width = ty.scalar_bits();
-    code.sign_extend(9, width);
-    code.sign_extend(10, width);
-    op ?
-        | .LessThan => compare(code, FixedOp.SetLess())
-        | .Add => signed_arithmetic(code, FixedOp.SignedAdd(), ty)
-        | .Subtract => signed_arithmetic(code, FixedOp.SignedSubtract(), ty)
-        | .Multiply => signed_multiply(code, ty)
-        | .Divide => signed_divide(code, ty)
-        | .Remainder => emit_remainder(code, FixedOp.SignedQuotient())
-        | _ => binary_op(code, op)
-}
-
-signed_multiply = (code: MutPtr<ArmCode>, ty: TypeId) () {
-    code.fixed(FixedOp.SignedProductHigh());
-    code.fixed(FixedOp.Multiply());
-    code.fixed(FixedOp.CheckProduct());
-    code.trap(Branch.Different());
-    check_signed(code, ty)
-}
-
-signed_divide = (code: MutPtr<ArmCode>, ty: TypeId) () {
-    code.trap(Branch.Zero(10));
-    code.fixed(FixedOp.CompareNegativeOne());
-    code.fixed(FixedOp.CheckDivision());
-    code.trap(Branch.Overflow());
-    code.fixed(FixedOp.SignedDivide());
-    check_signed(code, ty)
-}
-
-float_op = (code: MutPtr<ArmCode>, op: BinaryOp, wide: bool) () {
-    code.to_float(16, 9, wide);
-    code.to_float(17, 10, wide);
-    code.fixed(float_instruction(op, wide));
-    op ?
-        | .LessThan => code.fixed(FixedOp.SetFloatLess())
-        | .Equal => code.fixed(FixedOp.SetEqual())
-        | .NotEqual => code.fixed(FixedOp.SetDifferent())
-        | _ => code.from_float(9, 16, wide)
-}
-
-float_instruction = (op: BinaryOp, wide: bool) FixedOp {
-    op ?
-        | .Add => float_width(wide, FixedOp.AddSingle(), FixedOp.AddDouble())
-        | .Subtract => float_width(wide, FixedOp.SubSingle(), FixedOp.SubDouble())
-        | .Multiply => float_width(wide, FixedOp.MulSingle(), FixedOp.MulDouble())
-        | .Divide => float_width(wide, FixedOp.DivSingle(), FixedOp.DivDouble())
-        | _ => float_width(wide, FixedOp.CompareSingle(), FixedOp.CompareDouble())
-}
-
-float_width = (wide: bool, single: FixedOp, double: FixedOp) FixedOp {
-    wide ? double
-    single
-}
-
-binary_op = (code: MutPtr<ArmCode>, op: BinaryOp) () {
-    op ?
-        | .Equal => compare(code, FixedOp.SetEqual())
-        | .NotEqual => compare(code, FixedOp.SetDifferent())
-        | .LessThan => compare(code, FixedOp.SetBelow())
-        | .BitAnd => code.fixed(FixedOp.And())
-        | .BitOr => code.fixed(FixedOp.Or())
-        | .Add => code.checked_arithmetic(9, 9, ArithmeticOperand.Register(10), false)
-        | .Subtract => code.checked_arithmetic(9, 9, ArithmeticOperand.Register(10), true)
-        | .Multiply => emit_multiply(code)
-        | .Divide => emit_divide(code)
-        | .Remainder => emit_remainder(code, FixedOp.Quotient())
-}
-
-compare = (code: MutPtr<ArmCode>, result: FixedOp) () {
-    code.fixed(FixedOp.Compare());
-    code.fixed(result)
-}
-
-emit_multiply = (code: MutPtr<ArmCode>) () {
-    code.fixed(FixedOp.MultiplyHigh());
-    code.trap(Branch.Nonzero(11));
-    code.fixed(FixedOp.Multiply())
-}
-
-emit_divide = (code: MutPtr<ArmCode>) () {
-    code.trap(Branch.Zero(10));
-    code.fixed(FixedOp.Divide())
-}
-
-emit_remainder = (code: MutPtr<ArmCode>, quotient: FixedOp) () {
-    code.trap(Branch.Zero(10));
-    code.fixed(quotient);
-    code.fixed(FixedOp.Remainder())
-}
-
 encoded_tag = (table: Ptr<SignatureTable>, id: TypeId, tag: usize) usize {
     table.record_for(id) ? .Some(record) => variant_tag(table, record, tag)
     tag
@@ -1442,15 +1311,16 @@ register_width = (size: usize) usize {
 stack_size = (shapes: Slice<u8>, table: Ptr<SignatureTable>, call: IrCallPlan) usize {
     // Up to four FP lanes per argument. Three HFAs can spill.
     (call.arguments.count < 3) ? 0
-    call.target ? | .Function(id) => argument_stack(shapes, table, table.at(id.index)) | .Memory(_) => 0
+    call.target ? | .Function(fn) => argument_stack(shapes, table, fn) | .Memory(_) => 0
 }
 
-argument_stack = (shapes: Slice<u8>, table: Ptr<SignatureTable>, fn: CheckedSignature) usize {
+argument_stack = (shapes: Slice<u8>, table: Ptr<SignatureTable>, target: ResolvedFunction) usize {
+    fn = table.at(target.id.index);
     abi ::= first_argument();
     index :: usize = 0;
     while(index < fn.parameters.count, {
         id = table.parameter(fn.parameters, index).type_id;
-        abi.take(id, shape_of(shapes, id), fn.native.symbol.end != 0);
+        abi.take(id, shape_of(shapes, id), target.foreign());
         index = index + 1;
     });
     align_up(abi.stack, 16)
@@ -1490,21 +1360,6 @@ call_frame = (shapes: Slice<u8>, body: Ptr<LoweredBody>, fn: CheckedSignature) C
 
 skip_branch = (when: BranchWhen) Branch { when ? | .True => Branch.False() | .False => Branch.True() }
 test_width = (kind: IrTestKind) usize { kind ? | .Address => 8 | _ => 1 }
-
-epilogue = (code: MutPtr<ArmCode>, framed: bool) () {
-    !framed ? ()
-    code.fixed(FixedOp.RestoreStack());
-    code.fixed(FixedOp.PopFrame())
-}
-
-prologue = (code: MutPtr<ArmCode>, size: usize, framed: bool) () {
-    !framed ? ()
-    code.fixed(FixedOp.PushFrame());
-    code.fixed(FixedOp.SetFrame());
-    (size == 0) ? ()
-    code.constant(9, align_up(size, 16));
-    code.fixed(FixedOp.ReserveStack())
-}
 
 supported_layouts = (shapes: Slice<u8>, index: usize, body: Ptr<LoweredBody>) bool {
     // Allocation failure is reported by emit.

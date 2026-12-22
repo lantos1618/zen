@@ -3,11 +3,12 @@
 {Span} = @pkg.local.syntax
 {DiagnosticCode, source_error_at, CompileError, DiagnosticSource} = @pkg.local.diagnostic
 {reused_header_length, ModuleAst} = @pkg.local.ast_module
+{ImportScope} = @pkg.local.ast_target
 {Records} = @pkg.local.storage
 {ModuleSources} = @pkg.local.signature_table
 
 ResolvedImport* = { source*: DiagnosticSource, name*: Span, node*: usize }
-CatalogLookup* = | Export: usize | DirectRecord | ImportedNominal | ImportedTrait | SelectedTrait
+CatalogLookup* = | Export: usize | DirectRecord | ImportedNominal | ImportedTrait | SelectedTrait | SelectedFunction
 
 find_header_export* = (sources: ModuleSources, spelling: Slice<u8>, name: Span, start: usize) usize {
     header = sources.header;
@@ -43,6 +44,37 @@ has_interface_catalog* = (ast: Ptr<ModuleAst>) bool {
     ast.is_interface_boundary(ast.first(0))
 }
 
+imports_standard* = (file: Ptr<ImplSource>, module: Slice<u8>) bool {
+    ast = file.ast;
+    row ::= ast.first(0);
+    while(row < ast.len(), {
+        ast.is_import_declaration(row) && ast.path_scope(ast.module(row)) == ImportScope.standard &&
+            ast.span(ast.first(ast.module(row))).matches(file.text, module) ? true
+        row = ast.next(row);
+    });
+    false
+}
+
+MetaName* = {
+    | module = "meta"
+    | emit = "emit"
+    | runtime = "emit_retained"
+}
+
+// The implicit runtime call must resolve to the selected standard library
+// template, even if a local declaration happens to use the same name.
+runtime_entry* = (sources: ModuleSources) usize {
+    file = sources.interface;
+    ast = file.ast;
+    text = MetaName.runtime;
+    node = find_catalog_declaration(sources, text, Span(begin: 0, end: text.len()), 0, CatalogLookup.SelectedFunction());
+    node == ast.len() ? node
+    marker = catalog_module_of(sources, ast.member_name(node));
+    ast.span(marker).matches(file.text, MetaName.module) &&
+        (imports_standard(sources.local, MetaName.module) || imports_standard(sources.header, MetaName.module)) ? node
+    ast.len()
+}
+
 catalog_module = (sources: ModuleSources, source: Slice<u8>, name: Span) usize {
     interface = sources.interface;
     position :: usize = 0;
@@ -55,9 +87,11 @@ catalog_module = (sources: ModuleSources, source: Slice<u8>, name: Span) usize {
 }
 
 catalog_module_of* = (sources: ModuleSources, name: Span) usize {
-    after = sources.modules.lower_bound(name.begin);
-    (after == 0) ? sources.interface.ast.len()
-    sources.modules.at(after - 1).value
+    sources.modules.preceding(name.begin, sources.interface.ast.len())
+}
+
+catalog_source_module* = (sources: ModuleSources, name: Span) bool {
+    sources.interface.ast.is_source_boundary(catalog_module_of(sources, name))
 }
 
 // A dependency's selections are indexed by its source offset. Their AST
@@ -175,11 +209,12 @@ find_catalog_declaration* = (sources: ModuleSources, spelling: Slice<u8>, name: 
 matches_catalog_declaration = (sources: ModuleSources, ast: Ptr<ModuleAst>, row: usize, name: Span, use: Span,
                                lookup: CatalogLookup) bool {
     lookup ?
-        | .Export(marker) => ast.is_declaration(row) && catalog_module_of(sources, name) == marker
+        | .Export(marker) => ast.is_declaration(row) && ast.exported(ast.name(row)) && catalog_module_of(sources, name) == marker
         | .DirectRecord => ast.is_record_declaration(row) && catalog_record_selected(sources, row, name)
-        | .SelectedTrait => ast.is_trait_declaration(row) && catalog_record_selected(sources, row, name)
-        | .ImportedTrait => ast.is_trait_declaration(row) && catalog_type_visible(sources, name, use)
-        | .ImportedNominal => (ast.is_record_declaration(row) ||
+        | .SelectedFunction => ast.is_function(ast.value(row)) && catalog_record_selected(sources, row, name)
+        | .SelectedTrait => ast.is_trait_declaration(row) && ast.initializer(row) == ast.len() && catalog_record_selected(sources, row, name)
+        | .ImportedTrait => ast.is_trait_declaration(row) && ast.initializer(row) == ast.len() && catalog_type_visible(sources, name, use)
+        | .ImportedNominal => (ast.is_record_declaration(row) || (ast.is_trait_declaration(row) && ast.is_ffi(ast.initializer(row))) ||
             ast.is_variant_declaration(row)) && catalog_type_visible(sources, name, use)
 }
 
@@ -188,7 +223,7 @@ resolve_selection = (resolved: MutPtr<Records<ResolvedImport>>, sources: ModuleS
                      scope: ImportLookup, selected: usize, marker: usize) Res<CompileError> {
     ast = caller.ast;
     ast.exported(selected) ?
-        Res.Some(source_error_at(DiagnosticCode.UnsupportedSyntax(), scope.source, ast.span(selected)))
+        Res.Some(source_error_at(DiagnosticCode.UnsupportedImportReexport(), scope.source, ast.span(selected)))
     name = ast.span(ast.name(selected));
     exported = sources.interface.ast;
     lookup = CatalogLookup.Export(marker);

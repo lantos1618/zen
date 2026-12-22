@@ -1,0 +1,7 @@
+Writer.impl(WriterTrait, {
+    write_some = (self: Writer, text: Slice<u8>, start: usize, length: usize) Res<usize> {
+        self.target ?
+            | .File(fd) => fd.write_some(text, start, length)
+            | .Network(socket) => socket.write_some(text, start, length)
+    }
+})

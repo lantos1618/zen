@@ -1,0 +1,33 @@
+{AllocatorTrait, DynVec} = @pkg.std.mem
+{FileDescriptor} = @pkg.std.os
+
+Interest* = | Read | Write | Disabled
+Event* = | Ready: usize | Timeout | Failed
+
+// One opaque word per slot. Disabled slots keep their index and ignore fd.
+Registration* = { key*: usize }
+registration*: (fd: FileDescriptor, mode: Interest) Registration
+
+// The caller owns the list and keeps active descriptors open through wait.
+// Return false without adding a slot if the descriptor or capacity is invalid.
+watch* = <A: AllocatorTrait>(interests: MutPtr<DynVec<A>>, fd: FileDescriptor, mode: Interest) bool {
+    entry = registration(fd, mode);
+    entry.key == 0xffffffffffffffff ? false
+    width = record_bytes<Registration>(entry).len();
+    list ::= interests.take_buffer();
+    size = list.len();
+    ok = size % width == 0 && size / width < 1024 &&
+        list.append_range_into(record_bytes<Registration>(entry), 0, width);
+    interests.replace(list).release();
+    ok
+}
+
+// Up to 1024 slots. Start at first modulo the list length and wrap once.
+// Timeouts fit a nonnegative i32. Zero probes immediately. Hangup and errors
+// wake the affected slot so its next operation can report EOF or failure.
+// Malformed slots, invalid handles and out-of-range timeouts fail the wait.
+wait*: (interests: Slice<u8>, timeout_ms: usize, first: usize) Event
+// Returns the maximum usize on clock failure.
+monotonic_ms*: () usize
+// Changes the underlying open file description, including its duplicates.
+nonblocking*: (fd: FileDescriptor) bool

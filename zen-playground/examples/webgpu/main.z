@@ -1,0 +1,114 @@
+{document, preview, View, resize} = @pkg.local.dom
+{Fullscreen, Device, Context, Renderer, Promise, Uniforms,
+ requestAdapter, requestDevice, prepare, pipeline, bind, draw} = @pkg.local.gpu
+{shade, Sky} = @pkg.local.shader
+{min, max} = @pkg.std.math
+{ActorTrait, Mail} = @pkg.std.actor
+
+Sequence: {} = ffi(.Object, js.import("Array"))
+Object: { values: (sky: Sky) Sequence } = ffi(js.import("Object"))
+Float32Array: { from: (values: Sequence) Uniforms } = ffi(js.import("Float32Array"))
+
+main* = () void {
+    document.getElementById("view") ? .Some(view) => mount(view)
+    preview.unavailable();
+}
+
+mount = (view: View) void {
+    canvas = document.createElement("canvas");
+    canvas.tabIndex = 0;
+    canvas.setAttribute("aria-label", "Raymarched metal trefoil over a lake. Drag or use the arrow keys to rotate.");
+    view.appendChild(canvas);
+    layout = Fullscreen(group: 0, binding: 0);
+    shader = @meta(shade).emit(Output.Wgsl, layout);
+    canvas.getContext("webgpu") ? .Some(context) => preview.start(canvas, context, shader, layout.group, layout.binding)
+    preview.unavailable();
+}
+
+Camera* = { seconds*: f32, yaw*: f32, pitch*: f32 }
+
+camera* = () Camera { Camera(seconds: 0.0, yaw: 0.22, pitch: -0.24) }
+
+orbit* = (view: Camera, dx: f32, dy: f32) Camera {
+    pitch = max(-1.55, min(1.55, view.pitch + dy));
+    Camera(seconds: view.seconds, yaw: view.yaw + dx, pitch: pitch)
+}
+
+tick* = (view: Camera, elapsed_ms: f32) Camera {
+    seconds = view.seconds + min(elapsed_ms, 100.0) * 0.001;
+    Camera(seconds: seconds, yaw: view.yaw, pitch: view.pitch)
+}
+
+frame = (width: f32, height: f32, view: Camera) Sky {
+    Sky(
+        width: width, height: height,
+        time: view.seconds,
+        waves: 0.85,
+        yaw: view.yaw, pitch: view.pitch,
+        radius: 0.285,
+        glow: 1.0,
+        low_r: 0.16, low_g: 1.0, low_b: 0.82, low_pad: 0.0,
+        high_r: 0.75, high_g: 0.34, high_b: 1.0, high_pad: 0.0
+    )
+}
+
+DisplayConfig = {
+    | address: usize = 1
+    | max_pending: usize = 2
+    | float_bytes: usize = 4
+}
+
+GpuEvent = {
+    | adapter: usize = 1
+    | device: usize = 2
+    | pipeline: usize = 3
+    | frame: usize = 4
+    | failed: usize = 5
+}
+
+// The display accepts one setup result at a time, then up to two frames in flight.
+Display* = {
+    awaiting: usize, pending: usize,
+    ready* = (self: MutPtr<Display>) bool {
+        self.awaiting == GpuEvent.frame && self.pending < DisplayConfig.max_pending
+    },
+    completion* = (self: Display, ok: bool) Mail {
+        event = ok ? | true => self.awaiting | false => GpuEvent.failed;
+        self.send(DisplayConfig.address, event)
+    },
+    expect = (self: MutPtr<Display>, event: usize, pending: usize) bool {
+        self.replace(Display(awaiting: event, pending: pending));
+        true
+    }
+}
+
+Display.impl(ActorTrait, {
+    send* = (self: Display, recipient: usize, message: usize) Mail {
+        Mail(sender: DisplayConfig.address, recipient: recipient, message: message)
+    },
+    receive* = (self: MutPtr<Display>, mail: Mail) bool {
+        mail.sender != DisplayConfig.address || mail.recipient != DisplayConfig.address ? false
+        self.awaiting == GpuEvent.failed ? false
+        mail.message == GpuEvent.failed ? self.expect(GpuEvent.failed, 0)
+        mail.message != self.awaiting ? false
+        mail.message == GpuEvent.adapter ? self.expect(GpuEvent.device, 0)
+        mail.message == GpuEvent.device ? self.expect(GpuEvent.pipeline, 0)
+        mail.message == GpuEvent.pipeline ? self.expect(GpuEvent.frame, 0)
+        self.pending != 0 && self.expect(GpuEvent.frame, self.pending - 1)
+    }
+})
+
+display* = () Display { Display(awaiting: GpuEvent.adapter, pending: 0) }
+
+uniform_size* = () usize {
+    @meta(Sky).field_count * DisplayConfig.float_bytes
+}
+
+render* = (display: MutPtr<Display>, device: Device, context: Context, renderer: Renderer,
+           width: f32, height: f32, camera: Camera) Res<Promise> {
+    !display.ready() ? Res.None()
+    sky = frame(width, height, camera);
+    uniforms = Float32Array.from(Object.values(sky));
+    display.expect(GpuEvent.frame, display.pending + 1);
+    Res.Some(draw(device, context, renderer, uniforms))
+}

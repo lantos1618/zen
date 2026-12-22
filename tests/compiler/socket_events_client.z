@@ -1,0 +1,53 @@
+{dyn_vec, system_allocator, SystemAllocator} = @pkg.std.mem
+{FileDescriptor, OwnedDescriptor} = @pkg.std.os
+{Socket, SocketProgress, AcceptError} = @pkg.std.sock
+
+borrow = (handle: i32) Socket { Socket(fd: FileDescriptor(handle: handle)) }
+transferred = (event: SocketProgress, count: usize) bool {
+    event ? | .Bytes(n) => n == count | _ => false
+}
+blocked = (event: SocketProgress) bool { event ? | .WouldBlock => true | _ => false }
+failed = (event: SocketProgress) bool { event ? | .Failed => true | _ => false }
+closed = (event: SocketProgress) bool { event ? | .Closed => true | _ => false }
+
+check_progress* = (handle: i32) bool {
+    socket = borrow(handle);
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = transferred(socket.try_read(out, 0), 0) &&
+        transferred(socket.try_read(out, 2), 2) && transferred(socket.try_read(out, 8), 1) &&
+        blocked(socket.try_read(out, 1)) && failed(borrow(-1).try_read(out, 1)) &&
+        out.len() == 3 && out.slice()[0] == 'a' && out.slice()[2] == 'c' &&
+        failed(socket.try_write("abc", 3, 1)) && failed(socket.try_write("abc", 4, 0)) &&
+        transferred(socket.try_write("abc", 3, 0), 0) &&
+        transferred(socket.try_write(out.slice(), 1, 2), 2);
+    out.release();
+    ok
+}
+
+check_backpressure* = (handle: i32) bool { blocked(borrow(handle).try_write("x", 0, 1)) }
+
+check_closed* = (handle: i32) bool {
+    socket = borrow(handle);
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = closed(socket.try_read(out, 4)) && failed(socket.try_write("x", 0, 1));
+    out.release();
+    ok
+}
+
+accept_retry = (reason: AcceptError) bool { reason ? | .Retry => true | .Failed => false }
+
+check_accept_error* = (handle: i32, retry: bool) bool {
+    borrow(handle).try_accept() ?
+        | .Ok(owner) => owner.close() && false
+        | .Err(reason) => accept_retry(reason) == retry
+}
+
+check_accept* = (handle: i32, detailed: bool) bool {
+    !detailed ? accept_client(handle)
+    borrow(handle).try_accept() ? | .Ok(owner) => owner.close() | .Err(_) => false
+}
+
+accept_client = (handle: i32) bool {
+    borrow(handle).accept() ? .Some(owner) => owner.close()
+    false
+}

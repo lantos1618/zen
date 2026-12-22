@@ -13,7 +13,7 @@ environment*: (name: Slice<u8>) Slice<u8>
 // with end_job, including on failure. Files must be direct children.
 begin_job*: () bool
 write_file*: (names: Slice<u8>, start: usize, length: usize, content: Slice<u8>) bool
-end_job*: () ()
+end_job*: () void
 
 // Append one argument, joining prefix and value without shell parsing. The
 // first argument is the executable's absolute path. Discard the list on error.
@@ -26,7 +26,13 @@ argument* = <A: AllocatorTrait>(args: MutPtr<DynVec<A>>, prefix: Slice<u8>, valu
 }
 
 run_job*: (args: Slice<u8>, seconds: u32, max_output: usize) Run
+// Pass one explicit NUL-terminated NAME=value entry. An empty slice keeps
+// the child environment empty. Invalid entries fail before starting a child.
+run_job_with_env*: (args: Slice<u8>, variable: Slice<u8>, seconds: u32, max_output: usize) Run
 
-// The view belongs to this thread until read_file, run_job or end_job.
+// The view belongs to this thread until another map, read, run or end_job.
 output_bytes*: () Slice<u8>
+// Replace output_bytes with a file's contents. Empty files succeed.
+// Failure clears the view, just like a failed read_file.
+map_input*: (name: Slice<u8>, limit: usize) bool
 read_file*: (name: Slice<u8>, limit: usize) Slice<u8>

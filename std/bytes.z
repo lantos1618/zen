@@ -73,3 +73,17 @@ contains_byte = (bytes: Slice<u8>, byte: u8) bool {
     });
     false
 }
+
+equal = (left: Slice<u8>, right: Slice<u8>) bool {
+    left.equal_range(0, left.len(), right)
+}
+
+equal_range = (bytes: Slice<u8>, start: usize, end: usize, expected: Slice<u8>) bool {
+    end < start || bytes.len() < end || end - start != expected.len() ? false
+    index :: usize = 0;
+    while(index < expected.len(), {
+        bytes[start + index] != expected[index] ? false
+        index = index + 1;
+    });
+    true
+}

@@ -1,16 +1,18 @@
 {Artifact} = @pkg.local.artifact
-{BackendTrait, EmitScope, ImportAdapter, Dependencies, reject_adapter} = @pkg.local.backend
+{packed_record, WebSymbols, web_symbols} = @pkg.local.emit_web
+{BackendTrait, EmitScope, ImportAdapter, Dependencies, reject_adapter, reserved_export} = @pkg.local.backend
+{TargetOs} = @pkg.local.build
 {CompileError} = @pkg.local.diagnostic
 {Records, records} = @pkg.local.storage
 {Layouts, Shape, type_layouts} = @pkg.local.apple_abi
 {export_name} = @pkg.local.link_name
-{Span, StringByte} = @pkg.local.syntax
+{Span} = @pkg.local.syntax
 {TypeCode, TypeId, BinaryOp} = @pkg.local.primitives
-{Decimal, ExprId, Arguments, FieldRef, Tagged, MemoryOp} = @pkg.local.operands
+{ExprId, Arguments, Assignment, FieldRef, Tagged, TaggedFamily, MemoryOp, PayloadBinding, ResultSlot} = @pkg.local.operands
 {IrValue, IrBranch, IrCallPlan, IrCallTarget, IrSelection, LoweredBody, IrFlowId, IrFlowNode, IrGuard,
- IrLoop, IrTest, IrMatch, IrMatchArm, LiteralBytes, array_bytes} = @pkg.local.ir
+ IrLoop, IrTest, IrMatch, Constants} = @pkg.local.ir
 {compiler_text_buffer, CompilerTextBuffer, choose_text} = @pkg.local.compiler_text
-{CheckedSignature, SignatureTable} = @pkg.local.signature_table
+{NativeBinding, CheckedSignature, SignatureTable} = @pkg.local.signature_table
 
 WatHelper = {
     | checked_add: usize = 1
@@ -31,6 +33,7 @@ WatHelper = {
     | signed_sub: usize = 32768
     | signed_mul: usize = 65536
     | unsigned_range: usize = 131072
+    | scratch: usize = 262144
 }
 
 // Internal helper dependencies are resolved once per module.
@@ -38,9 +41,41 @@ uses_arena = (flags: usize) bool {
     (flags & (WatHelper.alloc | WatHelper.box | WatHelper.clone | WatHelper.replace)) != 0
 }
 
+// Page zero belongs to the host and page one to the temporary allocator.
+// The module's constant pool follows both and survives calls to exports.
+WatData = {
+    | initial_pages: usize = 2
+    | page_bytes: usize = 65536
+    | max_bytes: usize = 0x100000000
+    | memory = "  (memory (export \"zen.memory\") "
+    | open = "  (data (i32.const "
+    | start = ") \""
+    | end = "\")\n"
+}
+
+data_base = () usize { WatData.initial_pages * WatData.page_bytes }
+
+write_wat_memory = (writer: CompilerTextBuffer, data: Slice<u8>) CompilerTextBuffer {
+    size = data.len();
+    WatData.max_bytes - data_base() < size ? writer.fail()
+    pages = WatData.initial_pages + (size + WatData.page_bytes - 1) / WatData.page_bytes;
+    memory = writer.append_number(WatData.memory, pages).close_paren().newline();
+    size == 0 ? memory
+    memory.append_number(WatData.open, data_base()).append_text(WatData.start)
+        .append_escaped(data, Span(begin: 0, end: size)).append_text(WatData.end)
+}
+
+// Slice ABI packs length and address into the high and low halves of i64.
+write_constant = (writer: CompilerTextBuffer, span: Span) CompilerTextBuffer {
+    length = span.end - span.begin;
+    length == 0 ? write_integer(writer, TypeCode.slice, data_base())
+    WatData.max_bytes - data_base() < span.end ? writer.fail()
+    write_integer(writer, TypeCode.slice, (length << 32) | (data_base() + span.begin))
+}
+
 write_wat_runtime = (writer: CompilerTextBuffer, flags: usize) CompilerTextBuffer {
     addressing = WatHelper.byte_read | WatHelper.view | WatHelper.store_byte | WatHelper.copy_bytes | WatHelper.record_at;
-    writer.uses(flags).append_text("  (memory (export \"zen.memory\") 2)\n")
+    writer.uses(flags)
         .append_helper(WatHelper.unsigned_range, "  (func $unsigned_range (param $n i64) (param $max i64) (result i64)\n    (if (i64.gt_u (local.get $n) (local.get $max)) (then unreachable))\n    (local.get $n))\n")
         .append_helper(WatHelper.signed_range, "  (func $signed_range (param $n i64) (param $max i64) (result i64)\n    (if (i64.gt_s (local.get $n) (local.get $max)) (then unreachable))\n    (if (i64.lt_s (local.get $n) (i64.xor (local.get $max) (i64.const -1))) (then unreachable))\n    (local.get $n))\n")
         .append_helper(WatHelper.signed_add, "  (func $signed_add (param $a i64) (param $b i64) (result i64)\n    (local $n i64)\n    (local.set $n (i64.add (local.get $a) (local.get $b)))\n    (if (i64.lt_s (i64.and (i64.xor (local.get $a) (local.get $n)) (i64.xor (local.get $b) (local.get $n))) (i64.const 0)) (then unreachable))\n    (local.get $n))\n")
@@ -54,7 +89,8 @@ write_wat_runtime = (writer: CompilerTextBuffer, flags: usize) CompilerTextBuffe
         .append_helper(WatHelper.view, "  (func $view (param $base i64) (param $len i64) (result i64)\n    (drop (call $address (local.get $base) (i64.const 0)))\n    (drop (call $address (local.get $len) (i64.const 0)))\n    (i64.or (local.get $base) (i64.shl (local.get $len) (i64.const 32))))\n")
         .append_helper(WatHelper.store_byte, "  (func $store_byte (param $base i64) (param $offset i64) (param $byte i64) (result i64)\n    (i64.store8 (call $address (local.get $base) (local.get $offset)) (local.get $byte))\n    (local.get $base))\n")
         .append_helper(WatHelper.copy_bytes, "  (func $copy_bytes (param $base i64) (param $offset i64) (param $src i64) (param $begin i64) (param $count i64) (result i64)\n    (if (i64.ne (local.get $count) (i64.const 0)) (then\n      (memory.copy (call $address (local.get $base) (local.get $offset))\n        (call $address (i64.and (local.get $src) (i64.const 4294967295)) (local.get $begin))\n        (call $address (local.get $count) (i64.const 0)))))\n    (local.get $base))\n")
-        .append_if("  ;; Page zero belongs to the host. The second page holds transient values.\n  (global $top (mut i32) (i32.const 65536))\n  (func $alloc (param $size i32) (result i64)\n    (local $base i32)\n    (local.set $base (global.get $top))\n    (if (i32.gt_u (local.get $size) (i32.sub (i32.const 131072) (local.get $base))) (then unreachable))\n    (global.set $top (i32.add (local.get $base) (local.get $size)))\n    (i64.extend_i32_u (local.get $base)))\n", uses_arena(flags))
+        .append_if("  ;; Page zero belongs to the host. The second page holds transient values.\n  (global $top (mut i32) (i32.const 65536))\n", uses_arena(flags) || (flags & WatHelper.scratch) != 0)
+        .append_if("  (func $alloc (param $size i32) (result i64)\n    (local $base i32)\n    (local.set $base (global.get $top))\n    (if (i32.gt_u (local.get $size) (i32.sub (i32.const 131072) (local.get $base))) (then unreachable))\n    (global.set $top (i32.add (local.get $base) (local.get $size)))\n    (i64.extend_i32_u (local.get $base)))\n", uses_arena(flags))
         .append_helper(WatHelper.put | WatHelper.box, "  (func $put (param $base i64) (param $offset i32) (param $value i64) (param $size i32) (result i64)\n    (local.set $offset (i32.add (i32.wrap_i64 (local.get $base)) (local.get $offset)))\n    (if (local.get $size)\n      (then (memory.copy (local.get $offset) (i32.wrap_i64 (local.get $value)) (local.get $size)))\n      (else (i64.store (local.get $offset) (local.get $value))))\n    (local.get $base))\n")
         .append_helper(WatHelper.box, "  (func $box (param $value i64) (result i64)\n    (call $put (call $alloc (i32.const 8)) (i32.const 0) (local.get $value) (i32.const 0)))\n")
         .append_helper(WatHelper.clone | WatHelper.replace, "  (func $clone (param $src i64) (param $size i32) (result i64)\n    (local $dst i64)\n    (local.set $dst (call $alloc (local.get $size)))\n    (memory.copy (i32.wrap_i64 (local.get $dst)) (i32.wrap_i64 (local.get $src)) (local.get $size))\n    (local.get $dst))\n")
@@ -67,19 +103,19 @@ binary_prefix = (writer: CompilerTextBuffer, op: BinaryOp, id: TypeId) CompilerT
     signed = id.is_signed();
     boolean = id.index == TypeCode.bool;
     op ?
-        | .Add => writer.uses(choose_flag(signed, WatHelper.signed_add, WatHelper.checked_add))
-            .append_text(choose_text(signed, "(call $signed_add", "(call $checked_add"))
-        | .Subtract => writer.uses(choose_flag(signed, WatHelper.signed_sub, WatHelper.checked_sub))
-            .append_text(choose_text(signed, WatText.signed_sub_call, "(call $checked_sub"))
-        | .Multiply => writer.uses(choose_flag(signed, WatHelper.signed_mul, WatHelper.checked_mul))
-            .append_text(choose_text(signed, "(call $signed_mul", "(call $checked_mul"))
-        | .Divide => writer.append_text(choose_text(signed, "(i64.div_s", "(i64.div_u"))
-        | .Remainder => writer.append_text(choose_text(signed, "(i64.rem_s", "(i64.rem_u"))
+        | .Add => writer.use_text(choose_flag(signed, WatHelper.signed_add, WatHelper.checked_add),
+            choose_text(signed, "(call $signed_add", "(call $checked_add"))
+        | .Subtract => writer.use_text(choose_flag(signed, WatHelper.signed_sub, WatHelper.checked_sub),
+            choose_text(signed, WatText.signed_sub_call, "(call $checked_sub"))
+        | .Multiply => writer.use_text(choose_flag(signed, WatHelper.signed_mul, WatHelper.checked_mul),
+            choose_text(signed, "(call $signed_mul", "(call $checked_mul"))
+        | .Divide => writer.append_choice(signed, "(i64.div_s", "(i64.div_u")
+        | .Remainder => writer.append_choice(signed, "(i64.rem_s", "(i64.rem_u")
         | .BitAnd => writer.append_text("(i64.and")
         | .BitOr => writer.append_text("(i64.or")
-        | .Equal => writer.append_text(choose_text(boolean, "(i32.eq", "(i64.eq"))
-        | .NotEqual => writer.append_text(choose_text(boolean, "(i32.ne", "(i64.ne"))
-        | .LessThan => writer.append_text(choose_text(signed, "(i64.lt_s", choose_text(boolean, "(i32.lt_u", "(i64.lt_u")))
+        | .Equal => writer.append_choice(boolean, "(i32.eq", "(i64.eq")
+        | .NotEqual => writer.append_choice(boolean, "(i32.ne", "(i64.ne")
+        | .LessThan => writer.append_choice(signed, "(i64.lt_s", choose_text(boolean, "(i32.lt_u", "(i64.lt_u"))
 }
 
 float_op = (op: BinaryOp) Slice<u8> {
@@ -95,9 +131,9 @@ float_op = (op: BinaryOp) Slice<u8> {
 
 wasm_memory_op = (writer: CompilerTextBuffer, op: MemoryOp) CompilerTextBuffer {
     op ?
-        | .View => writer.uses(WatHelper.view).append_text("(call $view")
-        | .StoreByte => writer.uses(WatHelper.store_byte).append_text("(call $store_byte")
-        | .Copy => writer.uses(WatHelper.copy_bytes).append_text("(call $copy_bytes")
+        | .View => writer.use_text(WatHelper.view, "(call $view")
+        | .StoreByte => writer.use_text(WatHelper.store_byte, "(call $store_byte")
+        | .Copy => writer.use_text(WatHelper.copy_bytes, "(call $copy_bytes")
 }
 
 field_load = (id: TypeId) Slice<u8> {
@@ -111,13 +147,16 @@ WatText = {
     | close = ")"
     | close_space = ") "
     | close_pair = "))"
-    | close_triple = ")))"
     | close_line = ")\n"
     | close_pair_line = "))\n"
     | operation_start = "\n    "
 
     | module_open = "(module\n"
     | import_open = "  (import \"env\" \""
+    | js_import = "  (import \"js\" \"f"
+    | js_body = "\" (func $f"
+    | js_call = "(call $f"
+    | then_name = "then"
     | imported_body = "\" (func $body"
     | body_open = "  (func $body"
     | wrapper_open = "  (func $f"
@@ -223,12 +262,14 @@ WatText = {
     | return_unit = "(return)"
     | return_value = "(return "
     | drop_value = "(drop "
+    | save_top = "(global.get $top) "
+    | restore_top = " (global.set $top)"
     | unreachable = "\n    (unreachable)"
 
-    | test_local = "\n    (if (i64.ne (local.get $l"
-    | nonzero = ") (i64.const 0))"
-    | save_optional = "(if (i64.ne (local.tee $tmp "
-    | bind_payload = ") (i64.const 0)) (then (local.set $l"
+    | present = "(i64.ne (i64.const 0) "
+    | save_address = "(local.tee $l"
+    | save_optional = "(local.tee $tmp "
+    | bind_payload = ")) (then (local.set $l"
     | load_payload = " (i64.load (i32.wrap_i64 (local.get $tmp)))) "
 
     | declare_match = "\n    (local $match"
@@ -238,33 +279,43 @@ WatText = {
     | either_tag = "(i32.or "
     | compare_tag = "(i64.eq (i64.and "
 
+    | tag_block = "(block (result i64) "
+    | save_effect = "(block (local.set $tmp "
+    | unbox = "(i64.load (i32.wrap_i64 "
     | save_operand = "(block (result i64) (local.set $tmp "
     | propagate_error = ") (if (i32.wrap_i64 (local.get $tmp)) (then (return (local.get $tmp)))) "
     | unpack_result = "(i64.shr_u (local.get $tmp) (i64.const 32)))"
-
-    | store_at_offset = " (i32.store8 offset="
-    | store_byte_value = " (i32.wrap_i64 (local.get $tmp)) (i32.const "
-    | view_literal = " (call $view (local.get $tmp) (i64.const "
 }
 
 wasm_value = (type_id: usize) bool {
     (type_id != 0 && type_id < TypeCode.first_arena_type) || type_id == TypeCode.optional_address
 }
 
-SupportedLayout = { | bits_per_field: usize = 16 | max_fields: usize = 4
+SupportedLayout = { | bits_per_field: usize = 16
                     | word_bytes: usize = 8 | arena_bytes: usize = 65536 }
-
-packed_field = (type_id: usize) bool {
-    type_id == TypeCode.bool || type_id == TypeCode.byte || type_id == TypeCode.word
-}
 
 supports_type = (signatures: Ptr<SignatureTable>, type_id: TypeId) bool {
     // All primitive and built-in optional types have a WAT representation.
     (type_id.index != 0 && type_id.index < TypeCode.first_record) ? true
     signatures.result_cases(type_id) ? .Some(cases) =>
-        record_size(signatures, cases.ok) != 0 && record_size(signatures, cases.error) != 0
+        stored_value(signatures, cases.ok) && stored_value(signatures, cases.error)
     signatures.is_record_borrow(type_id) ? record_size(signatures, signatures.record_value_type(type_id)) != 0
-    signatures.record_for(type_id) ? .Some(record) => stored_size(signatures, record) != 0
+    stored_value(signatures, type_id) || optional_object(signatures, type_id)
+}
+
+// Nullable JS references share the handle representation. Zero means None.
+optional_object = (table: Ptr<SignatureTable>, id: TypeId) bool {
+    table.record_for(table.optional_payload_type(id)) ? .Some(record) => record.native.js_object()
+    false
+}
+
+optional_handle = (table: Ptr<SignatureTable>, id: TypeId) bool {
+    id.index == TypeCode.optional_address || optional_object(table, id)
+}
+
+stored_value = (table: Ptr<SignatureTable>, id: TypeId) bool {
+    id.index == TypeCode.unit ? true
+    table.record_for(id) ? .Some(record) => stored_size(table, record) != 0
     false
 }
 
@@ -296,31 +347,18 @@ prefix_size = (table: Ptr<SignatureTable>, record: CheckedSignature, count: usiz
     size
 }
 
-// A mixed record gives each scalar one machine word. A packed child still
-// occupies one slot, and a child represented in memory is copied inline.
+// Scalars and packed (length, address) slices each occupy one i64 slot.
+// A child represented in memory is copied inline.
 field_size = (table: Ptr<SignatureTable>, id: TypeId) usize {
-    (id.index < TypeCode.slice || id.index == TypeCode.optional_address ||
-        id.index == TypeCode.owned_address) ? SupportedLayout.word_bytes
+    (id.index < TypeCode.unit || id.index == TypeCode.optional_address) ? SupportedLayout.word_bytes
     table.record_for(id) ? .Some(record) => stored_size(table, record)
+    optional_object(table, id) ? SupportedLayout.word_bytes
     0
 }
 
 stored_size = (table: Ptr<SignatureTable>, record: CheckedSignature) usize {
     packed_record(table, record) ? SupportedLayout.word_bytes
     prefix_size(table, record, record.record.count)
-}
-
-// A variant has one payload at a time. Tag-only cases have no field to check.
-packed_record = (table: Ptr<SignatureTable>, record: CheckedSignature) bool {
-    variant = record.is_variant();
-    (!variant && SupportedLayout.max_fields < record.record.count) ? false
-    index :: usize = 0;
-    while(index < record.record.count, {
-        id = table.field(record.record, index).type_id.index;
-        !(variant && id == 0) && !packed_field(id) ? false
-        index = index + 1;
-    });
-    true
 }
 
 host_result = (type_id: usize) bool {
@@ -333,15 +371,27 @@ write_type = (writer: CompilerTextBuffer, type_id: usize) CompilerTextBuffer {
     writer.append_choice(type_id == TypeCode.bool, WatText.i32_type, WatText.i64_type)
 }
 
-defined_call = (signatures: Ptr<SignatureTable>, target: IrCallTarget) bool {
-    target ? | .Function(id) => callable(signatures, signatures.at(id.index)) | .Memory(_) => true
+defined_call = (signatures: Ptr<SignatureTable>, target: IrCallTarget, web: bool) bool {
+    target ? | .Function(fn) => callable(signatures, signatures.at(fn.id.index), web) | .Memory(_) => true
 }
 
-callable = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) bool {
-    signature.body != 0 || supports_host_import(signatures, signature)
+callable = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, web: bool) bool {
+    signature.body != 0 || supports_host_import(signatures, signature, web)
 }
 
-supports_host_import = (signatures: Ptr<SignatureTable>, signature: CheckedSignature) bool {
+// An imported Zen declaration has a link name but no foreign symbol.
+zen_import = (signature: CheckedSignature) bool {
+    signature.body == 0 && signature.native.symbol.end == 0 && signature.native.exact() && signature.has_link_name()
+}
+
+tracked_import = (signature: CheckedSignature, web: bool) bool {
+    zen_import(signature) || (web && !signature.native.js_object() && (signature.native.javascript() || signature.native.math()))
+}
+
+supports_host_import = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, web: bool) bool {
+    zen_import(signature) ? wasm_value(signature.result_type.index) && supports_parameters(signatures, signature, true)
+    tracked_import(signature, web) ?
+        supports_type(signatures, signature.result_type) && supports_parameters(signatures, signature, false)
     signature.native.symbol.end != 0 && host_result(signature.result_type.index) &&
         supports_parameters(signatures, signature, true)
 }
@@ -357,12 +407,11 @@ supports_parameters = (table: Ptr<SignatureTable>, signature: CheckedSignature, 
     true
 }
 
-supports_value = (body: Ptr<LoweredBody>, id: ExprId) bool {
+supports_value = (body: Ptr<LoweredBody>, id: ExprId, web: bool) bool {
     expression = body.expr(id);
     !supports_type(body.table, expression.type_id) ? false
     expression.node ?
-        | .Select(selection) => selection.test.is_boolean()
-        | .Call(plan) => defined_call(body.table, plan.target)
+        | .Call(plan) => defined_call(body.table, plan.target, web)
         | .Replace(_) => record_size(body.table, expression.type_id) != 0
         | _ => true
 }
@@ -376,13 +425,14 @@ write_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBo
     expr = body.expr(id);
     size = needs_copy(expr) ? | true => record_size(body.table, expr.type_id) | false => 0;
     (size == 0) ? write_raw(wat, writer, body, expr)
-    value = write_raw(wat, writer.uses(WatHelper.clone).append_text(WatText.clone_call), body, expr);
+    value = write_raw(wat, writer.use_text(WatHelper.clone, WatText.clone_call), body, expr);
     size_argument(value, size)
 }
 
 write_raw = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
     writer.failed ? writer
-    !narrow_result(body.table, expr) ? write_expression(wat, writer, body, expr)
+    expr.type_id.index == TypeCode.unit && expr.is_place() ? writer
+    !narrow_result(expr) ? write_expression(wat, writer, body, expr)
     signed = expr.type_id.is_signed();
     check = writer.uses(choose_flag(signed, WatHelper.signed_range, WatHelper.unsigned_range))
         .append_choice(signed, WatText.signed_range_call, WatText.unsigned_range_call);
@@ -391,7 +441,7 @@ write_raw = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody
 
 write_expression = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
     expr.node ?
-        | .Try(attempt) => write_try(wat, writer, body, attempt.operand.value)
+        | .Try(attempt) => write_try(wat, writer, body, attempt.operand.value, expr.type_id)
         | .Replace(op) => write_replace(wat, writer, body, op.replacement.value, op.place)
         | .RecordAt(index) => record_at_value(wat, writer, body, index.slice, index.offset, expr.type_id)
         | .Branch(branch) => write_branch(wat, writer, body, branch)
@@ -407,12 +457,11 @@ write_expression = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<Lowe
         | .Binary(binary) => write_binary(wat, writer, body, binary.op, binary.left, binary.right)
         | .Widen(value) => write_widen(wat, writer, body, value)
         | .Shift(shift) => write_shift(wat, writer, body, shift.value, shift.count, expr.type_id)
-        | .SliceIndex(index) => write_operands(wat, writer.uses(WatHelper.byte_read).append_text(WatText.byte_at_call), body, index.slice, index.offset)
+        | .SliceIndex(index) => write_operands(wat, writer.use_text(WatHelper.byte_read, WatText.byte_at_call), body, index.slice, index.offset)
             .close_paren()
         | .Record(fields) => write_record_value(wat, writer, body, fields, expr.type_id)
         | .Borrow(value) => write_raw(wat, writer, body, body.expr(value))
-        | .ByteArray(span) => byte_literal(writer, body, array_bytes(span))
-        | .StaticBytes(bytes) => byte_literal(writer, body, body.string_bytes(bytes))
+        | .Constant(id) => write_constant(writer, body.constants.span(id))
         | .RecordBytes(value) => record_view(wat, writer, body, value)
         | .Field(field) => write_field(wat, writer, body, field, expr.type_id)
         | .Tagged(tagged) => write_tagged(wat, writer, body, tagged, expr.type_id.index)
@@ -427,19 +476,37 @@ write_integer = (writer: CompilerTextBuffer, type_id: usize, number: usize) Comp
 }
 
 write_tagged = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, tagged: Tagged, type_id: usize) CompilerTextBuffer {
-    (type_id == TypeCode.optional_address || type_id == TypeCode.optional_word || type_id == TypeCode.optional_usize) ?
-        write_optional(wat, writer, body, tagged.payload, type_id)
+    handle = optional_handle(body.table, TypeId(index: type_id));
+    (handle || type_id == TypeCode.optional_word || type_id == TypeCode.optional_usize) ?
+        write_optional(wat, writer, body, tagged.payload, handle)
     (tagged.payload.index == 0) ? write_integer(writer, TypeCode.usize, tagged.tag)
+    ty = body.type_of(tagged.payload);
+    ty.index == TypeCode.unit ? write_unit_tag(wat, writer, body, tagged, type_id)
+    // The result's high half holds an address. A packed record may itself
+    // use all 64 bits, so box it before shifting it into that half.
+    boxed = is_result_tag(tagged.family) && record_size(body.table, ty) == 0;
     tag = write_integer(writer.append_text(WatText.pack), TypeCode.usize, tagged.tag);
-    payload = write_widen(wat, tag.space().append_text(WatText.shift), body, tagged.payload);
-    payload.append_text(WatText.high_half).close_paren()
+    start = tag.space().append_text(WatText.shift);
+    open = boxed ? | true => start.use_text(WatHelper.box, WatText.box_call) | false => start;
+    payload = write_widen(wat, open, body, tagged.payload);
+    payload.append_if(WatText.close, boxed).append_text(WatText.high_half).close_paren()
+}
+
+is_result_tag = (family: TaggedFamily) bool { family ? | .Result => true | _ => false }
+
+// A unit expression may call a function or propagate an error. Evaluate it
+// exactly once without pushing a payload onto the WebAssembly stack.
+write_unit_tag = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, tagged: Tagged, type_id: usize) CompilerTextBuffer {
+    tag :: usize = type_id == TypeCode.optional_unit ? | true => 1 | false => tagged.tag;
+    effects = write_value(wat, writer.append_text(WatText.tag_block), body, tagged.payload);
+    write_integer(effects.space(), TypeCode.usize, tag).close_paren()
 }
 
 write_optional = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
-                  payload: ExprId, type_id: usize) CompilerTextBuffer {
+                  payload: ExprId, handle: bool) CompilerTextBuffer {
     (payload.index == 0) ? writer.append_text(WatText.zero)
-    (type_id == TypeCode.optional_address) ? write_value(wat, writer, body, payload)
-    write_value(wat, writer.uses(WatHelper.box).append_text(WatText.box_call), body, payload).close_paren()
+    handle ? write_value(wat, writer, body, payload)
+    write_value(wat, writer.use_text(WatHelper.box, WatText.box_call), body, payload).close_paren()
 }
 
 write_record = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, fields: Arguments, index: usize) CompilerTextBuffer {
@@ -454,19 +521,16 @@ write_record = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredB
 
 write_field = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef, type_id: TypeId) CompilerTextBuffer {
     id = body.table.record_value_type(field.receiver_type);
-    body.table.record_for(id) ? .Some(record) => read_field(wat, writer, body, field, type_id, record)
+    body.table.record_for(id) ? .Some(record) => {
+        packed_record(body.table, record) ? read_packed_field(wat, writer, body, field, type_id)
+        offset = prefix_size(body.table, record, field.slot);
+        (record_size(body.table, type_id) != 0) ? write_raw(wat,
+            writer.append_number(WatText.add_offset, offset).append_text(WatText.close_space), body, body.expr(field.receiver)).close_paren()
+        open = writer.append_text(slot_cast(type_id, false)).append_text(field_load(type_id)).append_unsigned(offset);
+        write_raw(wat, open.append_text(WatText.address_cast), body, body.expr(field.receiver))
+            .close_pair().append_text(slot_end(type_id))
+    }
     writer.fail()
-}
-
-read_field = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef,
-              type_id: TypeId, record: CheckedSignature) CompilerTextBuffer {
-    packed_record(body.table, record) ? read_packed_field(wat, writer, body, field, type_id)
-    offset = prefix_size(body.table, record, field.slot);
-    (record_size(body.table, type_id) != 0) ? write_raw(wat,
-        writer.append_number(WatText.add_offset, offset).append_text(WatText.close_space), body, body.expr(field.receiver)).close_paren()
-    open = writer.append_text(slot_cast(type_id, false)).append_text(field_load(type_id)).append_unsigned(offset);
-    write_raw(wat, open.append_text(WatText.address_cast), body, body.expr(field.receiver))
-        .close_pair().append_text(slot_end(type_id))
 }
 
 // All in-memory fields occupy i64 slots. Reinterpret floating bits without a numeric cast.
@@ -496,9 +560,9 @@ write_widen = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBo
     write_value(wat, writer.append_if(WatText.extend_bool, boolean), body, value).append_if(WatText.close, boolean)
 }
 
-narrow_result = (table: Ptr<SignatureTable>, expr: IrValue) bool {
+narrow_result = (expr: IrValue) bool {
     (expr.type_id.integer_limit() == 0 || expr.type_id.scalar_bits() == 64) ? false
-    expr.requires_range_check(table, expr.type_id.is_signed())
+    expr.requires_range_check(expr.type_id.is_signed())
 }
 
 append_limit = (writer: CompilerTextBuffer, id: TypeId) CompilerTextBuffer {
@@ -521,7 +585,7 @@ float_prefix = (writer: CompilerTextBuffer, id: TypeId) CompilerTextBuffer {
 write_negate = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: TypeId, value: ExprId) CompilerTextBuffer {
     start = id.is_float() ?
         | true => float_prefix(writer, id).append_text(WatText.negate)
-        | false => writer.uses(WatHelper.signed_sub).append_text(WatText.signed_sub_call)
+        | false => writer.use_text(WatHelper.signed_sub, WatText.signed_sub_call)
             .space().append_text(WatText.zero).space();
     write_value(wat, start, body, value).close_paren()
 }
@@ -545,12 +609,38 @@ write_operands = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<Lowere
     write_value(wat, first.space(), body, right)
 }
 
+// Both guards and value-producing selections evaluate the subject once.
+// Optional scalar bindings are loaded only inside the present branch.
+write_condition = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, test: IrTest) CompilerTextBuffer {
+    subject = test.subject.value;
+    test.is_boolean() ? write_value(wat, writer, body, subject).append_text(WatText.then_open)
+    present = writer.append_text(WatText.present);
+    test.binding.type_id.index == TypeCode.unit ?
+        write_value(wat, present, body, subject).close_paren().append_text(WatText.then_open)
+    name = body.local_id(test.binding.name);
+    address = optional_handle(body.table, test.subject.type_id);
+    open = address ?
+        | true => present.append_number(WatText.save_address, name).space()
+        | false => present.append_text(WatText.save_optional);
+    saved = write_value(wat, open, body, subject);
+    address ? saved.close_pair().append_text(WatText.then_open)
+    saved.append_number(WatText.bind_payload, name).append_text(WatText.load_payload)
+}
+
 write_selection = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
-    open = write_type(writer.append_text(WatText.if_result), selection.result_type.index).append_text(WatText.close_space);
-    condition = write_value(wat, open, body, selection.test.subject.value);
-    taken = write_value(wat, condition.append_text(WatText.then_open), body, selection.when_true);
-    write_value(wat, taken.close_paren().append_text(WatText.else_open), body, selection.when_false)
-        .close_pair()
+    subject = selection.test.subject.value;
+    result = selection.is_result();
+    start = result ? | true => save_match(wat, writer, body, subject) | false => writer;
+    open = selection.result_type.index == TypeCode.unit ?
+        | true => start.append_text(WatText.guard_open)
+        | false => write_type(start.append_text(WatText.if_result), selection.result_type.index).append_text(WatText.close_space);
+    condition = result ?
+        | true => write_match_binding(tag_equals(open, subject, ResultSlot.ok).append_text(WatText.then_open),
+            body, subject, selection.test.binding, true)
+        | false => write_condition(wat, open, body, selection.test);
+    other = write_value(wat, condition, body, selection.when_true).close_paren().append_text(WatText.else_open);
+    failed = result ? | true => write_match_binding(other, body, subject, selection.error, true) | false => other;
+    write_value(wat, failed, body, selection.when_false).close_pair()
 }
 
 write_branch = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, branch: IrBranch) CompilerTextBuffer {
@@ -564,7 +654,7 @@ write_branch = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredB
 }
 
 write_call = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, plan: IrCallPlan) CompilerTextBuffer {
-    output ::= call_target(writer, plan.target);
+    output ::= call_target(wat, writer, body.table, plan.target);
     index :: usize = 0;
     while(index < plan.arguments.count && !output.failed, {
         output = write_value(wat, output.space(), body, body.argument(plan.arguments, index).value);
@@ -573,19 +663,37 @@ write_call = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBod
     output.close_paren()
 }
 
-call_target = (writer: CompilerTextBuffer, target: IrCallTarget) CompilerTextBuffer {
+call_target = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, table: Ptr<SignatureTable>, target: IrCallTarget) CompilerTextBuffer {
     target ?
-        | .Function(id) => writer.append_number(WatText.body_call, id.index)
+        | .Function(fn) => call_function(wat, writer, table, fn.id.index)
         | .Memory(call) => wasm_memory_op(writer, call.op)
 }
 
-write_wat_import = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize) CompilerTextBuffer {
+// A declared namespace can include unused methods. Only calls in the emitted
+// bodies need imports, including math used by the host but not by embedded WGSL.
+call_function = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, table: Ptr<SignatureTable>, index: usize) CompilerTextBuffer {
+    web = web_target(wat.scope.build.target_os);
+    !tracked_import(table.at(index), web) ? writer.append_number(WatText.body_call, index)
+    !wat.imports.fill_to_mut(index + 1, WatImport(used: 0)) || !wat.imports.set_mut(index, WatImport(used: 1)) ? writer.fail()
+    writer.append_number(choose_text(web, WatText.js_call, WatText.body_call), index)
+}
+
+write_wat_import = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize, web: bool,
+                    imports: Ptr<Records<WatImport>>, symbols: MutPtr<WebSymbols>) CompilerTextBuffer {
     signature = signatures.at(index);
-    !supports_host_import(signatures, signature) ? writer
-    source = signatures.declaration_source(signature);
-    symbol = signature.native.symbol.quoted_content();
-    named = writer.append_text(WatText.import_open).append_span(source, symbol)
-        .append_number(WatText.imported_body, index);
+    !supports_host_import(signatures, signature, web) ? writer
+    tracked = tracked_import(signature, web);
+    tracked && (!(index < imports.len()) || imports.at(index).used == 0) ? writer
+    web && tracked ? {
+        !symbols.select(signatures, signature, index, true) ? writer.fail()
+        named = writer.append_number(WatText.js_import, index).append_number(WatText.js_body, index);
+        function_header(named, signatures, signature, false).append_text(WatText.close_pair_line)
+    }
+    start = writer.append_text(WatText.import_open);
+    symbol = tracked ?
+        | true => export_name(start, signatures, signature)
+        | false => start.append_span(signatures.declaration_source(signature), signature.native.symbol.quoted_content());
+    named = symbol.append_number(WatText.imported_body, index);
     function_header(named, signatures, signature, false).append_text(WatText.close_pair_line)
 }
 
@@ -593,12 +701,13 @@ write_wat_function = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, index: usize
     signature = body.table.at(index);
     named = writer.append_number(WatText.body_open, index);
     typed = function_header(named, body.table, signature, true).append_text(WatText.temporary);
-    locals = write_steps(wat, typed, body, body.entry(), true);
+    locals = write_steps(wat, declare_selections(typed, body), body, body.entry(), true);
     write_steps(wat, locals, body, body.entry(), false).append_text(WatText.close_line)
 }
 
 write_entry = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature,
-               index: usize, reset: bool) CompilerTextBuffer {
+               index: usize, reset: bool, symbols: MutPtr<WebSymbols>) CompilerTextBuffer {
+    !symbols.select(signatures, signature, index, false) ? writer.fail()
     named = writer.append_number(WatText.wrapper_open, index);
     entry = export_name(named.append_text(WatText.export_open), signatures, signature).append_text(WatText.export_close);
     header = function_header(entry, signatures, signature, true);
@@ -646,48 +755,74 @@ write_local_declaration = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: P
         | .Let(binding) => declare_named_local(writer, body, binding.name, binding.type_id.index)
         | .Loop(loop) => write_steps(wat, writer, body, loop.body, true)
         | .Match(matched) => declare_match_locals(writer, body, matched)
-        | .Guard(guard) => write_steps(wat, declare_guard_local(writer, body, guard), body, guard.block, true)
+        | .Guard(guard) => write_steps(wat, declare_condition(writer, body, guard.test), body, guard.block, true)
         | _ => writer
 }
 
-declare_guard_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
-    guard.test.is_boolean() ? writer
-    declare_named_local(writer, body, guard.test.binding.name, guard.test.binding.type_id.index)
+// A selection can appear anywhere in an expression, including a return
+// value or a call argument. Visit its bindings once per IR value.
+declare_selections = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>) CompilerTextBuffer {
+    output ::= writer;
+    i :: usize = 0;
+    while(i < body.expression_count() && !output.failed, {
+        output = declare_selection(output, body, ExprId(index: i + 1));
+        i = i + 1;
+    });
+    output
+}
+
+declare_selection = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    body.expr(value).node ? | .Select(selection) => declare_selection_locals(writer, body, selection) | _ => writer
+}
+
+declare_selection_locals = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
+    ok = declare_condition(writer, body, selection.test);
+    !selection.is_result() ? ok
+    saved = declare_match_local(ok, selection.test.subject.value);
+    declare_named_local(saved, body, selection.error.name, selection.error.type_id.index)
+}
+
+declare_condition = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, test: IrTest) CompilerTextBuffer {
+    test.is_boolean() ? writer
+    declare_named_local(writer, body, test.binding.name, test.binding.type_id.index)
+}
+
+declare_match_local = (writer: CompilerTextBuffer, subject: ExprId) CompilerTextBuffer {
+    write_type(writer.append_number(WatText.declare_match, subject.index), TypeCode.usize).close_paren()
 }
 
 declare_match_locals = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
-    named = writer.append_number(WatText.declare_match, matched.subject.value.index);
-    output ::= write_type(named, TypeCode.usize).close_paren();
+    output ::= declare_match_local(writer, matched.subject.value);
     index :: usize = 0;
     while(index < matched.arms.count && !output.failed, {
         binding = body.match_arm(matched.arms, index).exit.binding;
-        output = binding.name.end == 0 ?
-            | true => output
-            | false => declare_named_local(output, body, binding.name, binding.type_id.index);
+        output = declare_named_local(output, body, binding.name, binding.type_id.index);
         index = index + 1;
     });
     output
 }
 
 declare_named_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: Span, type_id: usize) CompilerTextBuffer {
+    name.end == 0 || type_id == TypeCode.unit ? writer
     named = writer.append_number(WatText.declare_local, body.local_id(name));
     write_type(named, type_id).close_paren()
 }
 
 write_flow = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrFlowNode) CompilerTextBuffer {
     node ?
-        | .Return(value) => write_outcome(wat, writer, body, value, true)
-        | .Evaluate(value) => write_outcome(wat, writer, body, value, false)
+        | .Return(value) => write_return(wat, writer, body, value)
+        | .Evaluate(value) => write_effect(wat, writer, body, value)
         | .Guard(guard) => write_guard(wat, writer, body, guard)
-        | .Let(binding) => write_assignment(wat, writer, body, body.local_id(binding.name), binding.value)
-        | .Set(binding) => write_assignment(wat, writer, body, body.local_id(binding.name), binding.value)
+        | .Let(binding) => write_assignment(wat, writer, body, binding)
+        | .Set(binding) => write_assignment(wat, writer, body, binding)
         | .Loop(loop) => write_loop(wat, writer, body, loop)
         | .Match(matched) => write_match(wat, writer, body, matched)
 }
 
-write_assignment = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: usize, value: ExprId) CompilerTextBuffer {
-    named = writer.append_number(WatText.set_binding, name);
-    write_value(wat, named.space(), body, value).close_paren()
+write_assignment = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, binding: Assignment) CompilerTextBuffer {
+    binding.type_id.index == TypeCode.unit ? write_effect(wat, writer, body, binding.value)
+    named = writer.append_number(WatText.set_binding, body.local_id(binding.name));
+    write_value(wat, named.space(), body, binding.value).close_paren()
 }
 
 write_loop = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, loop: IrLoop) CompilerTextBuffer {
@@ -695,65 +830,62 @@ write_loop = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBod
     write_steps(wat, condition.close_pair(), body, loop.body, false).append_text(WatText.loop_next)
 }
 
-write_outcome = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
-                 value: ExprId, returns: bool) CompilerTextBuffer {
-    (body.type_of(value).index == TypeCode.unit) ?
-        write_value(wat, writer, body, value).append_if(WatText.operation_start, returns).append_if(WatText.return_unit, returns)
-    prefix = choose_text(returns, WatText.return_value, WatText.drop_value);
-    write_value(wat, writer.append_text(prefix), body, value).close_paren()
+write_return = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    body.type_of(value).index == TypeCode.unit ?
+        write_value(wat, writer, body, value).append_text(WatText.operation_start).append_text(WatText.return_unit)
+    write_value(wat, writer.append_text(WatText.return_value), body, value).close_paren()
+}
+
+// A statement with no live result can release its temporary records and boxes.
+// The saved cursor stays on the Wasm stack. Propagating an error bypasses the
+// restore so its payload remains live in the caller.
+write_effect = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    expr = body.expr(value);
+    unit = expr.type_id.index == TypeCode.unit;
+    unit && expr.is_unit_reference() ? writer
+    saved = writer.use_text(WatHelper.scratch, WatText.save_top);
+    effect = write_raw(wat, saved.append_if(WatText.drop_value, !unit), body, expr);
+    effect.append_if(WatText.close, !unit).append_text(WatText.restore_top)
 }
 
 write_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
-    start = guard_prefix(wat, writer, body, guard);
+    start = write_condition(wat, writer.append_text(WatText.guard_open), body, guard.test);
     guard.block.index != 0 ? write_steps(wat, start, body, guard.block, false).close_pair()
-    write_outcome(wat, start, body, guard.result, true).close_pair()
+    write_return(wat, start, body, guard.result).close_pair()
 }
 
-guard_prefix = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
-    guard.test.kind ?
-        | .Boolean => write_value(wat, writer.append_text(WatText.guard_open), body, guard.test.subject.value)
-            .append_text(WatText.then_open)
-        | .Address => write_address_guard(wat, writer, body, guard)
-        | .Optional => write_optional_guard(wat, writer, body, guard)
-}
-
-write_address_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
-    name = body.local_id(guard.test.binding.name);
-    stored = write_assignment(wat, writer, body, name, guard.test.subject.value);
-    test = stored.append_number(WatText.test_local, name).append_text(WatText.nonzero);
-    test.append_text(WatText.then_open)
+save_match = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId) CompilerTextBuffer {
+    temp = writer.append_number(WatText.set_match, subject.index);
+    write_value(wat, temp.space(), body, subject).close_paren()
 }
 
 write_match = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
     subject = matched.subject.value;
-    temp = writer.append_number(WatText.set_match, subject.index);
-    saved = write_value(wat, temp.space(), body, subject);
-    output ::= saved.close_paren();
+    output ::= save_match(wat, writer, body, subject);
+    result = matched.is_result != 0;
     index :: usize = 0;
     while(index < matched.arms.count && !output.failed, {
         arm = body.match_arm(matched.arms, index);
-        output = write_match_arm(wat, output.append_text(WatText.operation_start), body, subject, arm, matched.is_result, index);
+        test = output.append_text(WatText.operation_start).append_text(WatText.guard_open);
+        condition = result ?
+            | true => tag_equals(test, subject, index)
+            | false => match_tags(test, body, subject, arm.tags, 0);
+        bound = write_match_binding(condition.append_text(WatText.then_open), body, subject, arm.exit.binding, result);
+        output = write_return(wat, bound, body, arm.exit.result).close_pair();
         index = index + 1;
     });
     output.append_text(WatText.unreachable)
 }
 
-write_match_arm = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, arm: IrMatchArm,
-                   result: usize, index: usize) CompilerTextBuffer {
-    condition = (result != 0) ?
-        | true => tag_equals(writer.append_text(WatText.guard_open), subject, index)
-        | false => match_tags(writer.append_text(WatText.guard_open), body, subject, arm.tags, 0);
-    bound = write_match_binding(condition.append_text(WatText.then_open), body, subject, arm);
-    write_outcome(wat, bound, body, arm.exit.result, true).close_pair()
-}
-
-write_match_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, arm: IrMatchArm) CompilerTextBuffer {
-    binding = arm.exit.binding;
-    (binding.name.end == 0) ? writer
+write_match_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprId, binding: PayloadBinding,
+                       result: bool) CompilerTextBuffer {
+    (binding.name.end == 0 || binding.type_id.index == TypeCode.unit) ? writer
     local = writer.append_number(WatText.set_binding, body.local_id(binding.name));
     boolean = binding.type_id.index == TypeCode.bool;
-    open = local.space().append_if(WatText.unpack_bool, boolean).append_text(WatText.shift_right);
-    read_match_local(open, subject).append_text(WatText.high_half).append_if(WatText.close, boolean).append_text(WatText.close_space)
+    boxed = result && record_size(body.table, binding.type_id) == 0;
+    open = local.space().append_if(WatText.unpack_bool, boolean).append_if(WatText.unbox, boxed).append_text(WatText.shift_right);
+    read_match_local(open, subject).append_text(WatText.high_half).append_if(WatText.close, boolean)
+        .append_if(WatText.close_pair, boxed).append_text(WatText.close_space)
 }
 
 read_match_local = (writer: CompilerTextBuffer, subject: ExprId) CompilerTextBuffer {
@@ -766,15 +898,14 @@ match_tags = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, subject: ExprI
     match_tags(test.space(), body, subject, tags, index + 1).close_paren()
 }
 
-supports_wat_function = (signature: CheckedSignature, body: Ptr<LoweredBody>) bool {
+supports_wat_function = (signature: CheckedSignature, body: Ptr<LoweredBody>, web: bool) bool {
     (signature.argument_type.index != 0 || signature.is_nested() || !supports_type(body.table, signature.result_type)) ? false
     !supports_parameters(body.table, signature, false) ? false
     value :: usize = 0;
     while(value < body.expression_count(), {
         value = value + 1;
-        !supports_value(body, ExprId(index: value)) ? false
+        !supports_value(body, ExprId(index: value), web) ? false
     });
-    // Sema rejects unit locals. IR verification ties every let/set to a value checked above.
     true
 }
 
@@ -787,13 +918,12 @@ write_record_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<Lo
 // Offsets follow declaration order. The nested puts still evaluate arguments in source order.
 // Wide scalar fields use an i64 store (copy size zero), nested records use memory.copy.
 WatField = { offset: usize, copy_size: usize }
-field_layout = (table: Ptr<SignatureTable>) Records<WatField> { records<WatField>(table.mem()) }
 
 write_record_fields = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
                        fields: Arguments, record: CheckedSignature) CompilerTextBuffer {
     packed_record(body.table, record) ? write_record(wat, writer, body, fields, 0)
     flat = body.table.flat_usize_count(record) != 0;
-    layout ::= field_layout(body.table);
+    layout ::= records<WatField>(body.table.mem());
     size :: usize = 0;
     output ::= writer;
     index :: usize = 0;
@@ -803,7 +933,7 @@ write_record_fields = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<L
             | false => 0;
         ok = flat || layout.push_mut(WatField(offset: size, copy_size: width));
         size = (width == 0) ? | true => size + SupportedLayout.word_bytes | false => size + width;
-        output = ok ? | true => output.uses(WatHelper.put).append_text(WatText.put_call) | false => output.fail();
+        output = ok ? | true => output.use_text(WatHelper.put, WatText.put_call) | false => output.fail();
         index = index + 1;
     });
     output = allocate(output, size);
@@ -835,7 +965,7 @@ allocate = (writer: CompilerTextBuffer, size: usize) CompilerTextBuffer {
 record_view = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
     id = body.type_of(value);
     size = flat_byte_size(body.table, id);
-    (size != 0) ? (write_value(wat, writer.uses(WatHelper.view).append_text(WatText.view_value), body, value)
+    (size != 0) ? (write_value(wat, writer.use_text(WatHelper.view, WatText.view_value), body, value)
         .append_number(WatText.i64_argument, size).close_pair())
     call = codec_call(wat, writer, id, true);
     write_raw(wat, call.space(), body, body.expr(value)).close_paren()
@@ -846,7 +976,7 @@ record_at_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<Lower
     size = flat_byte_size(body.table, id);
     start = (size == 0) ?
         | true => codec_call(wat, writer, id, false)
-        | false => writer.uses(WatHelper.record_at | WatHelper.clone).append_text(WatText.clone_record);
+        | false => writer.use_text(WatHelper.record_at | WatHelper.clone, WatText.clone_record);
     args = write_operands(wat, start, body, slice, index);
     (size == 0) ? args.close_paren()
     address = size_argument(args, size);
@@ -855,16 +985,9 @@ record_at_value = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<Lower
 
 write_replace = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
                  value: ExprId, place: ExprId) CompilerTextBuffer {
-    first = write_value(wat, writer.uses(WatHelper.replace).append_text(WatText.replace_call), body, value);
+    first = write_value(wat, writer.use_text(WatHelper.replace, WatText.replace_call), body, value);
     args = write_raw(wat, first.space(), body, body.expr(place));
     size_argument(args, record_size(body.table, body.type_of(value)))
-}
-
-write_optional_guard = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
-    prefix = writer.append_text(WatText.save_optional);
-    saved = write_value(wat, prefix, body, guard.test.subject.value);
-    local = saved.append_number(WatText.bind_payload, body.local_id(guard.test.binding.name));
-    local.append_text(WatText.load_payload)
 }
 
 tag_equals = (writer: CompilerTextBuffer, subject: ExprId, index: usize) CompilerTextBuffer {
@@ -872,79 +995,75 @@ tag_equals = (writer: CompilerTextBuffer, subject: ExprId, index: usize) Compile
     mask.append_number(WatText.i64_argument, index).close_pair()
 }
 
-write_try = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, operand: ExprId) CompilerTextBuffer {
-    saved = write_value(wat, writer.append_text(WatText.save_operand), body, operand);
-    saved.append_text(WatText.propagate_error)
-        .append_text(WatText.unpack_result)
-}
-
-literal_byte = (writer: CompilerTextBuffer, offset: usize, value: usize) CompilerTextBuffer {
-    writer.append_number(WatText.store_at_offset, offset)
-        .append_number(WatText.store_byte_value, value).close_pair()
-}
-
-byte_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, bytes: LiteralBytes) CompilerTextBuffer {
-    output ::= allocate(writer.append_text(WatText.save_operand), bytes.length).close_paren();
-    index ::= bytes.span.begin;
-    offset :: usize = 0;
-    while(index < bytes.span.end && !output.failed, {
-        byte = bytes.read(body, index);
-        (byte.width == 0) ? output.fail()
-        output = literal_byte(output, offset, byte.value);
-        index = index + byte.width;
-        offset = offset + 1;
-    });
-    output.uses(WatHelper.view).append_number(WatText.view_literal, bytes.length).append_text(WatText.close_triple)
+write_try = (wat: MutPtr<Wat>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+             operand: ExprId, ok: TypeId) CompilerTextBuffer {
+    unit = ok.index == TypeCode.unit;
+    saved = write_value(wat, writer.append_choice(unit, WatText.save_effect, WatText.save_operand), body, operand);
+    checked = saved.append_text(WatText.propagate_error);
+    unit ? checked.close_paren()
+    boxed = record_size(body.table, ok) == 0;
+    checked.append_if(WatText.unbox, boxed).append_text(WatText.unpack_result).append_if(WatText.close_pair, boxed)
 }
 
 // Each conversion is emitted once, even when many functions read the same record.
 WatConversion* = { id: TypeId, encode: usize }
-Wat* = { writer:: CompilerTextBuffer, conversions:: Records<WatConversion> }
+web_target = (os: TargetOs) bool { os ? | .Web => true | _ => false }
+WatImport* = { used: u8 }
+Wat* = { writer:: CompilerTextBuffer, conversions:: Records<WatConversion>, scope: EmitScope, imports:: Records<WatImport> }
 new_Wat* = (scope: EmitScope, table: Ptr<SignatureTable>) Wat {
-    Wat(writer: compiler_text_buffer(table.mem()), conversions: records<WatConversion>(table.mem()))
+    Wat(writer: compiler_text_buffer(table.mem()), conversions: records<WatConversion>(table.mem()),
+        scope: scope, imports: records<WatImport>(table.mem()))
 }
 
 Wat.impl(BackendTrait, {
     include_callees* = (self: Ptr<Wat>) bool { true },
     supports* = (self: Ptr<Wat>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
-        supports_wat_function(table.at(index), body)
+        supports_wat_function(table.at(index), body, web_target(self.scope.build.target_os))
     },
     emit* = (self: MutPtr<Wat>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        // A callable 'then' would make the async loader treat the exports object as a promise.
+        signature = table.at(index);
+        web_target(self.scope.build.target_os) && signature.exported != 0 && signature.method_owner.index == 0 &&
+            signature.name.matches(table.declaration_source(signature), WatText.then_name) ? reserved_export(self.scope, body, index)
         writer = self.writer.take(table.mem());
         output = write_wat_function(self, writer, index, body);
         self.writer.save(output)
     },
     finish* = (self: Wat, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
-        binding = deps.unsupported_import(table, ImportAdapter.Direct());
-        binding.end != 0 ? reject_adapter<Wat>(self, binding)
-        finish_wat_artifact(table, deps, self.writer, self.conversions).finish()
+        adapter = web_target(self.scope.build.target_os) ? | true => ImportAdapter.JavaScript() | false => ImportAdapter.Direct();
+        deps.unsupported_import(table, adapter) ? .Some(error) => reject_adapter<Wat>(self, error)
+        finish_wat_artifact(table, deps, self.writer, self.conversions, self.imports)
     },
-    release* = (self: Wat) () { self.writer.release(); self.conversions.release() }
+    release* = (self: Wat) void { self.writer.release(); self.conversions.release(); self.imports.release() }
 })
 
 finish_wat_artifact = (signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>, functions: CompilerTextBuffer,
-                       conversions: Records<WatConversion>) CompilerTextBuffer {
+                       conversions: Records<WatConversion>, imports: Records<WatImport>) Res<Artifact, CompileError> {
+    symbols ::= web_symbols(signatures, deps.scope.product);
     body = write_conversions(functions, signatures, conversions);
     conversions.release();
     prelude ::= compiler_text_buffer(signatures.mem()).append_text(WatText.module_open);
     count = deps.count(signatures);
+    web = web_target(deps.scope.build.target_os);
     slot :: usize = 0;
     while(slot < count && !prelude.failed, {
-        prelude = write_wat_import(prelude, signatures, deps.index(slot));
+        prelude = write_wat_import(prelude, signatures, deps.index(slot), web, imports, symbols);
         slot = slot + 1;
     });
+    imports.release();
     reset = uses_arena(body.requirements);
-    output ::= write_wat_runtime(prelude, body.requirements);
+    constants = deps.constants();
+    output ::= write_wat_runtime(write_wat_memory(prelude, constants.data), body.requirements);
     slot = 0;
     while(slot < count && !output.failed, {
         index = deps.index(slot);
         signature = signatures.at(index);
         output = signature.body != 0 && deps.scope.exports(signatures, index) ?
-            | true => write_entry(output, signatures, signature, index, reset)
+            | true => write_entry(output, signatures, signature, index, reset, symbols)
             | false => output;
         slot = slot + 1;
     });
-    output.append_writer(body).append_text(WatText.close_line)
+    symbols.finish(output.append_writer(body).append_text(WatText.close_line))
 }
 
 // The source operand is evaluated exactly once. Only emitted calls request a codec.
@@ -1004,7 +1123,7 @@ codec_body = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: P
 }
 
 box_packed = (writer: CompilerTextBuffer, packed: bool) CompilerTextBuffer {
-    packed ? writer.uses(WatHelper.box).append_text(WatText.source_box)
+    packed ? writer.use_text(WatHelper.box, WatText.source_box)
     writer
 }
 

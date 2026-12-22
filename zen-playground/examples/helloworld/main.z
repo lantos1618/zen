@@ -1,0 +1,5 @@
+{println} = @pkg.std.stdout
+
+main* = () void {
+    println("Hello, world!");
+}

@@ -1,6 +1,7 @@
 {TypeId, TypeCode, read_scalar_type, no_type} = @pkg.local.primitives
 {CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
 {ImplSource} = @pkg.local.impls
+{CatalogLookup, catalog_module_of, find_catalog_declaration} = @pkg.local.imports
 {FunctionId, CheckedSignature, DeclarationOrigin, ModuleSources, Parameters, SignatureBuilder,
  CheckedConstant, ConstantMembers, ConstantValue, CBinding, NativeAbi, NativeBinding, RecordFields, declaration_file,
  declaration_error, interface_record_origin} = @pkg.local.signature_table
@@ -8,12 +9,21 @@
 {Span, parse_literal, empty_span, Ascii, ascii_letter, ascii_digit} = @pkg.local.syntax
 {TypeSpelling} = @pkg.local.ast_types
 
-Spelling = {
-    | legacy_posix = "Posix"
-}
-
 RecordUnit* = {
     sources*: ModuleSources, origin*: DeclarationOrigin,
+
+    // Type names use the spelling and import scope of the declaring unit.
+    imported_nominal* = (self: Ptr<RecordUnit>, name: Span) usize {
+        find_catalog_declaration(self.sources, self.file().text, name, 0, CatalogLookup.ImportedNominal())
+    },
+
+    imported_trait* = (self: Ptr<RecordUnit>, name: Span) usize {
+        find_catalog_declaration(self.sources, self.file().text, name, 0, CatalogLookup.ImportedTrait())
+    },
+
+    issue* = (self: Ptr<RecordUnit>, code: DiagnosticCode, span: Span) CompileError {
+        declaration_error(self.origin, code, span)
+    },
 
     file* = (self: Ptr<RecordUnit>) ImplSource {
         sources = self.sources;
@@ -26,52 +36,26 @@ RecordUnit* = {
 
 empty_parameters* = () Parameters { Parameters(start: 0, count: 0) }
 
-find_ffi_binding = (source: Slice<u8>, ast: Ptr<ModuleAst>, name: Span, start: usize) usize {
-    row ::= start;
-    while(row < ast.len(), {
-        bound = ast.span(ast.callee(row));
-        ast.is_ffi(row) && name.same_name(source, bound) ? row
-        row = ast.next(row);
-    });
-    ast.len()
-}
-
-ffi_binding = (source: Slice<u8>, ast: Ptr<ModuleAst>, name: Span) Res<AstId, CompileError> {
-    row = find_ffi_binding(source, ast, name, ast.first(0));
-    (row == ast.len()) ? Res.Err(error_at(DiagnosticCode.MissingFFIBinding(), name))
-    host = ast.host(row);
-    // Older source files spell the default C adapter with an explicit .Posix.
-    adapter = ast.adapter(row);
-    c = ast.is_c_symbol(adapter) && (host == ast.len() ||
-        ast.span(host).matches(source, CBinding.callback) ||
-        ast.span(host).matches(source, Spelling.legacy_posix) || ast.span(host).matches(source, CBinding.function) ||
-        ast.span(host).matches(source, CBinding.read) || ast.span(host).matches(source, CBinding.write));
-    !(c || (host == ast.len() && ast.is_js_import(adapter))) ?
-        Res.Err(error_at(DiagnosticCode.UnsupportedFFIAdapter(), ast.span(row)))
-    duplicate = find_ffi_binding(source, ast, name, ast.next(row));
-    (duplicate != ast.len()) ? Res.Err(error_at(DiagnosticCode.DuplicateFFIBinding(), ast.span(duplicate)))
-    Res.Ok(AstId(index: row))
-}
-
-js_module_binding* = (ast: Ptr<ModuleAst>, row: usize) bool {
-    adapter = ast.adapter(row);
+// A namespace owns its binding. No module-wide name lookup is involved.
+js_namespace* = (file: ImplSource, declaration: usize) bool {
+    ast = file.ast;
+    binding = ast.initializer(declaration);
+    !ast.is_ffi(binding) ? false
+    host = ast.host(binding);
+    host != ast.len() && !ast.span(host).matches(file.text, "Object") ? false
+    adapter = ast.adapter(binding);
     ast.is_js_import(adapter) && ast.symbol(adapter) == ast.len()
 }
 
-js_namespace* = (file: ImplSource, declaration: usize) bool {
-    ast = file.ast;
-    ast.type_parameters(ast.name(declaration)) != ast.len() ? false
-    name = ast.member_name(declaration);
-    binding = find_ffi_binding(file.text, ast, name, ast.first(0));
-    binding < ast.len() && js_module_binding(ast, binding) && file.find_aggregate(name) == declaration
-}
-
-read_js_namespace* = (file: ImplSource, name: Span) Res<NativeBinding, CompileError> {
+read_js_namespace* = (unit: Ptr<RecordUnit>, declaration: usize) Res<NativeBinding, CompileError> {
+    file = unit.file();
     tree = file.ast;
-    binding = ffi_binding(file.text, tree, name).try();
-    module = tree.module(tree.adapter(binding.index));
-    !valid_native_text(file.text, tree, module, true) ? Res.Err(error_at(DiagnosticCode.InvalidFFIHeader(), tree.span(module)))
-    Res.Ok(NativeBinding(header: tree.span(module), symbol: name, abi: NativeAbi.JavaScriptMember()))
+    name = tree.member_name(declaration);
+    binding = tree.initializer(declaration);
+    module = tree.module(tree.adapter(binding));
+    !valid_native_text(file.text, tree, module, true) ? Res.Err(unit.issue(DiagnosticCode.InvalidFFIHeader(), tree.span(module)))
+    abi = tree.host(binding) == tree.len() ? | true => NativeAbi.JavaScriptMember() | false => NativeAbi.JavaScriptObject();
+    Res.Ok(NativeBinding(header: tree.span(module), symbol: name, abi: abi))
 }
 
 valid_native_text = (source: Slice<u8>, ast: Ptr<ModuleAst>, row: usize, is_header: bool) bool {
@@ -105,14 +89,14 @@ record_adapter = (source: Slice<u8>, tag: Span) NativeAbi {
 }
 
 // Native copies must never forge ownership or a borrow hidden inside a record.
-plain_field = (table: Ptr<SignatureBuilder>, ty: TypeId, remaining: usize) bool {
+plain_field = (table: MutPtr<SignatureBuilder>, ty: TypeId, remaining: usize) bool {
     ty.index < TypeCode.slice ? ty.index != TypeCode.unit
     remaining == 0 ? false
     table.find_nominal_type(ty) ? .Some(record) => plain_record(table, record, remaining - 1)
     false
 }
 
-plain_record = (table: Ptr<SignatureBuilder>, record: CheckedSignature, remaining: usize) bool {
+plain_record = (table: MutPtr<SignatureBuilder>, record: CheckedSignature, remaining: usize) bool {
     (!record.is_record() || record.generic != 0 || record.record.count == 0) ? false
     i :: usize = 0;
     while(i < record.record.count, {
@@ -123,8 +107,9 @@ plain_record = (table: Ptr<SignatureBuilder>, record: CheckedSignature, remainin
     true
 }
 
-record_shape = (table: Ptr<SignatureBuilder>, sources: ModuleSources, record: CheckedSignature, abi: NativeAbi) bool {
-    !plain_record(table, record, table.nominal_count()) ? false
+record_shape = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, record: CheckedSignature, abi: NativeAbi) bool {
+    limit = table.nominal_count();
+    !plain_record(table, record, limit) ? false
     fields = record.record;
     field = table.field_at(fields.start);
     names = sources.declaration_source(record);
@@ -143,7 +128,7 @@ record_shape = (table: Ptr<SignatureBuilder>, sources: ModuleSources, record: Ch
         | _ => false
 }
 
-read_c_record* = (table: Ptr<SignatureBuilder>, sources: ModuleSources, row: usize, name: Span, id: FunctionId) Res<NativeBinding, CompileError> {
+bind_c_record* = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, row: usize, name: Span, id: FunctionId) Res<void, CompileError> {
     tree = sources.local.ast;
     text = sources.local.text;
     record = table.at(id.index);
@@ -158,7 +143,8 @@ read_c_record* = (table: Ptr<SignatureBuilder>, sources: ModuleSources, row: usi
     !valid_native_text(text, tree, header, true) ? Res.Err(error_at(DiagnosticCode.InvalidFFIHeader(), tree.span(header)))
     !valid_native_text(text, tree, symbol, false) ? Res.Err(error_at(DiagnosticCode.InvalidFFISymbol(), tree.span(symbol)))
     binding = NativeBinding(header: tree.span(header), symbol: tree.span(symbol), abi: abi);
-    Res.Ok(binding)
+    !table.set_linkage(id.index, binding, record.exported) ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), binding.symbol))
+    Res.Ok(void)
 }
 
 import_record = (record: CheckedSignature, borrowed: bool) bool {
@@ -176,7 +162,7 @@ import_record = (record: CheckedSignature, borrowed: bool) bool {
         | _ => false
 }
 
-import_type = (self: Ptr<SignatureBuilder>, ty: TypeId, result: bool) bool {
+import_type = (self: MutPtr<SignatureBuilder>, ty: TypeId, result: bool) bool {
     ty.index < TypeCode.slice ? true
     ty.index < TypeCode.first_record ? (result && ty.index == TypeCode.unit) || (!result && ty.index == TypeCode.slice)
     value = self.receiver_value_type(ty);
@@ -185,13 +171,46 @@ import_type = (self: Ptr<SignatureBuilder>, ty: TypeId, result: bool) bool {
     false
 }
 
-js_signature* = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeId) bool {
-    parameters.count == 1 && self.parameter_at(parameters.start).type_id.index == TypeCode.slice && result.index == TypeCode.unit
+// Plain records cross into JS as dictionaries. Their fields must themselves
+// be representable, so a nested record cannot smuggle a pointer or an owner.
+js_value = (table: MutPtr<SignatureBuilder>, ty: TypeId, argument: bool) bool {
+    id = ty.index;
+    id < TypeCode.first_record ? id == TypeCode.bool || id == TypeCode.i32 || id == TypeCode.u32 || id == TypeCode.usize ||
+        ty.is_float() || id == TypeCode.slice
+    table.find_nominal_type(ty) ? .Some(record) =>
+        record.native.js_object() || (argument && record.is_record() && js_dictionary(table, record.record))
+    !argument ? {
+        optional = table.optional_payload(ty);
+        table.find_nominal_type(optional) ? .Some(payload) => payload.native.js_object()
+        false
+    }
+    false
+}
+
+js_dictionary = (table: MutPtr<SignatureBuilder>, fields: RecordFields) bool {
+    index ::= fields.start;
+    while(index < fields.start + fields.count, {
+        field = table.field_at(index);
+        field.resource != 0 || !js_value(table, field.type_id, true) ? false
+        index = index + 1;
+    });
+    true
+}
+
+js_signature* = (self: MutPtr<SignatureBuilder>, parameters: Parameters, result: TypeId) bool {
+    result.index != TypeCode.unit && !js_value(self, result, false) ? false
+    index ::= parameters.start;
+    while(index < parameters.start + parameters.count, {
+        argument = self.parameter_at(index).type_id;
+        !js_value(self, argument, true) ? false
+        index = index + 1;
+    });
+    true
 }
 
 // A by-value C scalar uses its declared ABI. Slices expand to (bytes, length).
 // Only adapters accepting another ABI in addition to the exact one need a tag.
-native_abi = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeId, javascript: bool, imported: bool,
+native_abi = (self: MutPtr<SignatureBuilder>, parameters: Parameters, result: TypeId, javascript: bool, imported: bool,
               name: Span) Res<NativeAbi, CompileError> {
     unsupported = error_at(DiagnosticCode.UnsupportedFFISignature(), name);
     count = parameters.count;
@@ -200,7 +219,9 @@ native_abi = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeI
     javascript && js_signature(self, parameters, result) ? Res.Ok(NativeAbi.JavaScript())
     javascript ? Res.Err(unsupported)
     imported ? import_abi(self, parameters, result, unsupported)
-    count == 1 && first.index == TypeCode.byte && result.index == TypeCode.usize ? Res.Ok(NativeAbi.ByteIO())
+    byte_io = count == 1 && first.index == TypeCode.byte;
+    slice_io = count == 2 && first.index == TypeCode.i32 && self.parameter_at(start + 1).type_id.index == TypeCode.slice;
+    (byte_io || slice_io) && result.index == TypeCode.usize ? Res.Ok(NativeAbi.ByteIO())
     count == 1 && first.index == TypeCode.owned_address && result.index == TypeCode.unit ? Res.Ok(NativeAbi.Release())
     allocation = result.index == TypeCode.optional_address;
     allocation && count == 2 && first.index == TypeCode.slice &&
@@ -219,52 +240,81 @@ native_abi = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeI
     Res.Ok(NativeAbi.Exact())
 }
 
-import_abi = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeId, error: CompileError) Res<NativeAbi, CompileError> {
+import_abi = (self: MutPtr<SignatureBuilder>, parameters: Parameters, result: TypeId, error: CompileError) Res<NativeAbi, CompileError> {
     !import_type(self, result, true) ? Res.Err(error)
     index ::= parameters.start;
     while(index < parameters.start + parameters.count, {
-        !import_type(self, self.parameter_at(index).type_id, false) ? Res.Err(error)
+        argument = self.parameter_at(index).type_id;
+        !import_type(self, argument, false) ? Res.Err(error)
         index = index + 1;
     });
     Res.Ok(NativeAbi.CImport())
 }
 
-union_abi = (self: Ptr<SignatureBuilder>, parameters: Parameters, result: TypeId,
+union_abi = (self: MutPtr<SignatureBuilder>, parameters: Parameters, result: TypeId,
              write: bool, name: Span) Res<NativeAbi, CompileError> {
     error = error_at(DiagnosticCode.UnsupportedFFISignature(), name);
     parameters.count != 1 ? Res.Err(error)
     argument = self.parameter_at(parameters.start).type_id;
     member = write ? | true => argument | false => result;
-    !plain_field(self, member, self.nominal_count()) ? Res.Err(error)
+    limit = self.nominal_count();
+    !plain_field(self, member, limit) ? Res.Err(error)
     union = write ? | true => result | false => argument;
-    self.find_nominal_type(union) ? .Some(record) => union_adapter(record.native, write, error)
-    Res.Err(error)
-}
-
-union_adapter = (binding: NativeBinding, write: bool, error: CompileError) Res<NativeAbi, CompileError> {
-    !binding.union_type() ? Res.Err(error)
+    valid = self.find_nominal_type(union) ? | .Some(record) => record.native.union_type() | .None => false;
+    !valid ? Res.Err(error)
     write ? Res.Ok(NativeAbi.UnionWrite())
     Res.Ok(NativeAbi.UnionRead())
 }
 
-read_native_binding* = (self: Ptr<SignatureBuilder>, sources: ModuleSources, name: Span,
-                        parameters: Parameters, result: TypeId, exported: bool) Res<NativeBinding, CompileError> {
-    source = sources.local.text;
-    ast = sources.local.ast;
-    binding = ffi_binding(source, ast, name).try();
-    adapter = ast.adapter(binding.index);
+// Without a header, use the declared scalar ABI exactly. There is no host
+// prototype with which to validate conversions, pointers or struct layouts.
+scalar_signature* = (self: MutPtr<SignatureBuilder>, args: Parameters, result: TypeId, gpu: bool) bool {
+    (gpu && (result.index != TypeCode.f32 || args.count == 0 || 2 < args.count)) ? false
+    !(result.index < TypeCode.slice || result.index == TypeCode.unit) ? false
+    i :: usize = 0;
+    while(i < args.count, {
+        ty = self.parameter_at(args.start + i).type_id;
+        (!(ty.index < TypeCode.slice) || (gpu && ty.index != TypeCode.f32)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+scalar_binding = (self: MutPtr<SignatureBuilder>, args: Parameters, result: TypeId, gpu: bool,
+                  name: Span, symbol: Span) Res<NativeBinding, CompileError> {
+    !scalar_signature(self, args, result, gpu) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
+    abi = gpu ? | true => NativeAbi.GpuIntrinsic() | false => NativeAbi.Exact();
+    Res.Ok(NativeBinding(header: empty_span(), symbol: symbol, abi: abi))
+}
+
+read_native_binding* = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, file: Ptr<ImplSource>, name: Span,
+                        binding: usize, parameters: Parameters, result: TypeId) Res<NativeBinding, CompileError> {
+    source = file.text;
+    ast = file.ast;
+    binding == ast.len() ? Res.Err(error_at(DiagnosticCode.MissingFFIBinding(), name))
+    invalid = error_at(DiagnosticCode.UnsupportedFFIAdapter(), ast.span(binding));
+    !ast.is_ffi(binding) ? Res.Err(invalid)
+    adapter = ast.adapter(binding);
     javascript = ast.is_js_import(adapter);
-    exported ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
-    host = ast.host(binding.index);
+    gpu = ast.is_gpu_intrinsic(adapter);
+    host = ast.host(binding);
+    host != ast.len() && (ast.is_interface_boundary(0) || !ast.is_c_symbol(adapter)) ? Res.Err(invalid)
+    !(javascript || gpu || ast.is_c_symbol(adapter)) ? Res.Err(invalid)
     header = javascript ? | true => ast.module(adapter) | false => ast.header(adapter);
     symbol = ast.symbol(adapter);
+    !valid_native_text(source, ast, symbol, false) ? Res.Err(error_at(DiagnosticCode.InvalidFFISymbol(), ast.span(adapter)))
+    header == ast.len() && host == ast.len() && !javascript ?
+        scalar_binding(self, parameters, result, gpu, name, ast.span(symbol))
     !valid_native_text(source, ast, header, true) ? Res.Err(error_at(DiagnosticCode.InvalidFFIHeader(), ast.span(header)))
-    !valid_native_text(source, ast, symbol, false) ? Res.Err(error_at(DiagnosticCode.InvalidFFISymbol(), ast.span(symbol)))
     host != ast.len() && ast.span(host).matches(source, CBinding.callback) ?
         callback_binding(self, sources, parameters, result, name, ast.span(header), ast.span(symbol))
     imported = host != ast.len() && ast.span(host).matches(source, CBinding.function);
     write = host != ast.len() && ast.span(host).matches(source, CBinding.write);
     member = write || (host != ast.len() && ast.span(host).matches(source, CBinding.read));
+    host != ast.len() && !(imported || member) ? {
+        abi = storage_abi(self, source, ast.span(host), parameters, result, name).try();
+        Res.Ok(NativeBinding(header: ast.span(header), symbol: ast.span(symbol), abi: abi))
+    }
     checked = member ?
         | true => union_abi(self, parameters, result, write, name)
         | false => native_abi(self, parameters, result, javascript, imported, name);
@@ -272,7 +322,32 @@ read_native_binding* = (self: Ptr<SignatureBuilder>, sources: ModuleSources, nam
     Res.Ok(NativeBinding(header: ast.span(header), symbol: ast.span(symbol), abi: abi))
 }
 
-callback_binding = (self: Ptr<SignatureBuilder>, sources: ModuleSources, parameters: Parameters, result: TypeId,
+// Native buffers use a pointer and a count. A borrowed slice keeps its bounds
+// through lowering, up to the point where the backend forms that pointer.
+storage_abi = (table: MutPtr<SignatureBuilder>, source: Slice<u8>, host: Span, args: Parameters,
+               result: TypeId, name: Span) Res<NativeAbi, CompileError> {
+    invalid = error_at(DiagnosticCode.UnsupportedFFISignature(), name);
+    load = host.matches(source, CBinding.load);
+    load || host.matches(source, CBinding.variable) ? {
+        args.count != 0 || result.index != TypeCode.i32 ? Res.Err(invalid)
+        load ? Res.Ok(NativeAbi.Load())
+        Res.Ok(NativeAbi.Value())
+    }
+    range = host.matches(source, CBinding.byte_range);
+    !range && !host.matches(source, CBinding.buffer) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFIAdapter(), host))
+    args.count != 3 + range.as_usize() || result.index != TypeCode.usize ? Res.Err(invalid)
+    fd = table.parameter_at(args.start).type_id.index;
+    (fd != TypeCode.i32 && fd != TypeCode.usize) || table.parameter_at(args.start + 2).type_id.index != TypeCode.usize ? Res.Err(invalid)
+    data = table.parameter_at(args.start + 1).type_id.index;
+    range ? {
+        data != TypeCode.slice || table.parameter_at(args.start + 3).type_id.index != TypeCode.usize ? Res.Err(invalid)
+        Res.Ok(NativeAbi.ByteRange())
+    }
+    data != TypeCode.usize ? Res.Err(invalid)
+    Res.Ok(NativeAbi.Buffer())
+}
+
+callback_binding = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, parameters: Parameters, result: TypeId,
                     name: Span, header: Span, symbol: Span) Res<NativeBinding, CompileError> {
     handle = self.find_nominal_type(result) ?
         | .Some(record) => record_shape(self, sources, record, NativeAbi.CallbackType())
@@ -287,7 +362,7 @@ callable_signature* = (name: Span, parameters: Parameters, result: TypeId, origi
                        exported: bool, owner: TypeId, argument: TypeId, body: usize, native: NativeBinding) CheckedSignature {
     CheckedSignature(name: name, parameters: parameters, exported: byte_flag(exported),
         result_type: result, origin: origin, native: native, record: RecordFields(start: 0, count: 0),
-        constants: ConstantMembers(start: 0, count: 0), generic: 0, argument_type: argument,
+        constants: ConstantMembers(start: 0, count: 0, standalone: 0), generic: 0, argument_type: argument,
         method_owner: owner, body: body)
 }
 
@@ -296,54 +371,77 @@ byte_flag* = (enabled: bool) u8 {
     0
 }
 
-collect_constant_group* = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, row: usize) Res<SignatureBuilder, CompileError> {
+collect_constants* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, row: usize) Res<void, CompileError> {
     ast = unit.file().ast;
-    (!ast.is_declaration(row) || !ast.is_constant_group(ast.value(row))) ? Res.Ok(storage)
+    (!ast.is_declaration(row) || !ast.is_constant_value(ast.value(row))) ? Res.Ok(void)
     append_member_group(storage, unit, AstId(index: row), no_type())
 }
 
-append_member_group* = (storage: SignatureBuilder, unit: Ptr<RecordUnit>, node: AstId,
-                       type_id: TypeId) Res<SignatureBuilder, CompileError> {
+private_sibling = (origin: DeclarationOrigin) bool { origin ? | .InterfaceSupport => true | _ => false }
+
+group_name_taken = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, name: Span) bool {
+    file = unit.file();
+    private_sibling(unit.origin) ? {
+        marker = catalog_module_of(unit.sources, name);
+        row ::= file.ast.next(marker);
+        while(row < file.ast.len() && !file.ast.is_interface_boundary(row), {
+            other = file.ast.member_name(row);
+            file.ast.is_declaration(row) && other.begin != name.begin && name.same_name(file.text, other) ? true
+            row = file.ast.next(row);
+        });
+        false
+    }
+    storage.lookup_signature(unit.sources, file.text, name, no_type()) ? .Some(_) => true
+    false
+}
+
+append_member_group* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: AstId,
+                       type_id: TypeId) Res<void, CompileError> {
     file = unit.file();
     tree = file.ast;
     declared = tree.name(node.index);
     valid = tree.is_assignment(tree.operator(node.index)) && tree.type_key(node.index) == tree.len() &&
         tree.type_parameters(declared) == tree.len();
-    !valid ? storage.reject(declaration_error(unit.origin, DiagnosticCode.UnsupportedSyntax(), tree.span_at(node)))
-    name = tree.span(tree.name(declared));
     variant = type_id.index != 0;
+    !valid ? {
+        code = variant ? | true => DiagnosticCode.ExpectedPlainVariant() | false => DiagnosticCode.InvalidConstantDeclaration();
+        Res.Err(unit.issue(code, tree.span_at(node)))
+    }
+    name = tree.span(tree.name(declared));
     duplicate = variant ? | true => DiagnosticCode.DuplicateRecordName() | false => DiagnosticCode.DuplicateConstantGroup();
-    error = declaration_error(unit.origin, duplicate, name);
+    error = unit.issue(duplicate, name);
     !variant && (read_scalar_type(file.text, name).index != 0 || name.matches(file.text, TypeSpelling.slice) ||
-        name.matches(file.text, TypeSpelling.result)) ? storage.reject(error)
-    storage.lookup_signature(unit.sources, file.text, name, no_type()) ? .Some(_) =>
-        storage.reject(error)
+        name.matches(file.text, TypeSpelling.result)) ? Res.Err(error)
+    group_name_taken(storage, unit, name) ? Res.Err(error)
     exported = variant && tree.exported(declared);
     start = storage.constant_count();
-    cursor ::= tree.first(tree.value(node.index));
+    body = tree.value(node.index);
+    standalone = tree.is_string(body);
+    cursor ::= standalone ? | true => body | false => tree.first(body);
     payloads ::= false;
-    builder ::= storage;
     while(cursor < tree.len(), {
-        tag = builder.constant_count() - start;
-        value = read_member(unit, tree, AstId(index: cursor), type_id, tag);
-        append_checked_constant(builder, value, unit, start) ? .Some(issue) => builder.reject(issue)
+        tag = storage.constant_count() - start;
+        value = standalone ?
+            | true => read_string_constant(unit, name, tree.span(body))
+            | false => read_member(unit, tree, AstId(index: cursor), type_id, tag);
+        storage.append_constant(value.try(), unit.origin, file.text, start).try();
         payloads = payloads || (variant && tree.payload(cursor) != tree.len());
         cursor = tree.next(cursor);
     });
-    members = ConstantMembers(start: start, count: builder.constant_count() - start);
-    field_start :: usize = variant ? | true => next_field_start(builder) | false => 0;
+    members = ConstantMembers(start: start, count: storage.constant_count() - start, standalone: byte_flag(standalone));
+    field_start :: usize = variant ? | true => next_field_start(storage) | false => 0;
     field_count :: usize = payloads ? | true => members.count | false => 0;
     entry = CheckedSignature(name: name, parameters: empty_parameters(), exported: byte_flag(exported),
         result_type: type_id, origin: unit.origin, native: no_native_binding(),
         record: RecordFields(start: field_start, count: field_count), constants: members, generic: 0,
         argument_type: no_type(), method_owner: no_type(), body: 0);
-    builder.append_checked(file.text, entry, node)
+    storage.append_checked(file.text, entry, node)
 }
 
 read_member = (unit: Ptr<RecordUnit>, tree: Ptr<ModuleAst>, node: AstId, type_id: TypeId, tag: usize) Res<CheckedConstant, CompileError> {
     (type_id.index == 0) ? read_constant(unit, tree, node)
     !tree.is_variant_case(node.index) || tree.discriminant(node.index) != tree.len() ?
-        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedVariantCase(), tree.span_at(node)))
+        Res.Err(unit.issue(DiagnosticCode.ExpectedVariantCase(), tree.span_at(node)))
     name = tree.span(tree.name(node.index));
     Res.Ok(CheckedConstant(name: name, type_id: type_id, value: ConstantValue.Integer(tag)))
 }
@@ -355,38 +453,31 @@ read_constant = (unit: Ptr<RecordUnit>, tree: Ptr<ModuleAst>, node: AstId) Res<C
     literal = tree.discriminant(node.index);
     span = tree.span(literal);
     !tree.is_constant_member(node.index) ?
-        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
+        Res.Err(unit.issue(DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
     annotation == tree.len() && tree.is_string(literal) ? read_string_constant(unit, name, span)
     type_id = read_scalar_type(file.text, tree.span(annotation));
     max_value = type_id.integer_limit();
     !tree.is_number(literal) || max_value == 0 ?
-        Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
+        Res.Err(unit.issue(DiagnosticCode.ExpectedConstantLiteral(), tree.span_at(node)))
     parse_literal(file.text, span, max_value) ? .Some(value) =>
         Res.Ok(CheckedConstant(name: name, type_id: type_id, value: ConstantValue.Integer(value)))
-    Res.Err(declaration_error(unit.origin, DiagnosticCode.ExpectedConstantLiteral(), span))
+    Res.Err(unit.issue(DiagnosticCode.InvalidNumericLiteral(), span))
 }
 
 read_string_constant = (unit: Ptr<RecordUnit>, name: Span, token: Span) Res<CheckedConstant, CompileError> {
     token.read_string_literal(unit.file().text) ? .Some(literal) =>
         Res.Ok(CheckedConstant(name: name, type_id: TypeId(index: TypeCode.slice), value: ConstantValue.Bytes(literal)))
-    Res.Err(declaration_error(unit.origin, DiagnosticCode.InvalidStringEscape(), token))
+    Res.Err(unit.issue(DiagnosticCode.InvalidStringEscape(), token))
 }
 
-append_checked_constant = (builder: MutPtr<SignatureBuilder>, value: Res<CheckedConstant, CompileError>,
-                           unit: Ptr<RecordUnit>, start: usize) Res<CompileError> {
-    value ?
-        | .Ok(member) => builder.append_constant(member, unit.origin, unit.file().text, start)
-        | .Err(error) => Res.Some(error)
-}
-
-next_field_start* = (signatures: Ptr<SignatureBuilder>) usize {
+next_field_start* = (signatures: MutPtr<SignatureBuilder>) usize {
     count = signatures.len();
     (count == 0) ? 0
     fields = signatures.at(count - 1).record;
     fields.start + fields.count
 }
 
-catalog_entry_registered* = (storage: Ptr<SignatureBuilder>, source: Slice<u8>, name: Span, argument_type: TypeId, owner: TypeId) bool {
+catalog_entry_registered* = (storage: MutPtr<SignatureBuilder>, source: Slice<u8>, name: Span, argument_type: TypeId, owner: TypeId) bool {
     index ::= storage.first_named(source, name);
     while(index < storage.len(), {
         entry = storage.at(index);

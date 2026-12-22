@@ -1,0 +1,13 @@
+{CompilerOptions, DriverSource, ModuleInput} = @pkg.local.package_host
+{OutputFile} = @pkg.local.output_file
+{JobIssue} = @pkg.local.batch_host
+{Artifact} = @pkg.local.artifact
+
+compile_one*: (plan: CompilerOptions) i32
+load_input*: (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, path: usize, mode: i32) bool
+release_input*: (input: ModuleInput) void
+ReadKind* = | Source | Deferred | AdjacentHeader | ExplicitHeader
+parse_source*: (file: usize, path: usize, output: OutputFile, source: MutPtr<DriverSource>, cache: usize, kind: ReadKind) bool
+emit_loaded*: (options: CompilerOptions, input: Ptr<ModuleInput>) bool
+report_issue*: (options: Ptr<CompilerOptions>, catalog: Ptr<DriverSource>, issue: JobIssue) bool
+write_artifact*: (fd: usize, path: usize, output: Artifact) JobIssue

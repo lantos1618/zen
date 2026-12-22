@@ -1,0 +1,336 @@
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{CompilerTextBuffer, compiler_text_buffer, choose_text} = @pkg.local.compiler_text
+{EmitProduct, WebExecutable} = @pkg.local.backend
+{TypeId, TypeCode} = @pkg.local.primitives
+{SignatureTable, CheckedSignature, NativeBinding} = @pkg.local.signature_table
+{Span, empty_span} = @pkg.local.syntax
+{export_name} = @pkg.local.link_name
+{Artifact} = @pkg.local.artifact
+
+Web = {
+    | max_packed: usize = 4
+    | entry: usize = 1
+    | adapter: usize = 2
+    | main = "main"
+    | open = "["
+    | close = "]"
+    | name = "'"
+    | end_name = "', "
+    | end = "],\n"
+    | import_id = "'f"
+    | zen_import = "', 'import'"
+    | math = "'Math', 'call', "
+    | get = "'get', "
+    | set = "'set', "
+    | call = "'call', "
+    | method = "'method', "
+    | read = "'read', "
+    | write = "'write', "
+    | packed = "['packed'"
+    | record = "['record'"
+    | shared = "['ref'"
+    | object = "'object'"
+    | optional = "'optional'"
+    | text = "'text'"
+    | unit = "'void'"
+    | raw = "'raw'"
+    | begin = "const symbols = [\n"
+    | finish = "];\n"
+}
+
+// Packed values occupy a single word, with one 16-bit lane per field.
+packed_record* = (table: Ptr<SignatureTable>, record: CheckedSignature) bool {
+    variant = record.is_variant();
+    !variant && Web.max_packed < record.record.count ? false
+    index :: usize = 0;
+    while(index < record.record.count, {
+        id = table.field(record.record, index).type_id.index;
+        !(variant && id == 0) && id != TypeCode.bool && id != TypeCode.byte && id != TypeCode.word ? false
+        index = index + 1;
+    });
+    true
+}
+
+// Record the ABI at the same decision points as the WAT declarations. Raw
+// WAT leaves this writer empty. Executables without JS only check the entry.
+WebSymbols* = {
+    writer:: CompilerTextBuffer, active: bool, executable: WebExecutable,
+
+    select* = (self: MutPtr<WebSymbols>, table: Ptr<SignatureTable>, fn: CheckedSignature, index: usize, imported: bool) bool {
+        !self.active ? true
+        entry = !imported && web_entry(table, fn);
+        output = self.writer.take(table.mem()).uses(entry.as_usize() * Web.entry);
+        symbols = self.executable.bindings ?
+            | true => web_signature(output, table, fn, index, imported, entry)
+            | false => output;
+        self.writer.save(symbols) ? .Some(_) => false
+        true
+    },
+
+    finish* = (self: WebSymbols, module: CompilerTextBuffer) Res<Artifact, CompileError> {
+        module.failed || !self.active ? { self.writer.release(); module.finish() }
+        executable = self.executable;
+        finish_module(self.writer, module, executable)
+    }
+}
+
+web_symbols* = (table: Ptr<SignatureTable>, product: EmitProduct) WebSymbols {
+    writer = compiler_text_buffer(table.mem());
+    product ?
+        | .Web(exe) => WebSymbols(writer: writer, active: true, executable: exe)
+        | _ => WebSymbols(writer: writer, active: false, executable: WebExecutable(bindings: false, descriptor: 0))
+}
+
+web_entry* = (table: Ptr<SignatureTable>, fn: CheckedSignature) bool {
+    fn.method_owner.index == 0 && fn.parameters.count == 0 &&
+        fn.name.matches(table.declaration_source(fn), Web.main)
+}
+
+web_signature = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, fn: CheckedSignature,
+                 index: usize, imported: bool, entry: bool) CompilerTextBuffer {
+    simple = entry && (fn.result_type.index < TypeCode.owned_address || fn.result_type.index == TypeCode.unit);
+    first = writer.len() == 0;
+    start = writer.uses((!simple).as_usize() * Web.adapter).append_if(Web.begin, first).append_text(Web.open);
+    key = imported ?
+        | true => start.append_number(Web.import_id, index)
+        | false => export_name(start.append_text(Web.name), table, fn);
+    typed = web_type(key.append_text(Web.end_name), table, fn.result_type);
+    output ::= typed.comma_space().append_text(Web.open);
+    i :: usize = 0;
+    while(i < fn.parameters.count && !output.failed, {
+        output = web_type(output.comma(i), table, table.parameter(fn.parameters, i).type_id);
+        i = i + 1;
+    });
+    args = output.append_text(Web.close);
+    !imported ? args.append_text(Web.end)
+    native = fn.native;
+    native.symbol.end == 0 && !native.math() ? (export_name(args.comma_space().append_text(Web.name), table, fn)
+        .append_text(Web.zen_import).append_text(Web.end))
+    source = table.declaration_source(fn);
+    host = native.math() ?
+        | true => args.comma_space().append_text(Web.math)
+        | false => args.comma_space().append_span(source, native.header).comma_space().append_text(operation(fn));
+    name = (native.math() || native.js_member()) ? | true => fn.name | false => native.symbol.quoted_content();
+    host.append_text(Web.name).append_span(source, name).append_text(Web.name).append_text(Web.end)
+}
+
+operation = (fn: CheckedSignature) Slice<u8> {
+    receiver = fn.method_owner.index != 0;
+    fn.native.js_get() ? choose_text(receiver, Web.read, Web.get)
+    fn.native.js_set() ? choose_text(receiver, Web.write, Web.set)
+    choose_text(receiver, Web.method, Web.call)
+}
+
+web_type = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+    ty.index == TypeCode.slice ? writer.append_text(Web.text)
+    ty.index == TypeCode.unit ? writer.append_text(Web.unit)
+    ty.index < TypeCode.slice ? writer.append_text(Web.name).append_text(ty.scalar_name()).append_text(Web.name)
+    table.is_optional_record(ty) ? writer.append_text(Web.optional)
+    table.record_for(table.record_value_type(ty)) ? .Some(record) => {
+        record.native.js_object() ? writer.append_text(Web.object)
+        record.is_variant() ? writer.append_text(Web.raw)
+        web_record(writer, table, record, table.is_record_borrow(ty))
+    }
+    writer.append_text(Web.raw)
+}
+
+web_record = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature, borrowed: bool) CompilerTextBuffer {
+    out ::= writer.append_text(record_kind(table, record, borrowed));
+    i :: usize = 0;
+    source = table.declaration_source(record);
+    while(i < record.record.count && !out.failed, {
+        field = table.field(record.record, i);
+        name = out.comma_space().append_text(Web.name).append_span(source, field.name).append_text(Web.end_name);
+        out = web_type(name, table, field.type_id);
+        i = i + 1;
+    });
+    out.append_text(Web.close)
+}
+
+record_kind = (table: Ptr<SignatureTable>, record: CheckedSignature, borrowed: bool) Slice<u8> {
+    borrowed ? Web.shared
+    packed_record(table, record) ? Web.packed
+    Web.record
+}
+
+finish_module = (symbols: CompilerTextBuffer, module: CompilerTextBuffer, exe: WebExecutable) Res<Artifact, CompileError> {
+    (symbols.requirements & Web.entry) == 0 ? {
+        symbols.release();
+        module.release();
+        Res.Err(error_at(DiagnosticCode.MissingWebEntry(), empty_span()))
+    }
+    exe.bindings ? {
+        simple = (symbols.requirements & Web.adapter) == 0;
+        script = symbols.append_text(Web.finish).append_text(load_wasm).append_choice(simple, scalar_loader, loader)
+            .append_text(run_main);
+        write_loader(exe.descriptor, script) ? .Some(error) => { module.release(); Res.Err(error) }
+        module.finish()
+    }
+    symbols.release();
+    module.finish()
+}
+
+write_loader = (fd: usize, writer: CompilerTextBuffer) Res<CompileError> {
+    writer.finish() ? | .Err(error) => Res.Some(error) | .Ok(file) => file.flush(fd)
+}
+
+load_wasm = """
+export async function instantiate(host = globalThis, imports = host, wasm) {
+  wasm ??= await (await fetch(new URL('./main.wasm', import.meta.url))).arrayBuffer();
+"""
+
+// A main-only scalar or text program needs no marshalling for host imports.
+scalar_loader = """
+  const { instance } = await WebAssembly.instantiate(wasm, { env: imports });
+  const type = symbols[0][1];
+  return { main() {
+    const value = instance.exports.main();
+    if (type === 'text') {
+      const data = instance.exports['zen.memory'].buffer;
+      return new Uint8Array(data, Number(value & 0xffffffffn), Number(value >> 32n)).slice();
+    }
+    if (type === 'bool') return !!value;
+    return type === 'usize' || type === 'u64' ? BigInt.asUintN(64, value) : value;
+  }};
+}
+"""
+
+// Page zero is caller scratch. Resolve handles and copy returned bytes
+// before the next export resets the arena.
+loader = """
+  const encoder = new TextEncoder(), decoder = new TextDecoder();
+  const refs = [null], js = Object.create(null), api = Object.create(null);
+  let memory, top, active = false;
+  function reserve(n) {
+    const address = top;
+    top += Math.ceil(n / 8) * 8;
+    if (top > 65536) throw RangeError('Zen host arguments exceed one page');
+    return address;
+  }
+  function size(t) {
+    if (!Array.isArray(t) || t[0] === 'packed') return 8;
+    let n = 0;
+    for (let i = 2; i < t.length; i += 2) n += size(t[i]);
+    return n;
+  }
+  function record(type, value, dictionary, store) {
+    const packed = type[0] === 'packed';
+    let offset = packed ? 0 : Number(value), word = 0n;
+    const result = {};
+    for (let i = 2; i < type.length; i += 2) {
+      const t = type[i], slot = i / 2 - 1;
+      const key = dictionary ? type[i-1] : slot;
+      const nested = Array.isArray(t) && t[0] !== 'packed';
+      if (store) {
+        const v = store[slot];
+        if (packed) word |= BigInt(put(t, v)) << BigInt(16 * slot);
+        else if (nested) record(t, offset, false, v);
+        else if (t === 'f32') memory.setFloat32(offset, v, true);
+        else if (t === 'f64') memory.setFloat64(offset, v, true);
+        else memory.setBigInt64(offset, BigInt(put(t, v)), true);
+      } else {
+        const v = packed ? (value >> BigInt(16 * slot)) & 65535n
+          : nested ? offset : t === 'f32' ? memory.getFloat32(offset, true)
+          : t === 'f64' ? memory.getFloat64(offset, true) : memory.getBigInt64(offset, true);
+        Object.defineProperty(result, key, {value: get(t, v, dictionary), enumerable: true, writable: true});
+      }
+      offset += size(t);
+    }
+    return store ? packed ? word : BigInt(value) : result;
+  }
+  function put(t, v, foreign = false) {
+    if (Array.isArray(t)) return record(t, t[0] === 'packed' ? 0 : reserve(size(t)), false, v);
+    if (t === 'void') return;
+    if (t === 'optional' && v == null) return 0n;
+    if (t === 'object' || t === 'optional') {
+      if (!v || !['object','function'].includes(typeof v)) throw TypeError('Expected JS object');
+      return BigInt(refs.push(v) - 1);
+    }
+    if (t === 'text') {
+      if (foreign && typeof v !== 'string') throw TypeError('Expected JS string');
+      const data = foreign ? encoder.encode(v) : v, at = reserve(data.length);
+      new Uint8Array(memory.buffer, at, data.length).set(data);
+      return BigInt(data.length) << 32n | BigInt(at);
+    }
+    if (t === 'bool') {
+      if (typeof v !== 'boolean') throw TypeError('Expected JS boolean');
+      return Number(v);
+    }
+    if (t === 'f32' || t === 'f64') {
+      if (typeof v !== 'number') throw TypeError('Expected JS number');
+      return v;
+    }
+    if (foreign && (t === 'u32' || t === 'i32') && typeof v !== 'number') throw TypeError('Expected JS number');
+    if (foreign && t === 'usize' && typeof v !== 'bigint') throw TypeError('Expected JS bigint');
+    const n = BigInt(v);
+    if (t !== 'raw') {
+      const bits = t.endsWith('size') ? 64 : Number(t.slice(1));
+      if (n !== (t[0] === 'u' ? BigInt.asUintN : BigInt.asIntN)(bits, n)) throw RangeError('Zen integer out of range');
+    }
+    return n;
+  }
+  function get(t, v, foreign = false) {
+    if (Array.isArray(t)) return record(t, v, foreign);
+    if (t === 'text') {
+      const bytes = new Uint8Array(memory.buffer, Number(v & 0xffffffffn), Number(v >> 32n));
+      return foreign ? decoder.decode(bytes) : bytes.slice();
+    }
+    if (t === 'object' || t === 'optional') return refs[Number(v)];
+    if (t === 'bool') return !!v;
+    if (foreign && (t === 'u32' || t === 'i32')) return Number(v);
+    if (t === 'usize' || t === 'u64') return BigInt.asUintN(64, v);
+    return v;
+  }
+  for (const [id, result, params, module, op, key] of symbols) {
+    if (!module) continue;
+    if (op === 'import') {
+      // Zen modules exchange byte slices and integers in the Zen JS ABI.
+      if (!Object.hasOwn(imports, module) || typeof imports[module] !== 'function')
+        throw TypeError('Missing Zen binding ' + module);
+      js[id] = (...args) => put(result, imports[module](...params.map((t, i) => get(t, args[i]))));
+      continue;
+    }
+    js[id] = (...args) => {
+      const values = params.map((t, i) => get(t, args[i], true));
+      const instance = op === 'method' || op === 'read' || op === 'write';
+      const self = instance ? values.shift()
+        : module === 'Math' ? Math : Object.hasOwn(host, module) ? host[module] : undefined;
+      if (!self) throw TypeError('Missing Zen module ' + module);
+      if (!instance && !Object.hasOwn(self, key) && (self.constructor === Object || !(key in self)))
+        throw TypeError('Missing Zen binding ' + key);
+      if (op === 'set' || op === 'write') { self[key] = values[0]; return; }
+      return put(result, op === 'get' || op === 'read' ? self[key] : self[key](...values), true);
+    };
+  }
+  const { instance } = await WebAssembly.instantiate(wasm, { js, env: imports });
+  memory = new DataView(instance.exports['zen.memory'].buffer);
+  for (const [name, result, params, module] of symbols) {
+    if (module) continue;
+    api[name] = (...args) => {
+      if (active) throw Error('Cannot re-enter a running Zen export');
+      active = true;
+      top = 8;
+      try {
+        const inputs = params.map((t, i) => put(t, args[i]));
+        const value = instance.exports[name](...inputs);
+        params.forEach((t, i) => {
+          if (t[0] === 'ref') Object.assign(args[i], get(t, inputs[i]));
+        });
+        return get(result, value);
+      } finally {
+        refs.length = 1;
+        active = false;
+      }
+    };
+    Object.defineProperty(api[name], 'length', { value: params.length });
+  }
+  return api;
+}
+"""
+
+run_main = """
+export default async function main(host, imports, wasm) {
+  const app = await instantiate(host, imports, wasm);
+  return app.main();
+}
+"""

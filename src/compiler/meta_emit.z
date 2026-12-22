@@ -1,0 +1,103 @@
+{CheckedExpr} = @pkg.local.sema_checked_body
+{CheckedSignature} = @pkg.local.signature_table
+{ExprId, Arguments, LocalRef} = @pkg.local.operands
+{TypeCode} = @pkg.local.primitives
+{Artifact} = @pkg.local.artifact
+{EmitProduct, Fullscreen} = @pkg.local.backend
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{artifact_output, render} = @pkg.local.registry
+{retained_program} = @pkg.local.retained
+{incompatible_target} = @pkg.local.compiler
+
+Option = {
+    | backend_ir = "BackendIr"
+    | wgsl = "Wgsl"
+    | fullscreen = "Fullscreen"
+    | group = "group"
+    | binding = "binding"
+}
+
+// Only immutable values can configure a compile-time build. Local aliases
+// refer to earlier expressions, so following an initializer always terminates.
+initializer = (body: MutPtr<BodyData>, id: ExprId) CheckedExpr {
+    expr = body.at_mut(id);
+    expr.node ?
+        | .Local(local) => local_initializer(body, expr, local)
+        | _ => expr
+}
+
+local_initializer = (body: MutPtr<BodyData>, expr: CheckedExpr, local: LocalRef) CheckedExpr {
+    (local.writable != 0 || local.initializer.index == 0) ? expr
+    initializer(body, local.initializer)
+}
+
+option_value = (body: MutPtr<BodyData>, args: Arguments, slot: usize) Res<usize> {
+    index :: usize = body.argument_mut(args, 0).slot == slot ? | true => 0 | false => 1;
+    id = body.argument_mut(args, index).value;
+    expr = initializer(body, id);
+    expr.node ? | .Integer(value) => Res.Some(value) | _ => Res.None()
+}
+
+fullscreen_options = (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, record: CheckedSignature,
+                      expr: CheckedExpr) Res<EmitProduct, CompileError> {
+    names = table.declaration_source(record);
+    error = error_at(DiagnosticCode.InvalidEmitOptions(), expr.span);
+    !record.is_record() || record.record.count != 2 || !record.name.matches(names, Option.fullscreen) ? Res.Err(error)
+    group = table.field(record.record, 0);
+    binding = table.field(record.record, 1);
+    (!group.name.matches(names, Option.group) || !binding.name.matches(names, Option.binding) ||
+        group.type_id.index != TypeCode.usize || binding.type_id.index != TypeCode.usize) ? Res.Err(error)
+    expr.node ?
+        | .Record(args) => read_layout(body, args, error)
+        | _ => Res.Err(error)
+}
+
+read_layout = (body: MutPtr<BodyData>, args: Arguments, error: CompileError) Res<EmitProduct, CompileError> {
+    option_value(body, args, 0) ? .Some(group_id) => {
+        option_value(body, args, 1) ? .Some(binding_id) =>
+            Res.Ok(EmitProduct.Fullscreen(Fullscreen(group: group_id, binding: binding_id)))
+        Res.Err(error)
+    }
+    Res.Err(error)
+}
+
+shader_stage = (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, wgsl: bool, id: ExprId) Res<EmitProduct, CompileError> {
+    id.index == 0 ? Res.Ok(EmitProduct.Library())
+    expr = initializer(body, id);
+    wgsl ? {
+        table.record_for(expr.type_id) ? .Some(record) => fullscreen_options(body, table, record, expr)
+        Res.Err(error_at(DiagnosticCode.InvalidEmitOptions(), expr.span))
+    }
+    Res.Err(error_at(DiagnosticCode.InvalidEmitOptions(), expr.span))
+}
+
+emit_artifact = (body: MutPtr<BodyData>, signatures: Ptr<SignatureTable>, span: Span, index: usize,
+                 request: ArtifactRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
+    outer.embedded() ? Res.Some(error_at(DiagnosticCode.NestedEmission(), outer.request))
+    choice = request.output.end == 0 ?
+        | true => artifact_output(Option.backend_ir, Span(begin: 0, end: Option.backend_ir.len()))
+        | false => artifact_output(source, request.output);
+    !choice.known ? Res.Some(error_at(DiagnosticCode.UnknownEmitOutput(), request.output))
+    incompatible_target(choice.output, outer.build.target_os) ? Res.Some(error_at(DiagnosticCode.IncompatibleTarget(), span))
+    request.runtime != 0 ? {
+        scope = EmitScope(request: span, root: request.function, build: outer.build, product: EmitProduct.Library());
+        save_output(body, index, retained_program(signatures, scope, source, request.output))
+    }
+    shader_stage(body, signatures, request.output.matches(source, Option.wgsl), request.options) ?
+        | .Ok(stage) => save_output(body, index, render(choice.output, signatures,
+            EmitScope(request: span, root: request.function, build: outer.build, product: stage)))
+        | .Err(error) => Res.Some(error)
+}
+
+save_output = (body: MutPtr<BodyData>, index: usize, output: Res<Artifact, CompileError>) Res<CompileError> {
+    output ?
+        | .Ok(artifact) => save_artifact(body, index, artifact)
+        | .Err(error) => Res.Some(error)
+}
+
+save_artifact = (body: MutPtr<BodyData>, index: usize, output: Artifact) Res<CompileError> {
+    bytes = output.into_bytes();
+    result = body.install_artifact(index, bytes.slice());
+    bytes.release();
+    result
+}

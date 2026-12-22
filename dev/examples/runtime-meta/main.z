@@ -1,0 +1,16 @@
+{system_allocator} = @pkg.std.mem
+{emit_retained} = @pkg.std.meta
+{println} = @pkg.std.stdout
+
+add = (x: usize, y: usize) usize { x + y }
+
+main* = () u8 {
+    info = @meta(add);
+    info.emit(Output.Js, system_allocator()) ? .Some(module) => {
+        printed = println(module.slice());
+        module.release();
+        printed ? 0
+        1
+    }
+    2
+}

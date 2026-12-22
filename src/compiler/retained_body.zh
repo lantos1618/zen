@@ -1,0 +1,8 @@
+{LoweredBody, IndexedBody, ConstantPool} = @pkg.local.ir
+{SignatureTable} = @pkg.local.signature_table
+{IrWriter} = @pkg.local.ir_wire
+{Spellings} = @pkg.local.ir_spellings
+
+body_spellings*: (pool: MutPtr<Spellings>, body: Ptr<LoweredBody>) bool
+write_body*: (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, first: usize) bool
+read_body*: (table: Ptr<SignatureTable>, index: usize, offset: usize, pool: MutPtr<ConstantPool>) Res<IndexedBody>

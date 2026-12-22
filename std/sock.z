@@ -1,8 +1,11 @@
-{SocketConstants, sock_constants} = @pkg.std.sock_native
-{close_fd} = @pkg.std.os
+{SocketConstants, SocketAttempt, SocketAccept, sock_constants, sock_receive, sock_send, sock_accept} = @pkg.std.sock_native
+{write_range_all} = @pkg.std.io
+{parse_decimal} = @pkg.std.ascii
 
 SocketLimits = {
     | last_port: usize = 65535
+    | port_digits: usize = 5
+    | max_port_number: usize = 99999
     | timeout_seconds: i32 = 6
     | default_protocol: i32 = 0
     | drain_wait_ms: i32 = 1
@@ -10,36 +13,54 @@ SocketLimits = {
     | chunk: usize = 8192
 }
 
-socket: (family: i32, kind: i32, protocol: i32) i32
-listen: (fd: i32, backlog: i32) i32
-shutdown_fd: (fd: i32, how: i32) i32
-ffi.bind(socket, c.symbol("sys/socket.h", "socket"))
-ffi.bind(listen, c.symbol("sys/socket.h", "listen"))
-ffi.bind(shutdown_fd, c.symbol("sys/socket.h", "shutdown"))
+port_digits = (text: Slice<u8>, limit: usize) Res<usize> {
+    SocketLimits.port_digits < text.len() ? Res.None()
+    text.parse_decimal(0, text.len(), limit)
+}
 
-release_receive: () ()
-close_on_exec: (fd: i32) bool
-bind_loopback: (fd: i32, port: usize) bool
-bound_port: (fd: i32) usize
-accept_client: (fd: i32) i32
-set_timeout: (fd: i32, seconds: i32) bool
-readable: (fd: i32, timeout_ms: i32) bool
-send_range: (fd: i32, text: Slice<u8>, start: usize, length: usize) usize
-ffi.bind(release_receive, c.symbol("sock.h", "sock_release_receive"))
-ffi.bind(close_on_exec, c.symbol("sock.h", "sock_close_on_exec"))
-ffi.bind(bind_loopback, c.symbol("sock.h", "sock_bind_loopback"))
-ffi.bind(bound_port, c.symbol("sock.h", "sock_bound_port"))
-ffi.bind(accept_client, c.symbol("sock.h", "sock_accept"))
-ffi.bind(set_timeout, c.symbol("sock.h", "sock_timeout"))
-ffi.bind(readable, c.symbol("sock.h", "sock_readable"))
-ffi.bind(send_range, c.symbol("sock.h", "sock_send_range"))
+parse_port_number = (text: Slice<u8>) Res<usize> { port_digits(text, SocketLimits.max_port_number) }
+parse_port = (text: Slice<u8>) Res<usize> { port_digits(text, SocketLimits.last_port) }
 
-release_receive_unchecked = () () { release_receive() }
+socket: (family: i32, kind: i32, protocol: i32) i32 = ffi(c.symbol("sys/socket.h", "socket"))
+listen: (fd: i32, backlog: i32) i32 = ffi(c.symbol("sys/socket.h", "listen"))
+shutdown_fd: (fd: i32, how: i32) i32 = ffi(c.symbol("sys/socket.h", "shutdown"))
 
-adopt = (fd: i32) Socket {
-    (fd < 0 || close_on_exec(fd)) ? Socket(fd: fd)
-    close_fd(fd);
-    Socket(fd: -1)
+release_receive: () void = ffi(c.symbol("sock.h", "sock_release_receive"))
+close_on_exec: (fd: i32) bool = ffi(c.symbol("sock.h", "sock_close_on_exec"))
+bind_loopback: (fd: i32, port: usize) bool = ffi(c.symbol("sock.h", "sock_bind_loopback"))
+bound_port: (fd: i32) usize = ffi(c.symbol("sock.h", "sock_bound_port"))
+set_timeout: (fd: i32, seconds: i32) bool = ffi(c.symbol("sock.h", "sock_timeout"))
+readable: (fd: i32, timeout_ms: i32) bool = ffi(c.symbol("sock.h", "sock_readable"))
+
+progress = (attempt: SocketAttempt) SocketProgress {
+    attempt.blocked ? SocketProgress.WouldBlock()
+    attempt.failed ? SocketProgress.Failed()
+    attempt.count == 0 ? SocketProgress.Closed()
+    SocketProgress.Bytes(attempt.count)
+}
+
+receive_unchecked = (fd: FileDescriptor, limit: usize, wait: bool) usize {
+    sock_receive(fd.handle, limit, wait).count
+}
+
+try_receive_unchecked = (fd: FileDescriptor, limit: usize) SocketProgress {
+    progress(sock_receive(fd.handle, limit, false))
+}
+
+send = (fd: FileDescriptor, text: Slice<u8>, start: usize, length: usize, wait: bool) SocketProgress {
+    length == 0 && !(text.len() < start) ? SocketProgress.Bytes(0)
+    progress(sock_send(fd.handle, text, start, length, wait))
+}
+
+release_receive_unchecked = () void { release_receive() }
+
+invalid_socket = () Socket { Socket(fd: FileDescriptor(handle: -1)) }
+
+adopt = (handle: i32) Socket {
+    fd = FileDescriptor(handle: handle);
+    (!fd.valid() || close_on_exec(handle)) ? Socket(fd: fd)
+    fd.close();
+    invalid_socket()
 }
 
 domain = (constants: SocketConstants, family: AddressFamily) i32 {
@@ -58,57 +79,77 @@ open_socket = (family: AddressFamily, kind: SocketKind) Socket {
 }
 
 listen_local = (port: usize, backlog: i32) Socket {
-    SocketLimits.last_port < port ? Socket(fd: -1)
+    SocketLimits.last_port < port ? invalid_socket()
     listener = open_socket(AddressFamily.IPv4(), SocketKind.Stream());
-    listener.fd < 0 ? listener
-    bind_loopback(listener.fd, port) && listen(listener.fd, backlog) == 0 ? listener
+    !listener.fd.valid() ? listener
+    bind_loopback(listener.fd.handle, port) && listen(listener.fd.handle, backlog) == 0 ? listener
     listener.close();
-    Socket(fd: -1)
+    invalid_socket()
 }
 
+Socket.impl(ReaderTrait, {
+    read_into = (self: Socket, storage: Allocation) Res<ReadChunk, Allocation> {
+        self.fd.read_into(storage)
+    }
+})
+
+Socket.impl(WriterTrait, {
+    write_some = (self: Socket, text: Slice<u8>, start: usize, length: usize) Res<usize> {
+        send(self.fd, text, start, length, true) ?
+            | .Bytes(count) => Res.Some(count)
+            | _ => Res.None()
+    }
+})
+
 Socket.impl(SocketTrait, {
-    port = (self: Socket) usize { bound_port(self.fd) },
-    accept = (self: Socket) Socket {
-        client = adopt(accept_client(self.fd));
-        (client.fd < 0 || set_timeout(client.fd, SocketLimits.timeout_seconds)) ? client
+    port = (self: Socket) usize { bound_port(self.fd.handle) },
+    accept = (self: Socket) Res<OwnedDescriptor> {
+        self.try_accept() ? | .Ok(owner) => Res.Some(owner) | .Err(_) => Res.None()
+    },
+
+    try_accept = (self: Socket) Res<OwnedDescriptor, AcceptError> {
+        accepted = sock_accept(self.fd.handle);
+        accepted.retry ? Res.Err(AcceptError.Retry())
+        client = adopt(accepted.handle);
+        !client.fd.valid() ? Res.Err(AcceptError.Failed())
+        set_timeout(client.fd.handle, SocketLimits.timeout_seconds) ?
+            Res.Ok(adopt_descriptor_unchecked(client.fd))
         client.close();
-        Socket(fd: -1)
+        Res.Err(AcceptError.Failed())
     },
 
     write = (self: Socket, text: Slice<u8>) bool { self.write_range(text, 0, text.len()) },
     write_range = (self: Socket, text: Slice<u8>, start: usize, length: usize) bool {
-        (text.len() < start || text.len() - start < length) ? false
-        sent :: usize = 0;
-        while(sent < length, {
-            count = send_range(self.fd, text, start + sent, length - sent);
-            count == 0 ? false
-            sent = sent + count;
-        });
-        true
+        self.write_range_all(text, start, length) ?
+            | .Ok(_) => true
+            | .Err(_) => false
+    },
+
+    try_write = (self: Socket, text: Slice<u8>, start: usize, length: usize) SocketProgress {
+        send(self.fd, text, start, length, false)
     },
 
     shutdown = (self: Socket, mode: Shutdown) bool {
-        shutdown_fd(self.fd, direction(sock_constants(), mode)) == 0
+        shutdown_fd(self.fd.handle, direction(sock_constants(), mode)) == 0
     },
 
     // Send FIN first. A peer may still be sending a rejected request.
-    finish = (self: Socket) () {
+    finish = (self: Socket) void {
         !self.shutdown(Shutdown.Write()) ? self.close()
         drain(self.fd);
         self.close()
     },
 
-    close = (self: Socket) () { close_fd(self.fd); () }
+    close = (self: Socket) void { self.fd.close(); }
 })
 
-drain = (fd: i32) () {
+drain = (fd: FileDescriptor) void {
     // Allow bytes in flight to arrive. Bound the number of waits even if the
     // peer keeps sending one byte at a time.
     reads :: usize = 0;
-    while(reads < SocketLimits.drain_reads && readable(fd, SocketLimits.drain_wait_ms), {
-        sock_receive(fd, SocketLimits.chunk, false).len() == 0 ? ()
+    while(reads < SocketLimits.drain_reads && readable(fd.handle, SocketLimits.drain_wait_ms), {
+        receive_unchecked(fd, SocketLimits.chunk, false) == 0 ? void
         release_receive();
         reads = reads + 1;
     });
-    ()
 }

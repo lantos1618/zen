@@ -1,7 +1,8 @@
 {HttpStatus, HttpField, HttpRequest, HttpParse, parse_http} = @pkg.std.http
 
 stop = (status: usize) Head {
-    Head(status: status, post: false, path_begin: 0, path_end: 0, body: 0, length: 0)
+    Head(status: status, post: false, path_begin: 0, path_end: 0,
+         auth_begin: 0, auth_end: 0, has_origin: false, body: 0, length: 0)
 }
 
 path_is = (head: Head, bytes: Slice<u8>, path: Slice<u8>) bool {
@@ -34,8 +35,12 @@ check = (bytes: Slice<u8>, port: usize, request: HttpRequest) Head {
     !local(bytes, request.host, request.origin, port) ? stop(HttpStatus.forbidden)
     post && !request.content_type.media_is(bytes, "application/json") ? stop(HttpStatus.unsupported_media_type)
     (post && !request.has_length) || (!post && request.length != 0) ? stop(HttpStatus.bad_request)
-    HttpLimit.body < request.length ? stop(HttpStatus.payload_too_large)
+    limit = post && request.path.equals(bytes, HttpLimit.morph_path) ?
+        | true => HttpLimit.model
+        | false => HttpLimit.body;
+    limit < request.length ? stop(HttpStatus.payload_too_large)
     Head(status: HttpStatus.ok, post: post, path_begin: request.path.begin, path_end: request.path.end,
+         auth_begin: request.authorization.begin, auth_end: request.authorization.end, has_origin: request.origin.begin != 0,
          body: request.body, length: request.length)
 }
 

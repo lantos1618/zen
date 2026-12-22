@@ -1,7 +1,8 @@
 {Module, target} = @pkg.builtin
 {take_address, empty_allocation, allocation_unchecked} = @pkg.std.mem
 {into_word_unchecked, from_word_unchecked} = @pkg.std.atomic_words
-{read, write, close} = provider()
+{write_range_all} = @pkg.std.io
+{read, write_range, close} = provider()
 
 provider = () Module {
     target.os ?
@@ -9,11 +10,44 @@ provider = () Module {
         | _ => @pkg.std.os_posix
 }
 
-read_into = (fd: i32, storage: Allocation) Res<ReadChunk, Allocation> {
-    size = storage.capacity();
-    take_address(storage) ? .Some(address) => read_at(fd, into_word_unchecked(address), size)
-    Res.Ok(ReadChunk(address: Res.None(), capacity: 0, count: 0))
+adopt_descriptor_unchecked = (fd: FileDescriptor) OwnedDescriptor { OwnedDescriptor(handle: fd.handle) }
+vacant_descriptor = () OwnedDescriptor { OwnedDescriptor(handle: -1) }
+
+OwnedDescriptor.impl(DescriptorOwnerTrait, {
+    view_unchecked = (self: Ptr<OwnedDescriptor>) FileDescriptor { FileDescriptor(handle: self.handle) },
+    detach_unchecked = (self: OwnedDescriptor) FileDescriptor { FileDescriptor(handle: self.handle) },
+    close = (self: OwnedDescriptor) bool {
+        fd = self.handle;
+        !(fd < 0) && close(fd)
+    }
+})
+
+standard_descriptor = (stream: StandardDescriptor) FileDescriptor {
+    stream ?
+        | .Stdin => FileDescriptor(handle: 0)
+        | .Stdout => FileDescriptor(handle: 1)
+        | .Stderr => FileDescriptor(handle: 2)
 }
+
+FileDescriptor.impl(DescriptorTrait, {
+    valid = (self: FileDescriptor) bool { !(self.handle < 0) },
+    // A failed close can already have freed the descriptor. Never retry it.
+    close = (self: FileDescriptor) bool { close(self.handle) }
+})
+
+FileDescriptor.impl(ReaderTrait, {
+    read_into = (self: FileDescriptor, storage: Allocation) Res<ReadChunk, Allocation> {
+        size = storage.capacity();
+        take_address(storage) ? .Some(address) => read_at(self.handle, into_word_unchecked(address), size)
+        Res.Ok(ReadChunk(address: Res.None(), capacity: 0, count: 0))
+    }
+})
+
+FileDescriptor.impl(WriterTrait, {
+    write_some = (self: FileDescriptor, text: Slice<u8>, start: usize, length: usize) Res<usize> {
+        write_range(self.handle, text, start, length)
+    }
+})
 
 read_at = (fd: i32, address: usize, capacity: usize) Res<ReadChunk, Allocation> {
     result = read(fd, address, capacity);
@@ -32,15 +66,14 @@ ReadChunk.impl(ReadBufferTrait, {
     }
 })
 
-write_all = (fd: i32, bytes: Slice<u8>) bool {
-    start :: usize = 0;
-    while(start < bytes.len(), {
-        count :: usize = write(fd, bytes, start) ? | .Some(n) => n | .None => 0;
-        count == 0 ? false
-        start = start + count;
-    });
-    true
+read_into = (fd: i32, storage: Allocation) Res<ReadChunk, Allocation> {
+    FileDescriptor(handle: fd).read_into(storage)
 }
 
-// A failed close can already have freed the descriptor. Never retry it.
-close_fd = (fd: i32) bool { close(fd) }
+write_all = (fd: i32, bytes: Slice<u8>) bool {
+    write_range_all<FileDescriptor>(FileDescriptor(handle: fd), bytes, 0, bytes.len()) ?
+        | .Ok(_) => true
+        | .Err(_) => false
+}
+
+close_fd = (fd: i32) bool { FileDescriptor(handle: fd).close() }

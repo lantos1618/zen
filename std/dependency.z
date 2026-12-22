@@ -1,0 +1,33 @@
+{system_allocator, dyn_vec} = @pkg.std.mem
+
+git = (name: Slice<u8>, url: Slice<u8>, requirement: Slice<u8>, source: Slice<u8>) Package {
+    Package(name: name, url: url, requirement: requirement, source: source)
+}
+
+local = (name: Slice<u8>, source: Slice<u8>) Package {
+    Package(name: name, url: "", requirement: "", source: source)
+}
+
+Sep = { | tab = "\t" | line = "\n" }
+
+field = (out: MutPtr<DynVec<SystemAllocator>>, text: Slice<u8>, end: Slice<u8>) bool {
+    i :: usize = 0;
+    while(i < text.len(), {
+        text[i] < 32 ? false
+        i = i + 1;
+    });
+    out.append_range_into(text, 0, text.len()) && out.append_range_into(end, 0, end.len())
+}
+
+// Own the text so a helper can safely return its list to the build function.
+Packages.impl({
+    append = (self: Packages, item: Package) Packages {
+        valid = self.valid;
+        storage ::= self.entries;
+        ok = valid && field(storage, item.name, Sep.tab) && field(storage, item.url, Sep.tab) &&
+            field(storage, item.requirement, Sep.tab) && field(storage, item.source, Sep.line);
+        Packages(entries: storage, valid: ok)
+    },
+    empty = () Packages { Packages(entries: dyn_vec(system_allocator()), valid: true) },
+    into_bytes = (self: Packages) DynVec<SystemAllocator> { self.entries },
+})

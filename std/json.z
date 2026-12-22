@@ -1,13 +1,6 @@
+{AsciiTrait} = @pkg.std.ascii
+
 Unicode = { | invalid: usize = 0x110000 }
-
-between = (c: u8, low: u8, high: u8) bool { !(c < low || high < c) }
-
-hex_digit = (c: u8) usize {
-    between(c, '0', '9') ? (c - '0').as_usize()
-    folded = c | 0x20;
-    between(folded, 'a', 'f') ? (folded - 'a').as_usize() + 10
-    16
-}
 
 // Read the low byte without assuming the host byte order.
 Word = { value: usize }
@@ -41,9 +34,10 @@ hex4 = (self: MutPtr<JsonReader>) usize {
     value :: usize = 0;
     i :: usize = 0;
     while(i < 4, {
-        digit = hex_digit(self.next());
-        digit == 16 ? Unicode.invalid
-        value = value * 16 + digit;
+        value = self.next().ascii_hex_value() ?
+            | .Some(n) => value * 16 + n
+            | .None => Unicode.invalid;
+        value == Unicode.invalid ? Unicode.invalid
         i = i + 1;
     });
     value
@@ -79,9 +73,8 @@ JsonReader.impl(JsonReaderTrait, {
         value
     },
 
-    skip_space = (self: MutPtr<JsonReader>) () {
+    skip_space = (self: MutPtr<JsonReader>) void {
         while(space(self.peek()), { self.next(); });
-        ()
     },
 
     take = (self: MutPtr<JsonReader>, c: u8) bool {

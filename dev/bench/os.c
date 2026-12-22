@@ -1,4 +1,4 @@
-// Process and console bindings for the native Zen runner.
+// Process and borrowed slice bindings for the native Zen runner.
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 typedef struct { const uint8_t *bytes; size_t len; } Slice;
@@ -32,19 +31,6 @@ Slice zen_argument(size_t index) {
     return (Slice){(const uint8_t *)arguments[index], strlen(arguments[index])};
 }
 
-size_t zen_monotonic_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
-void zen_print_text(Slice s) { fwrite(s.bytes, 1, s.len, stdout); }
-void zen_print_number(size_t n, size_t width) { printf("%0*zu", (int)width, n); }
-
-bool zen_environment(Slice key, Slice value) {
-    char *name = strndup((const char *)key.bytes, key.len);
-    char *text = value.len ? strndup((const char *)value.bytes, value.len) : NULL;
-    bool ok = name && (value.len ? text && setenv(name, text, 1) == 0 : unsetenv(name) == 0);
-    free(name);
-    free(text);
-    return ok;
-}
-
 Slice zen_diagnostics(void) {
     static size_t capacity;
     FILE *f = fopen("child.err", "rb");
@@ -56,9 +42,9 @@ Slice zen_diagnostics(void) {
 
 // Only fixed command literals are split. Paths from the user travel in
 // the environment. There is no shell or expansion between Zen and spawn.
-bool zen_launch(Slice command, bool capture) {
+int zen_spawn(Slice command, bool capture) {
     char *words = strndup((const char *)command.bytes, command.len);
-    if (!words) return false;
+    if (!words) return -1;
     char *argv[32] = {0}, *cursor = words;
     size_t n = 0;
     while (cursor && n + 1 < sizeof argv / sizeof *argv) argv[n++] = strsep(&cursor, " ");
@@ -67,7 +53,7 @@ bool zen_launch(Slice command, bool capture) {
     if (error || cursor) {
         if (!error) posix_spawn_file_actions_destroy(&actions);
         free(words);
-        return false;
+        return -1;
     }
     if (capture) {
         int flags = O_WRONLY | O_CREAT | O_TRUNC;
@@ -81,15 +67,9 @@ bool zen_launch(Slice command, bool capture) {
     free(words);
     if (error) {
         fprintf(stderr, "%.*s: %s\n", (int)command.len, command.bytes, strerror(error));
-        return false;
+        return -1;
     }
     int status;
-    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
-    fprintf(stderr, "Failed running %.*s\n", (int)command.len, command.bytes);
-    if (capture) {
-        Slice log = zen_diagnostics();
-        if (log.len) fwrite(log.bytes, 1, log.len, stderr);
-    }
-    return false;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;
 }

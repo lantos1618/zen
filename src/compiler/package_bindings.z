@@ -13,19 +13,21 @@ ImportText = { | open = "{" | local = "} = @pkg.local." }
 // the basename of its defining file so locals can be grouped by provider.
 PackageBinding* = { id: usize, scope: usize, name: Span, module: Span }
 PackageBindings* = { names:: DynVec<SystemAllocator>, items:: Records<PackageBinding> }
-PackageImports* = { dependencies: DynVec<SystemAllocator>, expanded: DynVec<SystemAllocator>, error*: Span }
+PackageImports* = { dependencies:: DynVec<SystemAllocator>, expanded:: DynVec<SystemAllocator>, error*: Span }
+take_package_dependencies* = (imports: MutPtr<PackageImports>) DynVec<SystemAllocator> { imports.dependencies.replace(imports.dependencies.empty_like()) }
+take_package_expansion* = (imports: MutPtr<PackageImports>) DynVec<SystemAllocator> { imports.expanded.replace(imports.expanded.empty_like()) }
 
 package_bindings* = () PackageBindings {
     mem = system_allocator();
     PackageBindings(names: dyn_vec(mem), items: records<PackageBinding>(mem))
 }
 
-release_package_bindings* = (bindings: PackageBindings) () {
+release_package_bindings* = (bindings: PackageBindings) void {
     bindings.names.release();
     bindings.items.release()
 }
 
-release_package_imports* = (imports: PackageImports) () {
+release_package_imports* = (imports: PackageImports) void {
     imports.dependencies.release();
     imports.expanded.release()
 }

@@ -21,6 +21,7 @@ tree=${TREE_SITTER_OBJECT:-build/mac-arm64/tree-sitter.o}
 set -f
 sources=$(<src/compiler/modules)
 set -- $sources src/compiler/sha256_macos.z
+set +f
 
 # A build reads one complete set of host objects. Only a successful build
 # switches the cache to a new set, even when rebuilding unchanged sources.
@@ -41,27 +42,33 @@ if [ -n "$old" ] && [ -f "$obj/headers" ]; then
 fi
 lib=${ZEN_TREE_SITTER:-${headers:-"$PWD/build/mac-arm64/tree-sitter-0.27.2/lib"}}
 
+# Use one host source inventory for compilation, cache validation and linking.
+drivers=(driver batch_driver native_driver)
+host_sources=()
+for name in "${drivers[@]}"; do host_sources+=("src/compiler/$name.c"); done
+host_sources+=(src/host/zen_host_parse.c src/host/tree_sitter_error.c src/parser.c)
+host_headers=(src/compiler/*.h src/host/*.h src/tree_sitter/parser.h "$lib/include/tree_sitter/api.h")
+
 host_ready() {
     [ -n "$lib" ] && [ "$lib" = "$headers" ] || return 1
-    for source in dev/zen-native src/compiler/main.c src/compiler/main.h src/compiler/driver.h \
-        src/compiler/{batch_driver,mac_link_driver,package_driver,package_sources,import_c,native_driver}.{c,h} \
-        src/host/zen_host_{file,git,tools}.{c,h} src/host/zen_std.h src/host/zen_host_std.c \
-        src/host/zen_host_parse.{c,h} src/host/tree_sitter_error.{c,h} \
-        src/parser.c src/tree_sitter/parser.h "$lib/include/tree_sitter/api.h"; do
+    for source in dev/zen-native "${host_sources[@]}" "${host_headers[@]}"; do
         [ -f "$source" ] && [ ! "$source" -nt "$obj/headers" ] || return 1
     done
-    for name in zen-compiler-entry batch_driver mac_link_driver package_driver package_sources import_c native_driver zen-host-file zen-host-parse zen-host-git zen-host-std zen-host-tools tree_sitter_error parser; do
-        [ -s "$obj/$name.o" ] || return 1
+    for source in "${host_sources[@]}"; do
+        name=${source##*/}
+        [ -s "$obj/${name%.c}.o" ] || return 1
     done
 }
 
 build_zen() {
+    local objects=()
+    for source in "${host_sources[@]}"; do
+        name=${source##*/}
+        objects+=("$obj/${name%.c}.o")
+    done
     exec "$zen" --build-mac --jobs="${ZEN_JOBS:-10}" --memory ${level:+"$level"} \
         --registry src/registry/imports.z src/compiler/outputs.zh src/compiler/registry.z \
-        --interfaces src/compiler -o "$out" $wait_flag --objects \
-        "$obj/zen-compiler-entry.o" "$obj/batch_driver.o" "$obj/mac_link_driver.o" "$obj/package_driver.o" \
-        "$obj/package_sources.o" "$obj/import_c.o" "$obj/native_driver.o" "$obj/zen-host-file.o" "$obj/zen-host-parse.o" \
-        "$obj/zen-host-git.o" "$obj/zen-host-std.o" "$obj/zen-host-tools.o" "$obj/tree_sitter_error.o" "$obj/parser.o" "$tree" -- "$@"
+        --interfaces src/compiler -o "$out" $wait_flag --objects "${objects[@]}" "$tree" -- "$@"
 }
 
 wait_flag=
@@ -74,21 +81,13 @@ trap 'rm -rf "$obj"' EXIT
 printf '%s\n' "$lib" > "$obj/headers"
 
 build_host() {
-    set -- -O2 -Wno-parentheses-equality -std=c11 -Isrc/host
-    "${CC:-cc}" "$@" ${ZEN_PROFILE_BUILD:+-DZEN_PROFILE_BUILD} -c src/compiler/main.c -o "$obj/zen-compiler-entry.o" &
-    pids=$!
-    for name in batch_driver mac_link_driver package_driver package_sources import_c native_driver; do
-        "${CC:-cc}" "$@" ${ZEN_PROFILE_BUILD:+-DZEN_PROFILE_BUILD} -c "src/compiler/$name.c" -o "$obj/$name.o" &
+    pids=
+    for source in "${host_sources[@]}"; do
+        name=${source##*/}
+        "${CC:-cc}" -O2 -Wno-parentheses-equality -std=c11 -Isrc/host -I"$lib/include" \
+            ${ZEN_PROFILE_BUILD:+-DZEN_PROFILE_BUILD} -c "$source" -o "$obj/${name%.c}.o" &
         pids="$pids $!"
     done
-    "${CC:-cc}" "$@" -c src/parser.c -o "$obj/parser.o" &
-    pids="$pids $!"
-    for name in file git std tools parse; do
-        "${CC:-cc}" "$@" -I"$lib/include" -c "src/host/zen_host_$name.c" -o "$obj/zen-host-$name.o" &
-        pids="$pids $!"
-    done
-    "${CC:-cc}" "$@" -I"$lib/include" -c src/host/tree_sitter_error.c -o "$obj/tree_sitter_error.o" &
-    pids="$pids $!"
     status=0
     for pid in $pids; do
         wait "$pid" || status=1

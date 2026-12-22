@@ -1,16 +1,21 @@
 {TypeId, TypeCode, no_type} = @pkg.local.primitives
-{Arguments, ExprId} = @pkg.local.operands
+{Arguments, ExprId, StaticBytes, LiteralByte} = @pkg.local.operands
 {CheckedExpr, CheckedTry, CheckedSelection, CheckedCall, CheckedLogical, CheckedMemoryCall,
  memory_argument_type, memory_signature} = @pkg.local.sema_checked_body
 {DiagnosticCode, error_at} = @pkg.local.diagnostic
 {lower_control, capture_value, lower_test, valid_test} = @pkg.local.lower_control
 {BranchWhen, IrBranch, IrSelection, IrTry, IrOperand, IrReplace, IrMemoryTarget, IrCallTarget, IrCallPlan,
- IrNode, IrValue, VerifiedControl, verified_body} = @pkg.local.ir
-{Parameters, SignatureTable} = @pkg.local.signature_table
+ IrNode, IrTest, IrTestKind, IrValue, VerifiedControl, verified_body} = @pkg.local.ir
+{Parameters, SignatureTable, source_text} = @pkg.local.signature_table
 {Records, records} = @pkg.local.storage
-{Span, BindingOrigin} = @pkg.local.syntax
+{Span, BindingOrigin, StringSpelling, read_string_byte} = @pkg.local.syntax
 {binding_origin} = @pkg.local.ast_module
 {check_ownership} = @pkg.local.sema_ownership
+
+append_octet = (pool: MutPtr<ConstantPool>, value: usize) bool {
+    byte = LiteralByte(value: value);
+    pool.append(record_bytes<LiteralByte>(byte), 0, 1)
+}
 
 lower_branch = (checked: Ptr<CheckedBody>, logical: CheckedLogical, when: BranchWhen) IrNode {
     condition = IrOperand(value: logical.left, temporary_type: checked.type_of(logical.left));
@@ -21,8 +26,8 @@ invalid_body = (span: Span) CompileError { error_at(DiagnosticCode.InvalidChecke
 
 verify_function_call = (checked: Ptr<CheckedBody>,
                         id: ExprId, expr: Ptr<CheckedExpr>, call: CheckedCall) Res<IrCallPlan, CompileError> {
-    !(call.callee.index < checked.table.len()) ? Res.Err(invalid_body(expr.span))
-    callee = checked.table.at(call.callee.index);
+    !(call.callee.id.index < checked.table.len()) ? Res.Err(invalid_body(expr.span))
+    callee = checked.table.at(call.callee.id.index);
     (callee.is_nominal() || callee.constants.count != 0 ||
         callee.result_type.index != expr.type_id.index || callee.parameters.count != call.arguments.count) ?
         Res.Err(invalid_body(expr.span))
@@ -81,8 +86,22 @@ call_argument_type = (signatures: Ptr<SignatureTable>, parameters: Parameters, t
 valid_selection = (checked: Ptr<CheckedBody>, id: ExprId,
                    type_id: TypeId, matched: CheckedSelection) bool {
     matched.test.subject.valid_prefix(id) && matched.when_true.valid_prefix(id) &&
-        matched.when_false.valid_prefix(id) && valid_test(checked, matched.test) &&
+        matched.when_false.valid_prefix(id) && valid_selection_test(checked, matched) &&
         checked.type_of(matched.when_true).index == type_id.index && checked.type_of(matched.when_false).index == type_id.index
+}
+
+valid_selection_test = (checked: Ptr<CheckedBody>, matched: CheckedSelection) bool {
+    test = matched.test;
+    matched.error.type_id.index == 0 ? valid_test(checked, test)
+    checked.table.result_cases(checked.type_of(test.subject)) ? .Some(cases) =>
+        cases.ok.index == test.binding.type_id.index && cases.error.index == matched.error.type_id.index &&
+        test.binding.name.end != 0 && matched.error.name.end != 0
+    false
+}
+
+selection_test = (checked: Ptr<CheckedBody>, op: CheckedSelection) IrTest {
+    op.error.type_id.index == 0 ? lower_test(checked, op.test)
+    IrTest(subject: capture_value(checked, op.test.subject), binding: op.test.binding, kind: IrTestKind.Result())
 }
 
 valid_try = (checked: Ptr<CheckedBody>, id: ExprId,
@@ -111,21 +130,21 @@ Lowering = {
     values:: Records<IrValue>,
 
     append_value = (self: MutPtr<Lowering>, checked: Ptr<CheckedBody>,
-                    signature: Ptr<CheckedSignature>, id: ExprId, expr: CheckedExpr) Res<CompileError> {
+                    signature: Ptr<CheckedSignature>, id: ExprId, expr: CheckedExpr, source: Slice<u8>, pool: MutPtr<ConstantPool>) Res<CompileError> {
         expr.node ?
             | .EmitArtifact(_) => Res.Some(invalid_body(expr.span))
+            | .Comptime(_) => Res.Some(invalid_body(expr.span))
             | .Call(call) => self.store_call(expr, verify_function_call(checked, id, expr, call))
             | .Memory(call) => self.store_call(expr, verify_memory_call(checked, id, expr, call))
             | .Unit => self.store_value(expr, IrNode.Unit())
             | .Decimal(literal) => self.store_value(expr, IrNode.Decimal(literal))
             | .Negate(value) => self.store_checked(expr, IrNode.Negate(value), value.valid_prefix(id))
             | .Integer(n) => self.store_value(expr, IrNode.Integer(n))
-            | .StaticBytes(bytes) => self.store_value(expr, IrNode.StaticBytes(bytes))
+            | .StaticBytes(bytes) => self.store_string(expr, checked, source, bytes, pool)
             | .Parameter(n) => self.store_checked(expr, IrNode.Parameter(n), n < signature.parameters.count)
             | .Local(local) => self.store_checked(expr, IrNode.Local(local), local.initializer.index < id.index &&
                 (local.initializer.index == 0 || checked.type_of(local.initializer).index == expr.type_id.index))
-            | .ByteArray(span) => self.store_checked(expr, IrNode.ByteArray(span), expr.type_id.index == TypeCode.slice &&
-                !(span.end < span.begin || checked.byte_count() < span.end))
+            | .ByteArray(span) => self.store_array(expr, checked, span, pool)
             | .Consume(value) => self.store_checked(expr, IrNode.Consume(value), value.valid_prefix(id) &&
                 checked.table.owns_storage(expr.type_id) && checked.type_of(value).index == expr.type_id.index)
             | .Record(fields) => self.store_checked(expr, IrNode.Record(fields), valid_fields(checked, fields, id))
@@ -154,8 +173,50 @@ Lowering = {
                 operand: capture_value(checked, op.operand), return_type: op.return_type)),
                 valid_try(checked, id, expr.type_id, op, signature.result_type))
             | .Select(op) => self.store_checked(expr, IrNode.Select(IrSelection(
-                test: lower_test(checked, op.test), when_true: op.when_true, when_false: op.when_false, result_type: expr.type_id)),
+                test: selection_test(checked, op), error: op.error, when_true: op.when_true, when_false: op.when_false, result_type: expr.type_id)),
                 valid_selection(checked, id, expr.type_id, op))
+    },
+
+    store_string = (self: MutPtr<Lowering>, expr: CheckedExpr, checked: Ptr<CheckedBody>,
+                    source: Slice<u8>, bytes: StaticBytes, pool: MutPtr<ConstantPool>) Res<CompileError> {
+        origin = source_text(checked.table.sources(), source, bytes.file);
+        span = bytes.literal.contents;
+        start = pool.start();
+        span.end - span.begin == bytes.literal.length ? {
+            !pool.append(origin.text, span.begin, bytes.literal.length) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+            self.store_constant(expr, pool, start)
+        }
+        offset ::= span.begin;
+        while(offset < span.end, {
+            first = offset;
+            while(offset < span.end && origin.text[offset] != StringSpelling.slash, { offset = offset + 1; });
+            !pool.append(origin.text, first, offset - first) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+            while(offset < span.end && origin.text[offset] == StringSpelling.slash, {
+                byte = read_string_byte(origin.text, offset, span.end);
+                byte.width == 0 ? Res.Some(invalid_body(expr.span))
+                !append_octet(pool, byte.value) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+                offset = offset + byte.width;
+            });
+        });
+        pool.start() - start != bytes.literal.length ? Res.Some(invalid_body(expr.span))
+        self.store_constant(expr, pool, start)
+    },
+
+    store_array = (self: MutPtr<Lowering>, expr: CheckedExpr, checked: Ptr<CheckedBody>,
+                   span: Span, pool: MutPtr<ConstantPool>) Res<CompileError> {
+        (span.end < span.begin || checked.byte_count() < span.end) ? Res.Some(invalid_body(expr.span))
+        start = pool.start();
+        i ::= span.begin;
+        while(i < span.end, {
+            !append_octet(pool, checked.byte_at(i)) ? Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
+            i = i + 1;
+        });
+        self.store_constant(expr, pool, start)
+    },
+
+    store_constant = (self: MutPtr<Lowering>, expr: CheckedExpr, pool: MutPtr<ConstantPool>, start: usize) Res<CompileError> {
+        pool.intern(start) ? .Some(id) => self.store_checked(expr, IrNode.Constant(id), expr.type_id.index == TypeCode.slice)
+        Res.Some(error_at(DiagnosticCode.AllocationFailed(), expr.span))
     },
 
     store_checked = (self: MutPtr<Lowering>, expr: CheckedExpr, node: IrNode, valid: bool) Res<CompileError> {
@@ -178,14 +239,14 @@ Lowering = {
     },
 
     verify_values = (self: MutPtr<Lowering>, checked: Ptr<CheckedBody>,
-                     signature: CheckedSignature) Res<CompileError> {
+                     signature: CheckedSignature, source: Slice<u8>, pool: MutPtr<ConstantPool>) Res<CompileError> {
         index :: usize = 0;
         count = checked.expression_count();
         while(index < count, {
             index = index + 1;
             id = ExprId(index: index);
             expression = checked.expression_at(id);
-            self.append_value(checked, signature, id, expression) ? .Some(error) => Res.Some(error)
+            self.append_value(checked, signature, id, expression, source, pool) ? .Some(error) => Res.Some(error)
         });
         check_ownership(checked, self.control, signature)
     },
@@ -197,19 +258,19 @@ Lowering = {
     },
 }
 
-lower_body = (checked: CheckedBody, signature: CheckedSignature) Res<VerifiedBody, CompileError> {
+lower_body = (checked: CheckedBody, signature: CheckedSignature, source: Slice<u8>, pool: MutPtr<ConstantPool>) Res<VerifiedBody, CompileError> {
     origin = signature.uses_interface_body() ?
         | true => binding_origin(checked.table.sources().import_ranges, signature.name)
         | false => BindingOrigin(shared: 0, local: 0);
-    lower_values(checked, signature) ?
+    lower_values(checked, signature, source, pool) ?
         | .Ok(builder) => Res.Ok(verified_body(origin, builder.control, checked.into_operands(), builder.values))
         | .Err(error) => reject_body(checked, error)
 }
 
-lower_values = (checked: Ptr<CheckedBody>, signature: CheckedSignature) Res<Lowering, CompileError> {
+lower_values = (checked: Ptr<CheckedBody>, signature: CheckedSignature, source: Slice<u8>, pool: MutPtr<ConstantPool>) Res<Lowering, CompileError> {
     flow = lower_control(checked, signature.result_type).try();
     builder ::= Lowering(control: flow, values: records<IrValue>(checked.table.mem()));
-    builder.verify_values(checked, signature) ? .Some(error) => builder.reject(error)
+    builder.verify_values(checked, signature, source, pool) ? .Some(error) => builder.reject(error)
     Res.Ok(builder)
 }
 

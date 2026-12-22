@@ -1,0 +1,27 @@
+// Inclusive byte range.
+between*: (byte: u8, first: u8, last: u8) bool
+
+// Parse a nonempty range [start, end) of decimal digits up to limit inclusive.
+// No signs, separators or whitespace. Leading zeroes are allowed.
+parse_decimal*: (bytes: Slice<u8>, start: usize, end: usize, limit: usize) Res<usize>
+
+// These predicates recognize ASCII only. to_ascii_lower preserves other bytes.
+AsciiTrait*<T> = {
+    is_ascii_digit: (byte: T) bool,
+    is_ascii_upper: (byte: T) bool,
+    is_ascii_letter: (byte: T) bool,
+    is_ascii_alphanumeric: (byte: T) bool,
+    is_ascii_hex_digit: (byte: T) bool,
+    ascii_hex_value: (byte: T) Res<usize>,
+    to_ascii_lower: (byte: T) T
+}
+
+u8.impl(AsciiTrait, {
+    is_ascii_digit*: (byte: u8) bool,
+    is_ascii_upper*: (byte: u8) bool,
+    is_ascii_letter*: (byte: u8) bool,
+    is_ascii_alphanumeric*: (byte: u8) bool,
+    is_ascii_hex_digit*: (byte: u8) bool,
+    ascii_hex_value*: (byte: u8) Res<usize>,
+    to_ascii_lower*: (byte: u8) u8
+})

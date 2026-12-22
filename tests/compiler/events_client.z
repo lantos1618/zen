@@ -1,0 +1,64 @@
+{Event, Interest, Registration, monotonic_ms, nonblocking, wait, watch} = @pkg.std.events
+{Address, Mailbox, mailbox} = @pkg.std.mailbox
+{SystemAllocator, DynVec, dyn_vec, system_allocator} = @pkg.std.mem
+{FileDescriptor, StandardDescriptor, standard_descriptor} = @pkg.std.os
+{ActorEvent, Cursor, Reactor, reactor} = @pkg.std.reactor
+
+ready = (event: Event, index: usize) bool { event ? | .Ready(i) => i == index | _ => false }
+timeout = (event: Event) bool { event ? | .Timeout => true | _ => false }
+failed = (event: Event) bool { event ? | .Failed => true | _ => false }
+message = (event: ActorEvent) bool { event ? | .Message => true | _ => false }
+application = (event: ActorEvent) bool { event ? | .Ready(i) => i == 1 | _ => false }
+expired = (event: ActorEvent) bool { event ? | .Timeout => true | _ => false }
+
+// Keep both sources ready. The cursor must survive a fresh registration
+// pass and skip disabled slots without changing the application index.
+react = (inbox: Mailbox, input: FileDescriptor) bool {
+    loop ::= reactor<SystemAllocator>(system_allocator());
+    ok = loop.listen(inbox) && expired(loop.next_event(0)) &&
+        inbox.address.send(7) && loop.monitor(input, Interest.Read()) && message(loop.next_event(0)) &&
+        loop.listen(inbox) && loop.monitor(input, Interest.Disabled()) && loop.monitor(input, Interest.Read()) &&
+        application(loop.next_event(0)) && message(loop.next_event(0)) && inbox.receive() == 7;
+    loop.release();
+    ok
+}
+
+timer = (slots: Slice<u8>) bool {
+    !timeout(wait(slots, 0, 0)) ? false
+    start = monotonic_ms();
+    timeout(wait(slots, 5, 0)) && start < monotonic_ms()
+}
+
+// Stdin is the read end of a pipe whose writer has exited. HUP must wake
+// readers even with no bytes buffered. The second slot is disabled.
+rotate = (inbox: Mailbox, slots: Slice<u8>) bool {
+    !inbox.address.send(42) ? false
+    ready(wait(slots, 0, 0), 0) && ready(wait(slots, 0, 1), 2) &&
+        ready(wait(slots, 0, 3), 3) && ready(wait(slots, 0, 4), 0) &&
+        inbox.receive() == 42 && ready(wait(slots, 0, 0), 2)
+}
+
+check = (inbox: Mailbox) bool {
+    slots ::= dyn_vec<SystemAllocator>(system_allocator());
+    invalid = FileDescriptor(handle: -1);
+    input = standard_descriptor(StandardDescriptor.Stdin());
+    output = standard_descriptor(StandardDescriptor.Stdout());
+    ok = !nonblocking(invalid) && nonblocking(inbox.input_unchecked()) &&
+        !watch(slots, invalid, Interest.Read()) &&
+        watch(slots, inbox.input_unchecked(), Interest.Read()) &&
+        watch(slots, output, Interest.Disabled()) && timer(slots.slice()) &&
+        watch(slots, input, Interest.Read()) && ready(wait(slots.slice(), 1000, 0), 2) &&
+        watch(slots, output, Interest.Write()) && rotate(inbox, slots.slice()) && react(inbox, input);
+    inbox.close();
+    closed = failed(wait(slots.slice(), 0, 0));
+    slots.release();
+    ok && closed
+}
+
+main* = () u8 {
+    !timeout(wait("", 0, 0)) || !failed(wait("", 0x80000000, 0)) ? 1
+    !failed(wait("!", 0, 0)) || !failed(wait("abcdefgh", 0, 0)) ? 1
+    inbox = mailbox();
+    inbox.valid() && check(inbox) ? 0
+    2
+}

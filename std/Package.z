@@ -1,21 +1,29 @@
 bytes = StaticLibrary(source: "bytes.z", header: "bytes.zh")
+ascii = StaticLibrary(source: "ascii.z", header: "ascii.zh")
+math = StaticLibrary(source: "math.z", header: "math.zh")
+stdout = StaticLibrary(source: "stdout.z", header: "stdout.zh")
 mem = StaticLibrary(source: "mem.z", header: "mem.zh")
 atomic_words = StaticLibrary(source: "atomic_words.z", header: "atomic_words.zh",
                              native_sources: ["native/atomic_words.c"], include_dirs: ["native"])
 arena = StaticLibrary(source: "arena.z", header: "arena.zh", dependencies: [mem, atomic_words],
                       include_dirs: ["native"])
-// @pkg.std.io consists of templates in io.zh. It has no object to link.
+// @pkg.std.io defines contracts and templates. It has no object to link.
 os = StaticLibrary(source: "os.z", header: "os.zh", dependencies: [mem, atomic_words])
-sock = StaticLibrary(source: "sock.z", header: "sock.zh", dependencies: [mem, os],
+events = StaticLibrary(source: "events.z", header: "events.zh", dependencies: [mem, os],
+                       native_sources: ["native/events.c"], include_dirs: ["native"])
+sock = StaticLibrary(source: "sock.z", header: "sock.zh", dependencies: [mem, os, ascii],
                      native_sources: ["native/sock.c"], include_dirs: ["native"])
-json = StaticLibrary(source: "json.z", header: "json.zh", dependencies: [mem, bytes])
-http = StaticLibrary(source: "http.z", header: "http.zh")
+writer = StaticLibrary(source: "writer.z", header: "writer.zh", dependencies: [os, sock])
+stream = StaticLibrary(source: "stream.z", header: "stream.zh", dependencies: [mem, os, writer])
+json = StaticLibrary(source: "json.z", header: "json.zh", dependencies: [mem, bytes, ascii])
+http = StaticLibrary(source: "http.z", header: "http.zh", dependencies: [mem, ascii, bytes])
 mailbox = StaticLibrary(source: "mailbox.z", header: "mailbox.zh", dependencies: [os],
                         native_sources: ["native/mailbox.c"], include_dirs: ["native"])
+reactor = StaticLibrary(source: "reactor.z", header: "reactor.zh", dependencies: [mem, os, events, mailbox])
 actor = StaticLibrary(source: "actor.z", header: "actor.zh", dependencies: [mailbox],
                       native_sources: ["native/actor.c"])
 process = StaticLibrary(source: "process.z", header: "process.zh", dependencies: [mem, bytes, os],
                         native_sources: ["native/process.c"], include_dirs: ["native"])
 
-check_mem = Test(source: "../tests/bootstrap/mem_client.z", dependencies: [mem, bytes],
-                 harness: "../tests/bootstrap/check-mem.c")
+check_mem = Test(source: "../tests/compiler/mem_client.z", dependencies: [mem, bytes],
+                 harness: "../tests/compiler/check-mem.c")

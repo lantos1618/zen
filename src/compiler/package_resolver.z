@@ -1,0 +1,485 @@
+{Ascii, Span, ascii_digit, empty_span, parse_literal} = @pkg.local.syntax
+{valid_name} = @pkg.local.build_graph
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+
+{GitData, git_tags, checkout, read_lock, save_lock} = @pkg.local.zen_host_git
+
+Format = {
+    | lock = "/packages.lock\0"
+    | refs = "refs/tags/"
+    | peeled = "^{}"
+    | local = "file:///"
+    | direct = "direct"
+    | indirect = "transitive"
+    | slash = "/"
+    | tab = "\t"
+    | end = "\0"
+    | newline: u8 = 10
+    | separator: u8 = 9
+    | revision: usize = 40
+    | max_component: usize = 0xffffffff
+    | max_bytes: usize = 67108864
+    | max_edges: usize = 256
+    | max_choices: usize = 1024
+}
+
+ResolutionProblem* = | None | Invalid | Metadata | Lock | Write | Tags | Fetch | Conflict | Cycle | Memory | Limit
+
+success = (error: ResolutionProblem) bool { error ? | .None => true | _ => false }
+
+// Retain only stable arena offsets across recursive candidate selection.
+Arena = { text:: DynVec<SystemAllocator> }
+
+retain = (arena: MutPtr<Arena>, packet: GitData) Span {
+    start = arena.text.len();
+    ok = packet.valid() && !(Format.max_bytes < start) && !(Format.max_bytes - start < packet.bytes().len()) &&
+        arena.text.append_range_into(packet.bytes(), 0, packet.bytes().len());
+    packet.release();
+    !ok ? empty_span()
+    Span(begin: start, end: arena.text.len())
+}
+
+ResolvedPackages* = { paths:: DynVec<SystemAllocator>, edges:: DynVec<SystemAllocator>, error*: ResolutionProblem }
+take_resolved_paths* = (packages: MutPtr<ResolvedPackages>) DynVec<SystemAllocator> { packages.paths.replace(packages.paths.empty_like()) }
+take_resolved_edges* = (packages: MutPtr<ResolvedPackages>) DynVec<SystemAllocator> { packages.edges.replace(packages.edges.empty_like()) }
+
+release_resolved_packages* = (result: ResolvedPackages) void {
+    result.paths.release();
+    result.edges.release()
+}
+
+Release = {
+    major: usize, minor: usize, patch: usize,
+    older = (self: Release, other: Release) bool {
+        self.major != other.major ? self.major < other.major
+        self.minor != other.minor ? self.minor < other.minor
+        self.patch < other.patch
+    },
+}
+
+field = (text: Slice<u8>, start: usize, stop: usize, delimiter: u8) Span {
+    i ::= start;
+    while(i < stop && text[i] != delimiter, { i = i + 1; });
+    Span(begin: start, end: i)
+}
+
+component = (text: Slice<u8>, part: Span) usize {
+    (part.begin == part.end || (part.begin + 1 < part.end && text[part.begin] == Ascii.zero)) ? Format.max_component
+    parse_literal(text, part, Format.max_component) ? .Some(value) => value
+    Format.max_component
+}
+
+// Range requirements include the minimum, up to but excluding the next major.
+// Only stable, exactly three-component release tags participate.
+version = (text: Slice<u8>, name: Span) Res<Release> {
+    major = name.decimal_point(text);
+    major == name.end ? Res.None()
+    minor = field(text, major + 1, name.end, Ascii.point);
+    minor.end == name.end ? Res.None()
+    a = component(text, Span(begin: name.begin, end: major));
+    b = component(text, minor);
+    c = component(text, Span(begin: minor.end + 1, end: name.end));
+    (a == Format.max_component || b == Format.max_component || c == Format.max_component) ? Res.None()
+    Res.Some(Release(major: a, minor: b, patch: c))
+}
+
+revision = (text: Slice<u8>, value: Span) bool {
+    value.end - value.begin != Format.revision ? false
+    i ::= value.begin;
+    while(i < value.end, {
+        c = text[i];
+        lower = c | Ascii.case_bit;
+        !ascii_digit(c) && (lower < Ascii.lower_a || Ascii.lower_f < lower) ? false
+        i = i + 1;
+    });
+    true
+}
+
+valid_requirement = (text: Slice<u8>, value: Span) bool {
+    version(text, value) ? .Some(_) => true
+    revision(text, value)
+}
+
+Choice = {
+    version: Span, commit: Span,
+    accepts = (self: Choice, text: Slice<u8>, requirement: Span) bool {
+        requirement.end - requirement.begin == Format.revision ? requirement.same_name(text, self.commit)
+        version(text, requirement) ? .Some(minimum) => self.compatible(text, minimum)
+        false
+    },
+    compatible = (self: Choice, text: Slice<u8>, minimum: Release) bool {
+        version(text, self.version) ? .Some(v) => v.major == minimum.major && !v.older(minimum)
+        false
+    },
+}
+
+no_choice = () Choice { Choice(version: empty_span(), commit: empty_span()) }
+
+Request = { owner: Span, name: Span, url: Span, requirement: Span, source: Span }
+Selection = { request: Request, choice: Choice, path: Span }
+Count = { value: usize }
+Resolver = {
+    requests:: Records<Request>, locks:: Records<Selection>,
+    attempts:: Count,
+    arena:: Arena,
+    selected:: Records<Selection>,
+    cache: Slice<u8>,
+}
+
+starts_with = (text: Slice<u8>, value: Span, prefix: Slice<u8>) bool {
+    !(value.end - value.begin < prefix.len()) && Span(begin: value.begin, end: value.begin + prefix.len()).matches(text, prefix)
+}
+
+// Producer locks identify their own direct requirements. Consumers merge
+// only those constraints and choose revisions for the whole dependency graph.
+Row = { request: Request, pin: Choice, indirect: bool }
+
+parse_row = (text: Slice<u8>, line: Span, owner: Span, local: bool, lock: bool) Res<Row> {
+    name = field(text, line.begin, line.end, Format.separator);
+    url = field(text, name.end + 1, line.end, Format.separator);
+    req = field(text, url.end + 1, line.end, Format.separator);
+    source = field(text, req.end + 1, line.end, Format.separator);
+    vendored = owner.end == 0 && !lock && url.begin == url.end && req.begin == req.end;
+    (source.begin == source.end || !valid_name(text, name) || starts_with(text, source, Format.slash) ||
+        field(text, line.begin, line.end, 0).end != line.end) ? Res.None()
+    // An HTTPS dependency cannot make Git access files on the user's host.
+    !vendored && (url.begin == url.end || !valid_requirement(text, req) ||
+                  (!local && starts_with(text, url, Format.local))) ? Res.None()
+    request = Request(owner: owner, name: name, url: url, requirement: req, source: source);
+    !lock && owner.end == 0 && source.end != line.end ? Res.None()
+    !lock && owner.end == 0 ?
+        Res.Some(Row(request: request, pin: no_choice(), indirect: false))
+    visibility = field(text, source.end + 1, line.end, Format.separator);
+    release = field(text, visibility.end + 1, line.end, Format.separator);
+    !(release.end < line.end) ? Res.None()
+    indirect = visibility.matches(text, Format.indirect);
+    !indirect && !visibility.matches(text, Format.direct) ? Res.None()
+    commit = Span(begin: release.end + 1, end: line.end);
+    choice = Choice(version: release, commit: commit);
+    (!revision(text, commit) || !choice.accepts(text, release) || !choice.accepts(text, req)) ? Res.None()
+    Res.Some(Row(request: request, pin: choice, indirect: indirect))
+}
+
+// Several active build targets may request one package. Keep the strictest
+// compatible minimum for the published direct edge. Conflicts stay in the
+// graph so the normal solver reports them and can backtrack when necessary.
+covers = (text: Slice<u8>, a: Request, b: Request) bool {
+    (!a.owner.same_name(text, b.owner) || !a.name.same_name(text, b.name) || !same_product(text, a, b)) ? false
+    a.requirement.same_name(text, b.requirement) ? true
+    Choice(version: a.requirement, commit: a.requirement).accepts(text, b.requirement)
+}
+
+remember = (g: MutPtr<Resolver>, row: Row, lock: bool) bool {
+    lock ? g.locks.push_mut(Selection(request: row.request, choice: row.pin, path: empty_span()))
+    row.indirect ? true
+    i :: usize = 0;
+    while(i < g.requests.len(), {
+        prev = g.requests.at(i);
+        covers(g.arena.text.slice(), prev, row.request) ? true
+        covers(g.arena.text.slice(), row.request, prev) ? g.requests.set_mut(i, row.request)
+        i = i + 1;
+    });
+    g.requests.len() < Format.max_edges && g.requests.push_mut(row.request)
+}
+
+parse_rows = (g: MutPtr<Resolver>, block: Span, owner: Span, local: bool, lock: bool) bool {
+    i ::= block.begin;
+    while(i < block.end, {
+        line = field(g.arena.text.slice(), i, block.end, Format.newline);
+        row = parse_row(g.arena.text.slice(), line, owner, local, lock);
+        ok = row ? | .Some(item) => remember(g, item, lock) | .None => false;
+        !ok ? false
+        i = line.end + 1;
+    });
+    true
+}
+
+same_product = (text: Slice<u8>, a: Request, b: Request) bool {
+    a.url.same_name(text, b.url) && a.source.same_name(text, b.source)
+}
+
+locked = (g: MutPtr<Resolver>, request: Request) Choice {
+    i :: usize = 0;
+    while(i < g.locks.len(), {
+        pin = g.locks.at(i);
+        pin.request.name.same_name(g.arena.text.slice(), request.name) && same_product(g.arena.text.slice(), request, pin.request) &&
+            pin.choice.accepts(g.arena.text.slice(), request.requirement) ? pin.choice
+        i = i + 1;
+    });
+    no_choice()
+}
+
+tag = (text: Slice<u8>, line: Span) Choice {
+    none = no_choice();
+    commit = field(text, line.begin, line.end, Format.separator);
+    ref = Span(begin: commit.end + 1, end: line.end);
+    (commit.end == line.end || !revision(text, commit) || !starts_with(text, ref, Format.refs)) ? none
+    begin = ref.begin + Format.refs.len();
+    (begin == ref.end) ? none
+    peeled = !(line.end - begin < Format.peeled.len()) &&
+        Span(begin: line.end - Format.peeled.len(), end: line.end).matches(text, Format.peeled);
+    start = begin + (text[begin] == 'v').as_usize();
+    end = line.end - peeled.as_usize() * Format.peeled.len();
+    (end < start) ? none
+    Choice(version: Span(begin: start, end: end), commit: commit)
+}
+
+older_tag = (text: Slice<u8>, current: Choice, next: Release) bool {
+    version(text, current.version) ? .Some(v) => v.older(next)
+    true
+}
+
+// ls-remote emits an annotated tag immediately before its peeled commit.
+// Prefer that commit for a stable version, irrespective of URL fetch order.
+best_release = (text: Slice<u8>, refs: Span, requirement: Span, upper: Choice) Choice {
+    best ::= no_choice();
+    i ::= refs.begin;
+    while(i < refs.end, {
+        line = field(text, i, refs.end, Format.newline);
+        candidate = tag(text, line);
+        eligible = version(text, candidate.version) ?
+            | .Some(v) => candidate.accepts(text, requirement) &&
+                (upper.commit.end == 0 || !older_tag(text, upper, v) && !candidate.version.same_name(text, upper.version)) &&
+                (older_tag(text, best, v) || candidate.version.same_name(text, best.version))
+            | .None => false;
+        best = eligible ? | true => candidate | false => best;
+        i = line.end + 1;
+    });
+    best
+}
+
+writer = () CompilerTextBuffer { compiler_text_buffer(system_allocator()) }
+
+buffer = (g: MutPtr<Resolver>, args: CompilerTextBuffer, refs: bool) Span {
+    ok = !args.failed;
+    bytes = args.into_bytes();
+    result = ok ?
+        | true => gather(g, bytes.slice(), refs)
+        | false => empty_span();
+    bytes.release();
+    result
+}
+
+gather = (g: MutPtr<Resolver>, args: Slice<u8>, refs: bool) Span {
+    refs ? retain(g.arena, git_tags(args))
+    retain(g.arena, checkout(g.cache, args))
+}
+
+arguments = (text: Slice<u8>, request: Request, choice: Choice) CompilerTextBuffer {
+    writer().append_span(text, request.url).append_text(Format.end)
+            .append_span(text, choice.commit).append_text(Format.end)
+            .append_span(text, request.source).append_text(Format.end)
+}
+
+download = (g: MutPtr<Resolver>, request: Request, choice: Choice) Span {
+    args = arguments(g.arena.text.slice(), request, choice);
+    buffer(g, args, false)
+}
+
+Seen = { names:: Records<Span> }
+
+// Check the actual parent edges. A diamond may be shared without being a cycle.
+reaches = (g: MutPtr<Resolver>, seen: MutPtr<Seen>, from: Span, to: Span) bool {
+    from.same_name(g.arena.text.slice(), to) ? true
+    i :: usize = 0;
+    while(i < seen.names.len(), {
+        from.same_name(g.arena.text.slice(), seen.names.at(i)) ? false
+        i = i + 1;
+    });
+    !seen.names.push_mut(from) ? true
+    i = 0;
+    while(i < g.requests.len(), {
+        edge = g.requests.at(i);
+        edge.owner.same_name(g.arena.text.slice(), from) && reaches(g, seen, edge.name, to) ? true
+        i = i + 1;
+    });
+    false
+}
+
+has_cycle = (g: MutPtr<Resolver>, request: Request) bool {
+    request.owner.end == 0 ? false
+    seen ::= Seen(names: records<Span>(system_allocator()));
+    cycle = reaches(g, seen, request.name, request.owner);
+    seen.names.release();
+    cycle
+}
+
+vendored = (r: Request) bool { r.url.begin == r.url.end }
+
+attempt = (g: MutPtr<Resolver>, pos: usize, request: Request, choice: Choice) ResolutionProblem {
+    g.attempts.value == Format.max_choices ? ResolutionProblem.Limit()
+    g.attempts.replace(Count(value: g.attempts.value + 1));
+    start = g.requests.len();
+    remote = !vendored(request);
+    blob = remote ? | true => download(g, request, choice) | false => request.source;
+    blob.end == 0 ? ResolutionProblem.Fetch()
+    path = field(g.arena.text.slice(), blob.begin, blob.end, 0);
+    allow_local = starts_with(g.arena.text.slice(), request.url, Format.local);
+    metadata = Span(begin: path.end + 1, end: blob.end);
+    remote && (path.end == blob.end || !parse_rows(g, metadata, request.name, allow_local, false)) ?
+        ResolutionProblem.Metadata()
+    n = g.selected.len();
+    !g.selected.push_mut(Selection(request: request, choice: choice, path: path)) ? ResolutionProblem.Memory()
+    error = solve(g, pos + 1);
+    success(error) ? ResolutionProblem.None()
+    g.requests.truncate_mut(start);
+    g.selected.truncate_mut(n);
+    error
+}
+
+retry = (error: ResolutionProblem) bool {
+    error ? | .Conflict => true | .Cycle => true | _ => false
+}
+
+Trial = { choice: Choice, error: ResolutionProblem }
+
+// Try the lock before listing tags. Failed choices roll back all newly added
+// dependency edges, then try the next lower stable release.
+choose = (g: MutPtr<Resolver>, pos: usize, r: Request) ResolutionProblem {
+    vendored(r) || revision(g.arena.text.slice(), r.requirement) ?
+        attempt(g, pos, r, Choice(version: r.requirement, commit: r.requirement))
+    pin = locked(g, r);
+    saved = pin.commit.end == 0 ? | true => ResolutionProblem.Conflict() | false => attempt(g, pos, r, pin);
+    !retry(saved) ? saved
+    args = tag_args(g.arena.text.slice(), r.url);
+    refs = buffer(g, args, true);
+    refs.end == 0 ? ResolutionProblem.Tags()
+    last ::= Trial(choice: no_choice(), error: saved);
+    while(retry(last.error), {
+        found = best_release(g.arena.text.slice(), refs, r.requirement, last.choice);
+        found.commit.end == 0 ? last.error
+        issue = found.commit.same_name(g.arena.text.slice(), pin.commit) ?
+            | true => last.error
+            | false => attempt(g, pos, r, found);
+        last = Trial(choice: found, error: issue);
+    });
+    last.error
+}
+
+solve = (g: MutPtr<Resolver>, pos: usize) ResolutionProblem {
+    pos == g.requests.len() ? ResolutionProblem.None()
+    r = g.requests.at(pos);
+    match ::= no_choice();
+    i :: usize = 0;
+    while(i < g.selected.len(), {
+        prev = g.selected.at(i);
+        same = r.name.same_name(g.arena.text.slice(), prev.request.name);
+        shared = !vendored(r) && r.url.same_name(g.arena.text.slice(), prev.request.url);
+        (same && !same_product(g.arena.text.slice(), r, prev.request)) ||
+            (shared && !prev.choice.accepts(g.arena.text.slice(), r.requirement)) ? ResolutionProblem.Conflict()
+        same && has_cycle(g, r) ? ResolutionProblem.Cycle()
+        same ? solve(g, pos + 1)
+        match = shared ? | true => prev.choice | false => match;
+        i = i + 1;
+    });
+    match.commit.end != 0 ? attempt(g, pos, r, match)
+    choose(g, pos, r)
+}
+
+tag_args = (text: Slice<u8>, url: Span) CompilerTextBuffer {
+    writer().append_span(text, url).append_text(Format.end)
+}
+
+render_lock = (items: Ptr<Records<Selection>>, text: Slice<u8>) CompilerTextBuffer {
+    out ::= writer();
+    i :: usize = 0;
+    while(i < items.len(), {
+        pin = items.at(i);
+        r = pin.request;
+        out = vendored(r) ?
+            | true => out
+            | false => out.append_span(text, r.name).append_text(Format.tab)
+                          .append_span(text, r.url).append_text(Format.tab)
+                          .append_span(text, r.requirement).append_text(Format.tab)
+                          .append_span(text, r.source).append_text(Format.tab)
+                          .append_choice(r.owner.end == 0, Format.direct, Format.indirect).append_text(Format.tab)
+                          .append_span(text, pin.choice.version).append_text(Format.tab)
+                          .append_span(text, pin.choice.commit).newline();
+        i = i + 1;
+    });
+    out
+}
+
+pins = (g: MutPtr<Resolver>, path: Slice<u8>, update: bool) ResolutionProblem {
+    current = retain(g.arena, read_lock(path));
+    (current.end == 0 || !parse_rows(g, current, empty_span(), true, true)) ? ResolutionProblem.Lock()
+    count: usize = update ? | true => 0 | false => g.locks.len();
+    g.locks.truncate_mut(count);
+    error = solve(g, 0);
+    !success(error) ? error
+    next = render_lock(g.selected, g.arena.text.slice());
+    valid = !next.failed;
+    data = next.into_bytes();
+    unchanged = current.matches(g.arena.text.slice(), data.slice());
+    saved = valid && (unchanged || save_lock(path, data.slice()));
+    data.release();
+    !saved ? ResolutionProblem.Write()
+    ResolutionProblem.None()
+}
+
+resolve = (g: MutPtr<Resolver>, rows: Slice<u8>, root: Slice<u8>, update: bool) ResolutionProblem {
+    !g.arena.text.append_range_into(rows, 0, rows.len()) ? ResolutionProblem.Memory()
+    !parse_rows(g, Span(begin: 0, end: rows.len()), empty_span(), true, false) ? ResolutionProblem.Invalid()
+    i :: usize = 0;
+    while(i < g.requests.len() && vendored(g.requests.at(i)), { i = i + 1; });
+    i == g.requests.len() ? solve(g, 0)
+    path = writer().append_text(root).append_text(Format.lock);
+    ok = !path.failed;
+    bytes = path.into_bytes();
+    issue = ok ? | true => pins(g, bytes.slice(), update) | false => ResolutionProblem.Memory();
+    bytes.release();
+    issue
+}
+
+render = (g: Ptr<Resolver>, text: Slice<u8>, root: Slice<u8>, issue: ResolutionProblem) ResolvedPackages {
+    paths ::= writer();
+    edges ::= writer();
+    i :: usize = 0;
+    while(success(issue) && i < g.selected.len(), {
+        item = g.selected.at(i);
+        local = vendored(item.request);
+        paths = paths.append_span(text, item.request.name).append_text(Format.end)
+                     .append_if(root, local).append_if(Format.slash, local).append_span(text, item.path).append_text(Format.end);
+        i = i + 1;
+    });
+    i = 0;
+    while(success(issue) && i < g.requests.len(), {
+        request = g.requests.at(i);
+        edges = edges.append_span(text, request.owner).append_text(Format.end)
+                     .append_span(text, request.name).append_text(Format.end);
+        i = i + 1;
+    });
+    result = paths.failed || edges.failed ? | true => ResolutionProblem.Memory() | false => issue;
+    ResolvedPackages(paths: paths.into_bytes(), edges: edges.into_bytes(), error: result)
+}
+
+resolve_packages* = (rows: Slice<u8>, root: Slice<u8>, cache: Slice<u8>, update: bool) ResolvedPackages {
+    mem = system_allocator();
+    g ::= Resolver(attempts: Count(value: 0), arena: Arena(text: dyn_vec(mem)), cache: cache,
+                requests: records<Request>(mem), locks: records<Selection>(mem), selected: records<Selection>(mem));
+    issue = resolve(g, rows, root, update);
+    result = render(g, g.arena.text.slice(), root, issue);
+    g.arena.text.release();
+    g.requests.release();
+    g.locks.release();
+    g.selected.release();
+    result
+}
+
+resolution_message* = (issue: ResolutionProblem) Slice<u8> {
+    issue ?
+        | .None => ""
+        | .Invalid => diagnostic_message(DiagnosticCode.InvalidPackageDeclaration())
+        | .Metadata => diagnostic_message(DiagnosticCode.InvalidPackageMetadata())
+        | .Lock => diagnostic_message(DiagnosticCode.InvalidPackageLock())
+        | .Write => diagnostic_message(DiagnosticCode.PackageLockWriteFailed())
+        | .Tags => diagnostic_message(DiagnosticCode.PackageTagsFailed())
+        | .Fetch => diagnostic_message(DiagnosticCode.PackageFetchFailed())
+        | .Conflict => diagnostic_message(DiagnosticCode.PackageVersionConflict())
+        | .Cycle => diagnostic_message(DiagnosticCode.PackageDependencyCycle())
+        | .Memory => diagnostic_message(DiagnosticCode.PackageGraphAllocationFailed())
+        | .Limit => diagnostic_message(DiagnosticCode.PackageResolverLimit())
+}

@@ -1,0 +1,11 @@
+{WriterTrait} = @pkg.std.io
+{FileDescriptor} = @pkg.std.os
+{Socket} = @pkg.std.sock
+
+// Borrow a destination for runtime dispatch. Its owner keeps it open.
+WriterTarget* = | File: FileDescriptor | Network: Socket
+Writer* = { target*: WriterTarget }
+
+Writer.impl(WriterTrait, {
+    write_some*: (self: Writer, text: Slice<u8>, start: usize, length: usize) Res<usize>
+})

@@ -1,12 +1,89 @@
 {TypeId, no_type} = @pkg.local.primitives
-{Decimal, ExprId, Arguments, Argument, Assignment, MemoryOp, OperandData, LocalRef, Binary, Shift,
- FieldRef, SliceIndex, Tagged, StaticBytes, PayloadBinding, BindingKey, local_key, parameter_key} = @pkg.local.operands
-{FunctionId, SignatureTable, SourceText, source_text} = @pkg.local.signature_table
-{Records} = @pkg.local.storage
+{Decimal, ExprId, ResolvedFunction, Arguments, Argument, Assignment, MemoryOp, OperandData, LocalRef, Binary, Shift,
+ FieldRef, SliceIndex, Tagged, PayloadBinding, BindingKey, local_key, parameter_key} = @pkg.local.operands
+{SignatureTable, definition_source} = @pkg.local.signature_table
+{Records, Rows, records} = @pkg.local.storage
 {Index} = @pkg.local.index
-{Span, BindingOrigin, StringByte, read_string_byte} = @pkg.local.syntax
+{Span, BindingOrigin} = @pkg.local.syntax
+{SystemAllocator, DynVec, dyn_vec} = @pkg.local.mem
 
-LiteralSource = { | empty = "" }
+// IDs are stable for this emission. A view is borrowed only while emitting one
+// body, or after lowering has finished. The next append may move either buffer.
+ConstantId* = { index*: usize }
+ConstantEntry* = { range: Span, previous: usize }
+ConstantCount* = { value: usize }
+ConstantBucket* = { head: usize }
+PoolSize = { | buckets: usize = 127 }
+
+Constants* = {
+    data*: Slice<u8>, entries: Rows<ConstantEntry>, count: usize,
+
+    len* = (self: Ptr<Constants>) usize { self.count },
+    span* = (self: Ptr<Constants>, id: ConstantId) Span { self.entries.row(id.index).range },
+}
+
+constant_view* = (data: Slice<u8>, entries: Slice<u8>, count: usize) Constants {
+    Constants(data: data, entries: Rows<ConstantEntry>(bytes: entries), count: count)
+}
+
+find_constant = (entries: Slice<u8>, bytes: Slice<u8>, range: Span, head: usize) usize {
+    next ::= head;
+    while(next != 0, {
+        entry = record_at<ConstantEntry>(entries, next - 1);
+        range.same_name(bytes, entry.range) ? next
+        next = entry.previous;
+    });
+    0
+}
+
+constant_pool* = (mem: SystemAllocator) ConstantPool {
+    ConstantPool(bytes: dyn_vec(mem), entries: dyn_vec(mem), count: ConstantCount(value: 0), buckets: records<ConstantBucket>(mem))
+}
+
+ConstantPool* = {
+    bytes:: DynVec<SystemAllocator>, entries:: DynVec<SystemAllocator>, count:: ConstantCount,
+    buckets:: Records<ConstantBucket>,
+
+    // Move both vectors out for the duration of the backend call. No bytes
+    // are copied and no borrow survives a possible reallocation.
+    take_data* = (self: MutPtr<ConstantPool>) DynVec<SystemAllocator> { self.bytes.take_buffer() },
+    take_rows* = (self: MutPtr<ConstantPool>) DynVec<SystemAllocator> { self.entries.take_buffer() },
+    resume* = (self: MutPtr<ConstantPool>, bytes: DynVec<SystemAllocator>, rows: DynVec<SystemAllocator>) void {
+        self.bytes.replace(bytes).release();
+        self.entries.replace(rows).release()
+    },
+
+    len* = (self: MutPtr<ConstantPool>) usize { self.count.value },
+    start* = (self: MutPtr<ConstantPool>) usize { self.bytes.len() },
+    append* = (self: MutPtr<ConstantPool>, source: Slice<u8>, start: usize, count: usize) bool {
+        self.bytes.append_range_into(source, start, count)
+    },
+
+    // Intern the decoded tail, comparing actual bytes on hash collisions.
+    intern* = (self: MutPtr<ConstantPool>, start: usize) Res<ConstantId> {
+        range = Span(begin: start, end: self.bytes.len());
+        slot = range.symbol_hash(self.bytes.slice()) % PoolSize.buckets;
+        !self.buckets.fill_to_mut(PoolSize.buckets, ConstantBucket(head: 0)) ? Res.None()
+        head = self.buckets.at(slot).head;
+        found = find_constant(self.entries.slice(), self.bytes.slice(), range, head);
+        found != 0 ? {
+            storage = self.bytes.take_buffer();
+            self.bytes.replace(storage.truncate_bytes(start)).release();
+            Res.Some(ConstantId(index: found - 1))
+        }
+        index = self.count.value;
+        entry = ConstantEntry(range: range, previous: head);
+        self.entries.append(record_bytes<ConstantEntry>(entry)) ? .Some(_) => Res.None()
+        !self.buckets.set_mut(slot, ConstantBucket(head: index + 1)) ? Res.None()
+        self.count.replace(ConstantCount(value: index + 1));
+        Res.Some(ConstantId(index: index))
+    },
+    release* = (self: ConstantPool) void {
+        self.buckets.release();
+        self.entries.release();
+        self.bytes.release()
+    },
+}
 
 IrFlowId* = { index*: usize }
 IrLoop* = { condition*: ExprId, body*: IrFlowId }
@@ -14,7 +91,7 @@ IrArm* = { result*: ExprId, binding*: PayloadBinding }
 IrCaseTag* = { number*: usize }
 IrMatchArm* = { tags*: Arguments, exit*: IrArm }
 IrCapture* = { value*: ExprId, type_id*: TypeId }
-IrTestKind* = | Boolean | Optional | Address
+IrTestKind* = | Boolean | Optional | Address | Result
 IrTest* = {
     subject*: IrCapture, binding*: PayloadBinding, kind*: IrTestKind,
     is_boolean* = (self: IrTest) bool { self.kind ? | .Boolean => true | _ => false },
@@ -44,7 +121,7 @@ VerifiedControl* = {
     step* = (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep { self.steps.at(id.index - 1) },
     arm* = (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm { self.arms.at(arms.start + index) },
     tag* = (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize { self.tags.at(tags.start + index).number },
-    release* = (self: VerifiedControl) () {
+    release* = (self: VerifiedControl) void {
         self.steps.release();
         self.arms.release();
         self.tags.release()
@@ -58,7 +135,12 @@ verified_control* = (entry: IrFlowId, steps: Records<IrFlowStep>, arms: Records<
 
 BranchWhen* = | True | False
 IrBranch* = { condition*: IrOperand, right*: ExprId, when*: BranchWhen }
-IrSelection* = { test*: IrTest, when_true*: ExprId, when_false*: ExprId, result_type*: TypeId }
+IrSelection* = {
+    test*: IrTest, error*: PayloadBinding,
+    when_true*: ExprId, when_false*: ExprId, result_type*: TypeId,
+
+    is_result* = (self: IrSelection) bool { self.error.type_id.index != 0 },
+}
 IrTry* = { operand*: IrCapture, return_type*: TypeId }
 IrOperand* = { value*: ExprId, temporary_type*: TypeId }
 IrOperands* = { left*: IrOperand, right*: IrOperand }
@@ -66,7 +148,7 @@ IrOperands* = { left*: IrOperand, right*: IrOperand }
 IrReplace* = { replacement*: IrOperand, place*: ExprId }
 IrTemporarySlot* = { | first: usize = 0 | second: usize = 1 }
 IrMemoryTarget* = { op*: MemoryOp }
-IrCallTarget* = | Function: FunctionId | Memory: IrMemoryTarget
+IrCallTarget* = | Function: ResolvedFunction | Memory: IrMemoryTarget
 IrCallPlan* = { target*: IrCallTarget, arguments*: Arguments, capture_before*: usize, propagates*: u8 }
 // One operation per value. Calls carry their capture plan, branches retain
 // their lazy operands, and unresolved meta requests cannot be represented.
@@ -76,8 +158,7 @@ IrNode* =
     | Decimal: Decimal
     | Negate: ExprId
     | Tagged: Tagged
-    | StaticBytes: StaticBytes
-    | ByteArray: Span
+    | Constant: ConstantId
     | Consume: ExprId
     | Local: LocalRef
     | Call: IrCallPlan
@@ -105,12 +186,15 @@ IrValue* = {
     is_place* = (self: IrValue) bool {
         self.node ? | .Local(_) => true | .Parameter(_) => true | .Field(_) => true | _ => false
     },
+    is_unit_reference* = (self: IrValue) bool {
+        self.node ? | .Unit => true | _ => self.is_place()
+    },
     // Hosts can supply out-of-range values. A backend may already have
     // checked its binary arithmetic while selecting the instruction.
-    requires_range_check* = (self: IrValue, table: Ptr<SignatureTable>, unchecked_binary: bool) bool {
+    requires_range_check* = (self: IrValue, unchecked_binary: bool) bool {
         self.node ?
             | .Parameter(_) => true
-            | .Call(plan) => imported_call(table, plan.target)
+            | .Call(plan) => imported_call(plan.target)
             | .Binary(_) => unchecked_binary
             | .Negate(_) => true
             | _ => false
@@ -118,8 +202,8 @@ IrValue* = {
     is_simple* = (self: IrValue) bool { self.temporary_type.index == 0 },
 }
 
-imported_call = (table: Ptr<SignatureTable>, target: IrCallTarget) bool {
-    target ? | .Function(id) => table.at(id.index).body == 0 | .Memory(_) => false
+imported_call = (target: IrCallTarget) bool {
+    target ? | .Function(fn) => !fn.local() | .Memory(_) => false
 }
 
 binding_key* = (node: IrNode) usize {
@@ -147,7 +231,7 @@ VerifiedBody* = {
         self.values.set_mut(index, IrValue(span: expr.span, type_id: expr.type_id, node: IrNode.Integer(value),
             temporary_type: no_type(), propagates: 0))
     },
-    release* = (self: VerifiedBody) () {
+    release* = (self: VerifiedBody) void {
         self.values.release();
         self.operands.release();
         self.control.release()
@@ -172,15 +256,12 @@ BindingReads* = { key*: usize, last*: ExprId, count*: usize }
 // A body borrows its module's frozen signature rows. Both views expire
 // before the driver releases the module buffers.
 LoweredBody* = {
-    table*: SignatureTable,
+    table*: SignatureTable, constants*: Constants,
     source*: Slice<u8>,
     ir: VerifiedBody,
     binding_uses: Index,
 
-    string_bytes* = (self: Ptr<LoweredBody>, bytes: StaticBytes) LiteralBytes {
-        origin = source_text(self.table.sources(), self.source, bytes.file);
-        LiteralBytes(source: origin.text, span: bytes.literal.contents, length: bytes.literal.length, from_source: true)
-    },
+    binding_origin* = (self: Ptr<LoweredBody>) BindingOrigin { self.ir.origin },
 
     local_id* = (self: Ptr<LoweredBody>, name: Span) usize {
         self.ir.origin.local + (name.begin - self.ir.origin.shared)
@@ -213,6 +294,9 @@ LoweredBody* = {
         self.expr(value).node ? | .Call(plan) => Res.Some(plan) | _ => Res.None()
     },
 
+    // A nonzero IrValue.temporary_type marks a compound value. A call captures
+    // it only when slot < capture_before. For f(g(), h()) without propagation,
+    // C saves g() and inlines h(). JS already evaluates arguments left to right.
     call_operand* = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrOperand {
         value = self.argument(plan.arguments, slot).value;
         temporary_type = (slot < plan.capture_before) ?
@@ -222,16 +306,12 @@ LoweredBody* = {
     },
 
     expr* = (self: Ptr<LoweredBody>, value: ExprId) IrValue { self.ir.expr(value) },
-    is_unit_literal* = (self: Ptr<LoweredBody>, value: ExprId) bool {
-        self.expr(value).node ? | .Unit => true | _ => false
-    },
     type_of* = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.ir.type_of(value) },
     flow_step* = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.ir.control.step(id) },
     match_arm* = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.ir.control.arm(arms, index) },
     variant_tag* = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.ir.control.tag(tags, index) },
     argument* = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) Argument { self.ir.operands.argument(arguments, index) },
     entry* = (self: Ptr<LoweredBody>) IrFlowId { self.ir.control.first() },
-    byte_at* = (self: Ptr<LoweredBody>, index: usize) usize { self.ir.operands.byte_at(index) },
     expression_count* = (self: Ptr<LoweredBody>) usize { self.ir.expression_count() },
     // The use index groups all reads of one binding together, regardless of scope depth.
     binding_reads* = (self: Ptr<LoweredBody>, first: usize) Res<BindingReads> {
@@ -250,30 +330,22 @@ LoweredBody* = {
         after.index < last_binding_use(self.binding_uses, local_key(name))
     },
 
-    release* = (self: LoweredBody) () {
+    release* = (self: LoweredBody) void {
         self.ir.release();
         self.binding_uses.release()
     },
 }
 
-// Array spans address the body's byte arena. String spans address their
-// original file and advance by the encoded width of each decoded byte.
-LiteralBytes* = {
-    source*: Slice<u8>, span*: Span, length*: usize, from_source*: bool,
+IndexedBody* = {
+    ir: VerifiedBody, uses: Index,
 
-    read* = (self: Ptr<LiteralBytes>, body: Ptr<LoweredBody>, index: usize) StringByte {
-        self.from_source ? read_string_byte(self.source, index, self.span.end)
-        StringByte(value: body.byte_at(index), width: 1)
+    bind* = (self: IndexedBody, table: Ptr<SignatureTable>, index: usize, constants: Constants) LoweredBody {
+        source = definition_source(table.sources(), table.at(index));
+        LoweredBody(table: table.view(), source: source.text, constants: constants, ir: self.ir, binding_uses: self.uses)
     },
 }
 
-array_bytes* = (span: Span) LiteralBytes {
-    LiteralBytes(source: LiteralSource.empty, span: span, length: span.end - span.begin, from_source: false)
-}
-
-indexed_body* = (body: VerifiedBody, uses: Index, source: Slice<u8>, table: Ptr<SignatureTable>) LoweredBody {
-    LoweredBody(table: table.view(), source: source, ir: body, binding_uses: uses)
-}
+indexed_body* = (body: VerifiedBody, uses: Index) IndexedBody { IndexedBody(ir: body, uses: uses) }
 
 last_binding_use = (uses: Ptr<Index>, key: usize) usize {
     index = uses.lower_bound(key);

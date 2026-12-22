@@ -1,0 +1,73 @@
+{emit_retained} = @pkg.std.meta
+{system_allocator, DynVec, SystemAllocator} = @pkg.std.mem
+
+add = (x: usize, y: usize) usize { x + y }
+twice = (x: usize) usize {
+    // ZEN_RUNTIME_SOURCE_SENTINEL must never enter a retained artifact.
+    x == 0 ? 9
+    add(x, x)
+}
+sin: (x: f32) f32 = ffi(c.symbol("math.h", "sinf"))
+shade = (x: f32, y: f32) f32 { sin(x + y) }
+
+Point = { x: usize, y: usize }
+Choice = | Value: Point | Empty
+project = (choice: Choice) usize {
+    sum = (p: Point) usize { p.x + p.y }
+    choice ? | .Value(point) => sum(point) | .Empty => 0
+}
+
+fragment = (i: usize) Slice<u8> {
+    i == 0 ? [90, 0, 10]
+    "other"
+}
+pooled = (i: usize) Slice<u8> {
+    i == 1 ? "Z\0\n"
+    fragment(i)
+}
+
+literal = (i: usize) u8 {
+    text = "retained literal";
+    i < text.len() ? text[i]
+    0
+}
+
+same = (a: Slice<u8>, b: Slice<u8>) bool {
+    a.len() != b.len() || a.len() == 0 ? false
+    i :: usize = 0;
+    while(i < a.len(), {
+        a[i] != b[i] ? false
+        i = i + 1;
+    });
+    true
+}
+matches = (result: Res<DynVec<SystemAllocator>>, expected: Slice<u8>) bool {
+    result ? .Some(text) => {
+        ok = same(text.slice(), expected);
+        text.release();
+        ok
+    }
+    false
+}
+verify* = () u8 {
+    allocator = system_allocator();
+    !matches(@meta(twice).emit(Output.Js, allocator), @meta(twice).emit(Output.Js)) ? 1
+    !matches(@meta(twice).emit(Output.Wat, allocator), @meta(twice).emit(Output.Wat)) ? 2
+    !matches(@meta(twice).emit(Output.C, allocator), @meta(twice).emit(Output.C)) ? 3
+    !matches(@meta(twice).emit(Output.TextIr, allocator), @meta(twice).emit(Output.TextIr)) ? 4
+    !matches(@meta(twice).emit(Output.BackendIr, allocator), @meta(twice).ir()) ? 5
+    !matches(@meta(shade).emit(Output.Wgsl, allocator), @meta(shade).emit(Output.Wgsl)) ? 6
+    !matches(@meta(twice).emit(Output.MacArm64, allocator), @meta(twice).emit(Output.MacArm64)) ? 7
+    !matches(@meta(twice).emit(Output.MacObject, allocator), @meta(twice).emit(Output.MacObject)) ? 8
+    !matches(@meta(project).emit(Output.C, allocator), @meta(project).emit(Output.C)) ? 9
+    !matches(@meta(project).emit(Output.TextIr, allocator), @meta(project).emit(Output.TextIr)) ? 10
+    !matches(@meta(literal).emit(Output.C, allocator), @meta(literal).emit(Output.C)) ? 11
+    !matches(@meta(pooled).emit(Output.TextIr, allocator), @meta(pooled).emit(Output.TextIr)) ? 12
+    !matches(@meta(pooled).emit(Output.BackendIr, allocator), @meta(pooled).ir()) ? 13
+    !matches(@meta(pooled).emit(Output.Wat, allocator), @meta(pooled).emit(Output.Wat)) ? 14
+    !matches(@meta(pooled).emit(Output.Js, allocator), @meta(pooled).emit(Output.Js)) ? 15
+    !matches(@meta(pooled).emit(Output.C, allocator), @meta(pooled).emit(Output.C)) ? 16
+    !matches(@meta(pooled).emit(Output.MacArm64, allocator), @meta(pooled).emit(Output.MacArm64)) ? 17
+    !matches(@meta(pooled).emit(Output.MacObject, allocator), @meta(pooled).emit(Output.MacObject)) ? 18
+    0
+}

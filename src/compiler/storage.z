@@ -1,6 +1,3 @@
-write_record_bytes = (bytes: DynVec<SystemAllocator>, index: usize,
-                      source: Slice<u8>) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>> {
-    offset = index * source.len();
-    (offset == bytes.len()) ? bytes.append_owned(source)
-    bytes.overwrite(offset, source)
+write_record_bytes = (bytes: MutPtr<DynVec<SystemAllocator>>, index: usize, source: Slice<u8>) bool {
+    bytes.overwrite_into(index * source.len(), source)
 }

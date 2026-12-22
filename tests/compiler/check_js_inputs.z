@@ -1,0 +1,32 @@
+{SystemAllocator} = @pkg.local.mem
+{CompileOutput} = @pkg.local.outputs
+{BuildOptions} = @pkg.local.build
+{CompileRequest} = @pkg.local.compiler
+{Artifact, artifact} = @pkg.local.artifact
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{empty_span} = @pkg.local.syntax
+{IrWriter, ir_writer} = @pkg.local.ir_wire
+
+// check-js-compiler.mjs reads each slice after a little-endian u32 length.
+capture = (writer: MutPtr<IrWriter>, bytes: Slice<u8>) bool {
+    n ::= bytes.len();
+    i :: usize = 0;
+    while(i < 4, {
+        !writer.literal(n & 0xff) ? false
+        n = n / 256;
+        i = i + 1;
+    });
+    n == 0 && writer.append(bytes)
+}
+
+// Replace render_request only. Keep the real loader, header selection and import catalog.
+capture_inputs* = (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, request: CompileRequest,
+                   path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>, interface_source: Slice<u8>,
+                   interface_cst: Slice<u8>, header_source: Slice<u8>, header_cst: Slice<u8>) Res<Artifact, CompileError> {
+    writer ::= ir_writer(mem);
+    capture(writer, source) && capture(writer, cst) &&
+        capture(writer, interface_source) && capture(writer, interface_cst) &&
+        capture(writer, header_source) && capture(writer, header_cst) ? Res.Ok(artifact(writer.finish()))
+    writer.release();
+    Res.Err(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+}

@@ -7,11 +7,11 @@ SystemAllocator* = { min_alignment: usize }
 Allocation* = { address: Res<OwnedPtr<u8>>, size: usize }
 AllocatorTrait*<A> = {
     allocate: (allocator: MutPtr<A>, layout: Layout) Res<Allocation>,
-    free: (allocator: MutPtr<A>, allocation: Allocation) ()
+    free: (allocator: MutPtr<A>, allocation: Allocation) void
 }
 
 ReleasableTrait*<T> = {
-    release: (value: T) ()
+    release: (value: T) void
 }
 
 ByteStorageTrait*<T> = {
@@ -35,7 +35,7 @@ Allocation.impl(ByteStorageTrait, {
 
 SystemAllocator.impl(AllocatorTrait, {
     allocate*: (self: MutPtr<SystemAllocator>, layout: Layout) Res<Allocation>,
-    free*: (self: MutPtr<SystemAllocator>, allocation: Allocation) ()
+    free*: (self: MutPtr<SystemAllocator>, allocation: Allocation) void
 })
 
 // The allocator travels with the storage, including state changed by allocate.
@@ -69,12 +69,12 @@ reclaim = <A: AllocatorTrait>(self: Block<A>) A {
     owner
 }
 
-release* = <A: AllocatorTrait>(self: Block<A>) () { self.retire(); () }
+release* = <A: AllocatorTrait>(self: Block<A>) void { self.retire(); }
 
 // A vector owns its allocation. On failure, recover() returns the original vector.
 // append() keeps ownership with the caller. A false capacity_overflow means allocation failed.
 AppendError* = { capacity_overflow*: bool }
-DynVec*<A: AllocatorTrait> = { block: Block<A>, len: usize }
+DynVec*<A: AllocatorTrait> = { block:: Block<A>, len: usize }
 GrowFailure*<A: AllocatorTrait> = { vec: DynVec<A> }
 
 dyn_vec* = <A: AllocatorTrait>(allocator: A) DynVec<A> {
@@ -88,6 +88,12 @@ take_buffer* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>) DynVec<A> {
     self.replace(dyn_vec(self.block.allocator))
 }
 
+// Reuse the allocation on the next append.
+clear* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>) void {
+    old = self.take_buffer();
+    self.replace(old.truncate_bytes(0)).release()
+}
+
 recover* = <A: AllocatorTrait>(self: GrowFailure<A>) DynVec<A> { self.vec }
 
 len* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) usize { self.len }
@@ -98,7 +104,7 @@ slice* = <A: AllocatorTrait>(self: Ptr<DynVec<A>>) Slice<u8> {
     self.block.storage.address.slice_unchecked(self.len)
 }
 
-release* = <A: AllocatorTrait>(self: DynVec<A>) () { self.block.release() }
+release* = <A: AllocatorTrait>(self: DynVec<A>) void { self.block.release() }
 
 // Consuming updates return the vector or a recoverable failure.
 truncate_bytes* = <A: AllocatorTrait>(self: DynVec<A>, length: usize) DynVec<A> {
@@ -122,6 +128,12 @@ push* = <A: AllocatorTrait>(self: DynVec<A>, byte: u8) Res<DynVec<A>, GrowFailur
     required = self.len + 1;
     vec = self.reserve_for_append(required, Res.None()).try();
     Res.Ok(vec.append_byte(byte))
+}
+
+// Updating initialized bytes never grows the vector or transfers ownership.
+overwrite_into* = <A: AllocatorTrait>(self: MutPtr<DynVec<A>>, offset: usize, bytes: Slice<u8>) bool {
+    (self.len < offset || self.len - offset < bytes.len()) ? false
+    self.block.storage.write(offset, bytes)
 }
 
 overwrite* = <A: AllocatorTrait>(self: DynVec<A>, offset: usize, bytes: Slice<u8>) Res<DynVec<A>, GrowFailure<A>> {

@@ -1,0 +1,70 @@
+{SystemAllocator, DynVec} = @pkg.local.mem
+{CompileError} = @pkg.local.diagnostic
+{CompileOutput} = @pkg.local.outputs
+{Artifact} = @pkg.local.artifact
+{BuildOptions, Optimization, TargetOs} = @pkg.local.build
+{ModuleRanges} = @pkg.local.ast_module
+
+inspection_mac_output*: () CompileOutput
+default_output*: () CompileOutput
+incompatible_target*: (mode: CompileOutput, os: TargetOs) bool
+resolve_target*: (output: CompileOutput, options: BuildOptions) Res<BuildOptions>
+mac_object_output*: () CompileOutput
+web_output*: () CompileOutput
+
+// The host owns input bytes and their checked snapshots. The returned
+// artifact owns its bytes and no longer borrows any of these slices.
+ParsedSource* = { text*: Slice<u8>, rows*: Slice<u8> }
+CompilerInput* = { source*: ParsedSource, header*: ParsedSource, imports*: ParsedSource }
+CompilerBuilder* = { mem: SystemAllocator, mode: CompileOutput, options: BuildOptions }
+compiler*: () CompilerBuilder
+compiler_with_allocator*: (mem: SystemAllocator) CompilerBuilder
+CompilerBuilderTrait*<T> = {
+    target: (self: T, output: CompileOutput) T,
+    target_os: (self: T, os: TargetOs) T,
+    optimization: (self: T, level: Optimization) T,
+    build: (self: T, input: CompilerInput) Res<Artifact, CompileError>
+}
+
+CompilerBuilder.impl(CompilerBuilderTrait, {
+    target*: (self: CompilerBuilder, output: CompileOutput) CompilerBuilder,
+    target_os*: (self: CompilerBuilder, os: TargetOs) CompilerBuilder,
+    optimization*: (self: CompilerBuilder, level: Optimization) CompilerBuilder,
+    build*: (self: CompilerBuilder, input: CompilerInput) Res<Artifact, CompileError>
+})
+
+// Host requests use separate output descriptors. A plain --emit request
+// produces a library, even when its target OS is web.
+CompileRequest* = { header*: bool, executable*: bool, bindings*: bool, descriptor*: usize, inspection*: usize, separate_mac*: bool }
+render_request*: (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, request: CompileRequest,
+                  path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>, interface_source: Slice<u8>,
+                  interface_cst: Slice<u8>, header_source: Slice<u8>, header_cst: Slice<u8>) Res<Artifact, CompileError>
+
+// The snapshot comes from zen_host_snapshot_cst_checked for the same source.
+compile_module_with_headers*: (fd: usize, output: CompileOutput, source: Slice<u8>, cst: Slice<u8>,
+                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
+                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError>
+
+compile_with_allocator*: (mem: SystemAllocator, fd: usize, output: CompileOutput, build: BuildOptions, request: CompileRequest, path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>,
+                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
+                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError>
+
+PreparedModule* = {
+    entries: DynVec<SystemAllocator>, bodies: DynVec<SystemAllocator>, ranges: ModuleRanges, valid: bool,
+}
+prepare_module*: (mem: SystemAllocator, os: TargetOs, source: Slice<u8>, rows: Slice<u8>, header: Slice<u8>, header_rows: Slice<u8>,
+                 interface: Slice<u8>, interface_rows: Slice<u8>) PreparedModule
+release_prepared*: (input: PreparedModule) void
+render_header*: (mem: SystemAllocator, input: Ptr<PreparedModule>, source: Slice<u8>,
+                 header: Slice<u8>) Res<Artifact, CompileError>
+
+// A batch owns the immutable source, declaration and body arenas. Each
+// compilation supplies just its own dependency-ordered list of module ranges.
+ImportedAst* = { text*: Slice<u8>, entries: Slice<u8>, bodies: Slice<u8>, ranges*: Slice<u8>, selections: Slice<u8> }
+render_prepared*: (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, extract_header: bool, path: Slice<u8>, input: Ptr<PreparedModule>,
+                   source: Slice<u8>, header: Slice<u8>, imports: ImportedAst) Res<Artifact, CompileError>
+
+RegistryFiles* = { types:: Artifact, dispatch: Artifact }
+take_registry_types*: (files: MutPtr<RegistryFiles>) Artifact
+take_registry_dispatch*: (files: RegistryFiles) Artifact
+render_registry*: (os: TargetOs, source: Slice<u8>, rows: Slice<u8>, imports: ImportedAst) Res<RegistryFiles, CompileError>

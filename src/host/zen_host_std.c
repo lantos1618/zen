@@ -13,20 +13,22 @@
 
 static const char suffix[] = "/std/Package.z";
 // Keep the discovery buffer in initialized data for the native Mach-O linker.
+static char compiler[PATH_MAX] = "/";
 static char path[PATH_MAX] = "/";
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-// Search relative to the executable (up to zen/build/zen-package.*/zen).
+// Search relative to the executable (up to build/zen-package.*/zen).
 // Never fall back to an unrelated project's local tree.
 static void discover(void) {
 #ifdef __APPLE__
     char executable[PATH_MAX];
     uint32_t size = sizeof executable;
-    if (_NSGetExecutablePath(executable, &size) || !realpath(executable, path)) path[0] = 0;
+    if (_NSGetExecutablePath(executable, &size) || !realpath(executable, compiler)) compiler[0] = 0;
 #else
-    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
-    path[n > 0 ? n : 0] = 0;
+    ssize_t n = readlink("/proc/self/exe", compiler, sizeof compiler - 1);
+    compiler[n > 0 ? n : 0] = 0;
 #endif
+    memcpy(path, compiler, sizeof path);
     for (int up = 0; up < 4; ++up) {
         char *slash = strrchr(path, '/');
         if (!slash) break;

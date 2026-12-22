@@ -1,8 +1,5 @@
-aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>>
-c_free: (address: OwnedPtr<u8>) ()
-
-ffi.bind(aligned_alloc, c.symbol("stdlib.h", "aligned_alloc"))
-ffi.bind(c_free, c.symbol("stdlib.h", "free"))
+aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "aligned_alloc"))
+c_free: (address: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
 
 SystemLimits = { | pointer_alignment: usize = 8 | max_size: usize = 0x7fffffffffffffff }
 
@@ -20,9 +17,8 @@ empty_allocation = () Allocation { Allocation(address: Res.None(), size: 0) }
 
 take_address = (allocation: Allocation) Res<OwnedPtr<u8>> { allocation.address }
 
-free_system = (allocation: Allocation) () {
+free_system = (allocation: Allocation) void {
     take_address(allocation) ? .Some(address) => c_free(address)
-    ()
 }
 
 SystemAllocator.impl(AllocatorTrait, {
@@ -41,7 +37,7 @@ SystemAllocator.impl(AllocatorTrait, {
         Res.None()
     },
 
-    free = (self: MutPtr<SystemAllocator>, allocation: Allocation) () { free_system(allocation) }
+    free = (self: MutPtr<SystemAllocator>, allocation: Allocation) void { free_system(allocation) }
 })
 
 Allocation.impl(ByteStorageTrait, {

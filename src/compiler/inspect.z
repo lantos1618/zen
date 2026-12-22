@@ -1,0 +1,137 @@
+{view, visit, complete, discard_view, ViewState, ViewStatus, failed} = @pkg.local.inspection_view
+{EmitProduct, Definition} = @pkg.local.backend
+{Emission, emission, run} = @pkg.local.emission
+{artifact} = @pkg.local.artifact
+{TargetOs, BuildOptions} = @pkg.local.build
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{empty_span} = @pkg.local.syntax
+{emit_header} = @pkg.local.emit_header
+{new_C} = @pkg.local.emit_c
+{new_TextIr} = @pkg.local.emit_ir
+{new_Wat} = @pkg.local.emit_wat
+{web_entry} = @pkg.local.emit_web
+{new_MacArm64} = @pkg.local.emit_mac_arm64
+{new_Js} = @pkg.local.emit_js
+
+View = {
+    | js = "js"
+    | c = "c"
+    | ir = "ir"
+    | backend = "backend-ir"
+    | mac = "mac-arm64"
+    | wat = "wat"
+    | header = "zh"
+    | empty = ""
+}
+
+write_view: (sink: usize, name: Slice<u8>, bytes: Slice<u8>, error: Slice<u8>) bool =
+    ffi(c.symbol("zen_host_file.h", "zen_host_publish_inspection"))
+
+publish = (sink: usize, name: Slice<u8>, bytes: Slice<u8>, error: Slice<u8>) bool {
+    write_view(sink, name, bytes, error)
+}
+
+save_error = (sink: usize, name: Slice<u8>, error: CompileError) bool {
+    publish(sink, name, View.empty, record_bytes<CompileError>(error))
+}
+
+save_file = (sink: usize, name: Slice<u8>, output: Artifact) bool {
+    bytes = output.into_bytes();
+    ok = publish(sink, name, bytes.slice(), View.empty);
+    bytes.release();
+    ok
+}
+
+save = (sink: usize, name: Slice<u8>, result: Res<Artifact, CompileError>) bool {
+    result ? | .Ok(file) => save_file(sink, name, file) | .Err(error) => save_error(sink, name, error)
+}
+
+Views.impl(BackendTrait, {
+    include_callees = (self: Ptr<Views>) bool { true },
+    supports = (self: Ptr<Views>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+    emit = (self: MutPtr<Views>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        self.js.visit(self.scope, index, body);
+        self.c.visit(self.scope, index, body);
+        // The IR writer retains allocation failures for both views at finish.
+        self.ir.visit_body(index, body);
+        self.wat.visit(self.scope, index, body);
+        !self.request.separate_mac ? { self.mac.visit(self.scope, index, body); Res.None() }
+        Res.None()
+    },
+
+    finish = (self: Views, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        sink = self.request.sink;
+        separate = self.request.separate_mac;
+        entry = self.entry;
+        sources = table.sources();
+        versioned = self.ir.backend_view(table, deps);
+        header = save(sink, View.header, emit_header(table.mem(), sources.local, sources.header));
+        js = save(sink, View.js, self.js.complete(table, deps));
+        c = save(sink, View.c, self.c.complete(table, deps));
+        ir = save(sink, View.ir, self.ir.finish(table, deps));
+        backend = save(sink, View.backend, versioned);
+        mac = separate ?
+            | true => self.mac.discard_view()
+            | false => save(sink, View.mac, self.mac.complete(table, deps));
+        wat = self.wat.complete(table, deps);
+        !(header && js && c && ir && backend && mac) ? {
+            save(sink, View.wat, wat);
+            write_failure()
+        }
+        preview(sink, entry, wat)
+    },
+
+    release = (self: Views) void {
+        self.js.discard_view();
+        self.c.discard_view();
+        self.ir.release();
+        self.mac.discard_view();
+        self.wat.discard_view();
+    }
+})
+
+write_failure = () Res<Artifact, CompileError> { Res.Err(error_at(DiagnosticCode.WriteFailed(), empty_span())) }
+
+preview = (sink: usize, entry: bool, wat: Res<Artifact, CompileError>) Res<Artifact, CompileError> {
+    wat ? | .Ok(file) => preview_wat(sink, entry, file) | .Err(error) => preview_error(sink, error)
+}
+
+preview_error = (sink: usize, error: CompileError) Res<Artifact, CompileError> {
+    !save_error(sink, View.wat, error) ? write_failure()
+    Res.Err(error)
+}
+
+preview_wat = (sink: usize, entry: bool, file: Artifact) Res<Artifact, CompileError> {
+    bytes = file.into_bytes();
+    !publish(sink, View.wat, bytes.slice(), View.empty) ? { bytes.release(); write_failure() }
+    !entry ? { bytes.release(); Res.Err(error_at(DiagnosticCode.MissingWebEntry(), empty_span())) }
+    Res.Ok(artifact(bytes))
+}
+
+has_entry = (table: Ptr<SignatureTable>) bool {
+    index :: usize = 0;
+    while(index < table.len(), {
+        fn = table.at(index);
+        fn.exported != 0 && fn.body != 0 && web_entry(table, fn) ? true
+        index = index + 1;
+    });
+    false
+}
+
+inspect_outputs = (table: Ptr<SignatureTable>, scope: EmitScope, request: Inspection) Res<Artifact, CompileError> {
+    entry = has_entry(table);
+    // Library WAT is still useful when an editor buffer has no main yet.
+    selected = entry ? | true => scope | false =>
+        EmitScope(request: scope.request, root: scope.root, build: scope.build, product: EmitProduct.Library());
+    mac = EmitScope(request: scope.request, root: scope.root, build: scope.build.with_target_os(TargetOs.MacOS()), product: EmitProduct.Library());
+    views = Views(request: request, scope: selected, entry: entry, js: view<Js>(new_Js(selected, table)),
+        c: view<C>(new_C(selected, table)), ir: new_TextIr(selected, table),
+        mac: view<MacArm64>(new_MacArm64(mac, table)),
+        wat: view<Wat>(new_Wat(selected, table)));
+    emission<Views>(views, table, selected).run(table)
+}
+
+save_mac = (sink: usize, result: Res<Artifact, CompileError>) Res<CompileError> {
+    save(sink, View.mac, result) ? Res.None()
+    Res.Some(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+}

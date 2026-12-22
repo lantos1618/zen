@@ -1,0 +1,360 @@
+{memcpy, fileno, tmpfile, fclose, open, close, mkdir, mkdtemp, mkstemp, link, unlink, rename,
+ readdir, closedir} = @pkg.local.posix
+{target} = @pkg.builtin
+{Ascii, Span, ascii_digit} = @pkg.local.syntax
+{native_stat} = @pkg.local.native_host
+{path_limit, host_target} = @pkg.local.zen_host_std
+{spawn_isolated, host_errno} = @pkg.local.zen_host_tools
+{raw_address, raw_string, raw_slice, raw_alloc, raw_free, load_byte, store_byte, store_word} = @pkg.local.zen_host_memory
+
+open_at: (dir: i32, name: usize, flags: i32) i32 = ffi(c.symbol("zen_host_posix.h", "openat"))
+unlink_at: (dir: i32, name: usize, flags: i32) i32 = ffi(c.symbol("zen_host_posix.h", "unlinkat"))
+directory: (fd: i32) usize = ffi(c.symbol("zen_host_posix.h", "fdopendir"))
+seek: (fd: i32, offset: usize, origin: i32) usize = ffi(c.symbol("zen_host_posix.h", "lseek"))
+truncate: (fd: i32, offset: usize) i32 = ffi(c.symbol("zen_host_posix.h", "ftruncate"))
+read_at: (fd: i32, out: usize, size: usize, offset: usize) usize = ffi(c.symbol("zen_host_posix.h", "pread"))
+write_once: (fd: i32, bytes: Slice<u8>, start: usize, count: usize) usize = ffi(.ByteRange, c.symbol("unistd.h", "write"))
+
+Git = {
+    | manifest = "packages.lock\0"
+    | metadata_limit: usize = 4194304
+    | revision: usize = 40
+    | not_found: i32 = 2
+    | exists: i32 = 17
+    | seek_end: i32 = 2
+    | failed: usize = 0xffffffffffffffff
+    | permissions: u32 = 0x1c0
+    | https = "https://"
+    | file = "file:///"
+    | init = "init\0-q\0--bare\0--template=\0"
+    | fetch = "fetch\0-q\0--depth=1\0--no-tags\0--no-recurse-submodules\0--\0"
+    | list = "ls-tree\0--name-only\0"
+    | read = "cat-file\0blob\0"
+    | tags = "ls-remote\0--tags\0--\0"
+    | environment = "PATH=/usr/bin:/bin\0TMPDIR=/tmp\0GIT_TERMINAL_PROMPT=0\0GIT_CONFIG_NOSYSTEM=1\0GIT_CONFIG_GLOBAL=/dev/null\0GIT_ALLOW_PROTOCOL=https:file\0"
+}
+
+same = (bytes: Slice<u8>, name: Slice<u8>) bool {
+    Span(begin: 0, end: bytes.len()).matches(bytes, name)
+}
+
+valid_url = (url: Slice<u8>) bool {
+    !(Git.https.len() < url.len()) ? false
+    prefix = Span(begin: 0, end: Git.https.len());
+    first = url[prefix.end];
+    remote = prefix.matches(url, Git.https) && first != '/' && first != '?' && first != '#';
+    !(remote || prefix.matches(url, Git.file)) ? false
+    i ::= prefix.end;
+    while(i < url.len(), {
+        (url[i] == 13 || url[i] == 10 || url[i] == 9) ? false
+        i = i + 1;
+    });
+    true
+}
+
+valid_commit = (bytes: Slice<u8>) bool {
+    bytes.len() != Git.revision ? false
+    i :: usize = 0;
+    while(i < bytes.len(), {
+        c = bytes[i] | Ascii.case_bit;
+        !ascii_digit(bytes[i]) && (c < Ascii.lower_a || Ascii.lower_f < c) ? false
+        i = i + 1;
+    });
+    true
+}
+
+valid_source = (bytes: Slice<u8>) bool {
+    end = bytes.len();
+    (end < 3 || !Span(begin: end - 2, end: end).matches(bytes, ".z")) ? false
+    begin :: usize = 0;
+    while(begin < end, {
+        i ::= begin;
+        while(i < end && bytes[i] != '/', {
+            c = bytes[i];
+            (c == ':' || c == 92 || c == 13 || c == 10) ? false
+            i = i + 1;
+        });
+        part = Span(begin: begin, end: i);
+        (i == begin || bytes[begin] == '-' || part.matches(bytes, ".") || part.matches(bytes, "..")) ? false
+        begin = i + 1;
+    });
+    true
+}
+
+single = (bytes: Slice<u8>) bool {
+    n = bytes.len();
+    n != 0 && bytes[n - 1] == 0 && raw_string(raw_address(bytes)).len() == n - 1
+}
+
+// Bound all parts before adding their lengths. The zeroed final byte
+// terminates the path or Git object reference.
+join = (a: Slice<u8>, b: Slice<u8>, c: Slice<u8>) usize {
+    limit = path_limit();
+    (!(a.len() < limit) || !(b.len() < limit) || !(c.len() < limit)) ? 0
+    n = a.len() + b.len() + c.len();
+    !(n < limit) ? 0
+    out = raw_alloc(n + 1);
+    out == 0 ? 0
+    append(out, a);
+    append(out + a.len(), b);
+    append(out + a.len() + b.len(), c);
+    out
+}
+
+append = (to: usize, bytes: Slice<u8>) void {
+    bytes.len() == 0 ? {}
+    memcpy(to, raw_address(bytes), bytes.len());
+}
+
+directory_name* = (entry: usize) usize {
+    offset: usize = target.os ? | .MacOS => 21 | _ => 19;
+    entry + offset
+}
+
+// Open directories relative to the parent descriptor and reject symlinks.
+// A changed directory entry must never redirect cleanup outside the work tree.
+remove_tree* = (path: usize) bool {
+    cwd: i32 = target.os ? | .MacOS => -2 | _ => -100;
+    remove_entry(cwd, path, open_flags(true))
+}
+
+open_flags = (dir: bool) i32 {
+    // O_NOFOLLOW combined with O_DIRECTORY or O_NONBLOCK, respectively.
+    mac = target.os ? | .MacOS => true | _ => false;
+    mac ? { dir ? 0x100100
+        0x104 }
+    same(raw_string(host_target()), "linux_arm64") ? { dir ? 0xc000
+        0x8800 }
+    dir ? 0x30000
+    0x20800
+}
+
+remove_entry = (parent: i32, name: usize, flags: i32) bool {
+    unlink_at(parent, name, 0) == 0 ? true
+    fd = open_at(parent, name, flags);
+    fd < 0 ? false
+    dir = directory(fd);
+    dir == 0 ? { close(fd); false }
+    entry ::= readdir(dir);
+    ok ::= true;
+    while(entry != 0 && ok, {
+        child = directory_name(entry);
+        ok = same(raw_string(child), ".") || same(raw_string(child), "..") || remove_entry(fd, child, flags);
+        entry = readdir(dir);
+    });
+    remove_dir: i32 = target.os ? | .MacOS => 0x80 | _ => 0x200;
+    closedir(dir) == 0 && ok && unlink_at(parent, name, remove_dir) == 0
+}
+
+// Only fixed argument lists are split. A URL, object ID or filename always
+// occupies exactly one argv slot, regardless of whitespace or punctuation.
+put_words = (base: usize, first: usize, words: Slice<u8>) usize {
+    at ::= first;
+    i :: usize = 0;
+    while(i < words.len(), {
+        store_word(base, at, raw_address(words) + i);
+        at = at + 1;
+        while(words[i] != 0, { i = i + 1; });
+        i = i + 1;
+    });
+    at
+}
+
+run = (repo: usize, command: Slice<u8>, first: usize, second: usize, third: usize, output: i32) bool {
+    // Reserve 3 prefix slots and 3 user arguments plus NULL. Each command
+    // byte is an upper bound on its number of argument slots.
+    n = 7 + command.len();
+    args = raw_alloc((n + Git.environment.len() + 1) * 8);
+    args == 0 ? false
+    env = args + n * 8;
+    put_words(env, 0, Git.environment);
+    store_word(args, 0, raw_address("git\0"));
+    store_word(args, 1, raw_address("-C\0"));
+    store_word(args, 2, repo);
+    start: usize = repo == 0 ? | true => 1 | false => 3;
+    index = put_words(args, start, command);
+    store_word(args, index, first);
+    store_word(args, index + 1, second);
+    store_word(args, index + 2, third);
+    ok = spawn_isolated(args, env, output);
+    raw_free(args);
+    ok
+}
+
+blob = (repo: usize, commit: usize, source: usize, fd: i32) bool {
+    reference = join(raw_string(commit), "^{commit}:", raw_string(source));
+    reference == 0 ? false
+    ok = run(repo, Git.read, reference, 0, 0, fd);
+    raw_free(reference);
+    ok
+}
+
+metadata = (repo: usize, commit: usize, fd: i32) bool {
+    // An absent manifest is valid. An unreadable object is a fetch error.
+    manifest = raw_address(Git.manifest);
+    !run(repo, Git.list, commit, raw_address("--\0"), manifest, fd) ? false
+    n = seek(fd, 0, Git.seek_end);
+    n == 0 ? true
+    n != Git.failed && truncate(fd, 0) == 0 && seek(fd, 0, 0) == 0 && blob(repo, commit, manifest, fd)
+}
+
+Package = {
+    url: usize, commit: usize, source: usize,
+
+    valid = (self: Package) bool {
+        valid_url(raw_string(self.url)) && valid_commit(raw_string(self.commit)) && valid_source(raw_string(self.source))
+    },
+
+    fetch = (self: Package, path: usize, out: i32, deps: i32) bool {
+        repo = join(raw_string(path), ".git.XXXXXX", "");
+        repo == 0 ? false
+        mkdtemp(repo) == 0 ? { raw_free(repo); false }
+        ok = run(repo, Git.init, 0, 0, 0, -1) && run(repo, Git.fetch, self.url, self.commit, 0, -1) &&
+            blob(repo, self.commit, self.source, out) && (deps < 0 || metadata(repo, self.commit, deps));
+        remove_tree(repo);
+        raw_free(repo);
+        ok
+    },
+}
+
+TempFile = {
+    path: usize, fd: i32,
+
+    publish = (self: TempFile, dest: usize, ok: bool) bool {
+        self.fd < 0 ? { raw_free(self.path); false }
+        saved = close(self.fd) == 0 && ok && rename(self.path, dest) == 0;
+        !saved ? { unlink(self.path); raw_free(self.path); false }
+        raw_free(self.path);
+        true
+    },
+}
+
+beside = (dest: usize) TempFile {
+    path = join(raw_string(dest), ".XXXXXX", "");
+    fd: i32 = path == 0 ? | true => -1 | false => mkstemp(path);
+    TempFile(path: path, fd: fd)
+}
+
+fetch_package* = (destination: usize, url: usize, commit: usize, source: usize) bool {
+    package = Package(url: url, commit: commit, source: source);
+    (destination == 0 || load_byte(destination) == 0 || !package.valid()) ? false
+    // Reserve an exclusive mode-0600 destination before invoking Git.
+    file = beside(destination);
+    file.fd < 0 ? { raw_free(file.path); false }
+    fresh = link(file.path, destination) == 0;
+    unlink(file.path);
+    raw_free(file.path);
+    ok = fresh && package.fetch(destination, file.fd, -1);
+    closed = close(file.fd) == 0;
+    fresh && !(ok && closed) ? { unlink(destination); false }
+    fresh
+}
+
+GitData* = {
+    address: usize, size: usize,
+    valid* = (self: GitData) bool { self.address != 0 },
+    bytes* = (self: GitData) Slice<u8> { raw_slice(self.address, self.size) },
+    release* = (self: GitData) void { raw_free(self.address) },
+}
+
+failed = () GitData { GitData(address: 0, size: 0) }
+
+packet = (fd: i32, path: usize) GitData {
+    prefix: usize = path == 0 ? | true => 0 | false => raw_string(path).len() + 1;
+    n: usize = fd < 0 ? | true => 0 | false => seek(fd, 0, Git.seek_end);
+    Git.metadata_limit < n ? failed()
+    out = raw_alloc(prefix + n + 1);
+    out == 0 ? failed()
+    path != 0 && memcpy(out, path, prefix) != out ? { raw_free(out); failed() }
+    n != 0 && read_at(fd, out + prefix, n, 0) != n ? { raw_free(out); failed() }
+    GitData(address: out, size: prefix + n)
+}
+
+git_tags* = (url: Slice<u8>) GitData {
+    (!single(url) || !valid_url(raw_string(raw_address(url)))) ? failed()
+    file = tmpfile();
+    file == 0 ? failed()
+    fd = fileno(file);
+    data = run(0, Git.tags, raw_address(url), 0, 0, fd) ? | true => packet(fd, 0) | false => failed();
+    fclose(file);
+    data
+}
+
+read_data = (file: usize, path: usize) GitData {
+    fd = open(file, open_flags(false));
+    fd < 0 ? {
+        path == 0 && host_errno() == Git.not_found ? packet(fd, 0)
+        failed()
+    }
+    data = packet(fd, path);
+    close(fd);
+    data
+}
+
+read_lock* = (path: Slice<u8>) GitData {
+    !single(path) ? failed()
+    read_data(raw_address(path), 0)
+}
+
+save_lock* = (path: Slice<u8>, data: Slice<u8>) bool {
+    (!single(path) || Git.metadata_limit < data.len()) ? false
+    file = beside(raw_address(path));
+    file.publish(raw_address(path), !(file.fd < 0) && write_once(file.fd, data, 0, data.len()) == data.len())
+}
+
+ensure_dir = (path: usize) bool {
+    mkdir(path, Git.permissions) == 0 || (host_errno() == Git.exists && native_stat(-2, path).directory)
+}
+
+parents = (path: usize, start: usize) bool {
+    i ::= start;
+    while(load_byte(path + i) != 0, {
+        load_byte(path + i) == '/' && !make_parent(path, i) ? false
+        i = i + 1;
+    });
+    true
+}
+
+make_parent = (path: usize, end: usize) bool {
+    store_byte(path + end, 0);
+    ok = ensure_dir(path);
+    store_byte(path + end, '/');
+    ok
+}
+
+cached = (package: Package, root: usize, path: usize, meta: usize) bool {
+    (path == 0 || meta == 0 || !ensure_dir(root) || !parents(path, raw_string(root).len() + 1)) ? false
+    existing = native_stat(-2, path);
+    existing.ok ? existing.regular
+    host_errno() != Git.not_found ? false
+    out = beside(path);
+    deps = beside(meta);
+    ok = !(out.fd < 0) && !(deps.fd < 0) && package.fetch(path, out.fd, deps.fd);
+    out.publish(path, deps.publish(meta, ok))
+}
+
+checkout* = (cache: Slice<u8>, args: Slice<u8>) GitData {
+    (cache.len() == 0 || !(cache.len() < path_limit()) || args.len() == 0 || args[args.len() - 1] != 0) ? failed()
+    i :: usize = 0;
+    while(i < cache.len(), {
+        cache[i] == 0 ? failed()
+        i = i + 1;
+    });
+    url = raw_address(args);
+    end = url + args.len();
+    commit = url + raw_string(url).len() + 1;
+    commit == end ? failed()
+    source = commit + raw_string(commit).len() + 1;
+    (source == end || source + raw_string(source).len() + 1 != end) ? failed()
+    package = Package(url: url, commit: commit, source: source);
+    !package.valid() ? failed()
+    root = join(cache, "/zen-", raw_string(commit));
+    root == 0 ? failed()
+    path = join(raw_string(root), "/", raw_string(source));
+    meta = join(raw_string(root), "/", "packages.lock");
+    data = cached(package, root, path, meta) ? | true => read_data(meta, path) | false => failed();
+    raw_free(meta);
+    raw_free(path);
+    raw_free(root);
+    data
+}

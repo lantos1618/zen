@@ -1,0 +1,11 @@
+{Module, target} = @pkg.builtin
+{platform_println} = provider()
+
+provider = () Module {
+    target.os ?
+        | .Web => @pkg.std.stdout_web
+        | .Windows => @pkg.std.stdout_stdio
+        | _ => @pkg.std.stdout_native
+}
+
+println = (message: Slice<u8>) bool { platform_println(message) }

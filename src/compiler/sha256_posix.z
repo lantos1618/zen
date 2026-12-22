@@ -1,6 +1,6 @@
 // Portable outputs get their digest implementation from the embedding host.
-hash: (bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>>
-ffi.bind(hash, c.symbol("zen_host_sha256.h", "zen_host_sha256"))
+hash: (bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> =
+    ffi(c.symbol("zen_host_sha256.h", "zen_host_sha256"))
 
 platform_digest* = (bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> {
     hash(bytes, offset, length)

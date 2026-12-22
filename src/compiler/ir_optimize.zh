@@ -1,6 +1,9 @@
-{VerifiedBody, LoweredBody} = @pkg.local.ir
+{VerifiedBody, IndexedBody} = @pkg.local.ir
 {IrOptions} = @pkg.local.build
 {CompileError} = @pkg.local.diagnostic
 {SignatureTable} = @pkg.local.signature_table
+{BinaryOp, TypeId} = @pkg.local.primitives
 
-optimize_body*: (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError>
+evaluate_integer*: (op: BinaryOp, left: usize, right: usize, ty: TypeId) Res<usize>
+shift_word*: (operand: usize, count: usize, ty: TypeId) usize
+optimize_body*: (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>) Res<IndexedBody, CompileError>

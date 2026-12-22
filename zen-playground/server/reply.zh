@@ -1,5 +1,9 @@
-{Socket} = @pkg.std.sock
+{DynVec, SystemAllocator} = @pkg.std.mem
+{HttpField} = @pkg.std.http
 
-respond*: (client: Socket, status: usize, mime: Slice<u8>, body: Slice<u8>) bool
-problem*: (client: Socket, status: usize, message: Slice<u8>) bool
-compiled*: (client: Socket, success: bool, output: Slice<u8>, microseconds: usize) bool
+artifact*: (out: MutPtr<DynVec<SystemAllocator>>, path: Slice<u8>, extension: HttpField, body: Slice<u8>) bool
+preview_worker*: (out: MutPtr<DynVec<SystemAllocator>>, body: Slice<u8>) bool
+page*: (out: MutPtr<DynVec<SystemAllocator>>, body: Slice<u8>, models: bool) bool
+respond*: (out: MutPtr<DynVec<SystemAllocator>>, status: usize, mime: Slice<u8>, body: Slice<u8>) bool
+problem*: (out: MutPtr<DynVec<SystemAllocator>>, status: usize, message: Slice<u8>) bool
+compiled*: (out: MutPtr<DynVec<SystemAllocator>>, success: bool, output: Slice<u8>, microseconds: usize) bool

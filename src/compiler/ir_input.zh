@@ -1,0 +1,8 @@
+{SignatureTable} = @pkg.local.signature_table
+{EmitScope} = @pkg.local.backend
+{IndexedBody, ConstantPool} = @pkg.local.ir
+{CompileError} = @pkg.local.diagnostic
+
+// The compiler lowers a checked definition. The native emitter library
+// supplies this same interface from an immutable IR image.
+load_definition*: (table: Ptr<SignatureTable>, index: usize, scope: EmitScope, pool: MutPtr<ConstantPool>) Res<IndexedBody, CompileError>

@@ -148,7 +148,7 @@ MachBytes* = {
         span.same_name_in(self.buf.slice(), source, other)
     },
 
-    release* = (self: MachBytes) () { self.buf.release() },
+    release* = (self: MachBytes) void { self.buf.release() },
 
     name16* = (self: MutPtr<MachBytes>, name: Slice<u8>) bool {
         self.write(name) && self.zeros(16 - name.len())

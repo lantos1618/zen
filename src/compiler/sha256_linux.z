@@ -1,27 +1,18 @@
+{close} = @pkg.local.posix
 {HashSize} = @pkg.local.sha256
 
 // AF_ALG handles SHA-256 without adding a crypto library to the bootstrap.
 Hash = { | name = "sha256" }
 
-open_algorithm: () i32
-bind_hash: (fd: i32, name: Slice<u8>) i32
-accept_operation: (fd: i32) i32
-send_range: (fd: i32, bytes: Slice<u8>, offset: usize, length: usize) bool
-receive_exact: (fd: i32, out: OwnedPtr<u8>, length: usize) Res<OwnedPtr<u8>>
-valid_slice: (bytes: Slice<u8>) bool
-close: (fd: i32) i32
-malloc: (size: usize) Res<OwnedPtr<u8>>
-free: (ptr: OwnedPtr<u8>) ()
-
-ffi.bind(open_algorithm, c.symbol("zen_host_sha256.h", "zen_linux_alg_socket"))
-ffi.bind(bind_hash, c.symbol("zen_host_sha256.h", "zen_linux_bind_hash"))
-ffi.bind(accept_operation, c.symbol("zen_host_sha256.h", "zen_linux_accept_cloexec"))
-ffi.bind(send_range, c.symbol("zen_host_sha256.h", "zen_linux_send_range"))
-ffi.bind(receive_exact, c.symbol("zen_host_sha256.h", "zen_linux_receive_exact"))
-ffi.bind(valid_slice, c.symbol("zen_host_sha256.h", "zen_linux_valid_slice"))
-ffi.bind(close, c.symbol("unistd.h", "close"))
-ffi.bind(malloc, c.symbol("stdlib.h", "malloc"))
-ffi.bind(free, c.symbol("stdlib.h", "free"))
+open_algorithm: () i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_alg_socket"))
+bind_hash: (fd: i32, name: Slice<u8>) i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_bind_hash"))
+accept_operation: (fd: i32) i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_accept_cloexec"))
+send_range: (fd: i32, bytes: Slice<u8>, offset: usize, length: usize) bool =
+    ffi(c.symbol("zen_host_sha256.h", "zen_linux_send_range"))
+receive_exact: (fd: i32, out: OwnedPtr<u8>, length: usize) Res<OwnedPtr<u8>> =
+    ffi(c.symbol("zen_host_sha256.h", "zen_linux_receive_exact"))
+valid_slice: (bytes: Slice<u8>) bool = ffi(c.symbol("zen_host_sha256.h", "zen_linux_valid_slice"))
+malloc: (size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "malloc"))
 
 open_sha256 = () i32 {
     provider = open_algorithm();
@@ -32,14 +23,10 @@ open_sha256 = () i32 {
     op
 }
 
-exchange = (op: i32, bytes: Slice<u8>, offset: usize, length: usize, out: OwnedPtr<u8>) Res<OwnedPtr<u8>> {
-    send_range(op, bytes, offset, length) ? receive_exact(op, out, HashSize.sha256)
-    free(out);
-    Res.None()
-}
-
 digest = (op: i32, bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> {
-    malloc(HashSize.sha256) ? .Some(out) => exchange(op, bytes, offset, length, out)
+    !send_range(op, bytes, offset, length) ? Res.None()
+    // receive_exact takes ownership of the allocation, including on failure.
+    malloc(HashSize.sha256) ? .Some(out) => receive_exact(op, out, HashSize.sha256)
     Res.None()
 }
 

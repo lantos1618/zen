@@ -1,0 +1,117 @@
+{memcpy, getenv, access, realpath} = @pkg.local.posix
+{target} = @pkg.builtin
+{Span} = @pkg.local.syntax
+{raw_address, raw_string, raw_alloc, raw_free, load_byte, store_byte, store_word, process_once} = @pkg.local.zen_host_memory
+
+image_path: (buffer: usize, capacity: usize) i32 = ffi(c.symbol("zen_host_posix.h", "_NSGetExecutablePath"))
+read_link: (path: usize, out: usize, count: usize) usize = ffi(c.symbol("zen_host_posix.h", "readlink"))
+system_name: (out: usize) i32 = ffi(c.symbol("zen_host_posix.h", "uname"))
+
+Install = {
+    | suffix = "/std/Package.z\0"
+    | directory = "/std"
+    | parents: usize = 4
+    | read: i32 = 4
+    | system_bytes: usize = 2048
+}
+
+path_limit* = () usize { target.os ? | .MacOS => 1024 | _ => 4096 }
+
+darwin_image = (compiler: usize, scratch: usize) bool {
+    size = scratch + path_limit();
+    store_word(size, 0, path_limit());
+    image_path(scratch, size) == 0 && realpath(scratch, compiler) != 0
+}
+
+proc_image = (compiler: usize) bool {
+    n = read_link(raw_address("/proc/self/exe\0"), compiler, path_limit() - 1);
+    n != 0 && n < path_limit()
+}
+
+locate = (compiler: usize, path: usize) bool {
+    (target.os ? | .MacOS => true | _ => false) ? darwin_image(compiler, path)
+    proc_image(compiler)
+}
+
+// Check at most four ancestors, including paths such as build/zen-package.*/zen.
+// Never search the caller's working directory for a replacement std tree.
+find_standard = (compiler: usize, path: usize) bool {
+    end ::= raw_string(compiler).len();
+    memcpy(path, compiler, end);
+    up :: usize = 0;
+    while(up < Install.parents, {
+        while(end != 0 && load_byte(path + end - 1) != '/', { end = end - 1; });
+        end == 0 ? false
+        end = end - 1;
+        !(path_limit() < end + Install.suffix.len()) && check_manifest(path, end) ? true
+        up = up + 1;
+    });
+    false
+}
+
+check_manifest = (path: usize, end: usize) bool {
+    memcpy(path + end, raw_address(Install.suffix), Install.suffix.len());
+    access(path, Install.read) != 0 ? false
+    store_byte(path + end + Install.directory.len(), 0);
+    true
+}
+
+// Publish the two adjacent strings as one immutable allocation. If multiple
+// workers race on first use, all retain the winner's address for process life.
+installation = () usize {
+    found = process_once(0);
+    found != 0 ? found
+    compiler = raw_alloc(2 * path_limit() + 8);
+    compiler == 0 ? 0
+    path = compiler + path_limit();
+    ok = locate(compiler, path);
+    !ok ? { raw_free(compiler); 0 }
+    available = find_standard(compiler, path);
+    first: u8 = available ? | true => load_byte(path) | false => 0;
+    store_byte(path, first);
+    chosen = process_once(compiler);
+    chosen == compiler ? compiler
+    raw_free(compiler);
+    chosen
+}
+
+compiler_path* = () usize { installation() }
+
+std_root* = () usize {
+    configured = getenv(raw_address("ZEN_STD\0"));
+    configured != 0 && load_byte(configured) != 0 ? configured
+    compiler = installation();
+    compiler == 0 ? 0
+    path = compiler + path_limit();
+    load_byte(path) == 0 ? 0
+    path
+}
+
+host_target* = () usize {
+    info = raw_alloc(Install.system_bytes);
+    info == 0 ? target_name("")
+    offset: usize = target.os ? | .MacOS => 1024 | _ => 260;
+    name = system_name(info) == 0 ?
+        | true => target_name(raw_string(info + offset))
+        | false => target_name("");
+    raw_free(info);
+    name
+}
+
+target_name = (machine: Slice<u8>) usize {
+    name = Span(begin: 0, end: machine.len());
+    arm = name.matches(machine, "arm64") || name.matches(machine, "aarch64");
+    intel = name.matches(machine, "x86_64");
+    arm ? { target.os ?
+        | .MacOS => raw_address("macos_arm64\0")
+        | .Linux => raw_address("linux_arm64\0")
+        | _ => raw_address("posix_arm64\0") }
+    intel ? { target.os ?
+        | .MacOS => raw_address("macos_x86_64\0")
+        | .Linux => raw_address("linux_x86_64\0")
+        | _ => raw_address("posix_x86_64\0") }
+    target.os ?
+        | .MacOS => raw_address("macos_unknown\0")
+        | .Linux => raw_address("linux_unknown\0")
+        | _ => raw_address("posix_unknown\0")
+}

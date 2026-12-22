@@ -1,6 +1,6 @@
 {Span, empty_span, parse_literal, ascii_letter, ascii_digit} = @pkg.local.syntax
 {TypeCode, TypeId} = @pkg.local.primitives
-{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{CompilerTextBuffer, compiler_text_buffer, choose_text} = @pkg.local.compiler_text
 {CBinding} = @pkg.local.signature_table
 {Records, records} = @pkg.local.storage
 {DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
@@ -54,8 +54,8 @@ Binding = {
     | nested = "_Record"
     | param = "(arg0: "
     | forward = "(arg0)"
-    | bind = "ffi.bind("
-    | adapter = ", ."
+    | expression = "ffi("
+    | adapter = "."
     | cell = "C_"
     | pointer = "C_Ptr_"
     | const_pointer = "C_ConstPtr_"
@@ -68,13 +68,11 @@ Binding = {
     | arg = "arg"
     | native = "native_"
     | public = "*: "
-    | start = "ffi.bind(native_"
-    | symbol = ", c.symbol(\""
+    | symbol = "c.symbol(\""
     | separator = "\", \""
     | end = "\"))\n\n"
     | body = " { native_"
     | close = " }\n\n"
-    | unit = "()"
 }
 
 // Use the compiler's scalar table for fixed-width typedefs, floats and bool.
@@ -381,7 +379,7 @@ Imported = { | adapter: usize = 1 }
 write_type = (out: CompilerTextBuffer, rows: Ptr<Records<Decl>>, text: Slice<u8>,
               required: MutPtr<Required>, spelling: Span, result: bool) CompilerTextBuffer {
     !(spelling.begin < spelling.end) ? out.fail()
-    result && spelling.matches(text, CType.unit) ? out.append_text(Binding.unit)
+    result && spelling.matches(text, CType.unit) ? out.append_text(CType.unit)
     !result && spelling.matches(text, Clang.string) ? out.uses(Imported.adapter).append_text(Binding.string)
     !result && is_callback(text, spelling) ? inline_callback(out, rows, text, required, spelling)
     pointer = text[spelling.end - 1] == '*';
@@ -517,11 +515,18 @@ function_text = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>
     body.append_writer(proto.format(rows, required, false)).append_text(Binding.close)
 }
 
+symbol_binding = (out: CompilerTextBuffer, header: Slice<u8>, adapter: Slice<u8>) CompilerTextBuffer {
+    start = out.assignment().append_text(Binding.expression);
+    tagged = adapter.len() == 0 ?
+        | true => start
+        | false => start.append_text(Binding.adapter).append_text(adapter).comma_space();
+    tagged.append_text(Binding.symbol).append_text(header).append_text(Binding.separator)
+}
+
 wrapper = (out: CompilerTextBuffer, req: Request, name: Span, imported: bool, spelling: Slice<u8>) CompilerTextBuffer {
-    native = out.append_text(Binding.native).append_span(req.names, name).colon_space().append_text(spelling).newline();
-    binding = native.append_text(Binding.start).append_span(req.names, name)
-        .append_if(Binding.adapter, imported).append_if(CBinding.function, imported).append_text(Binding.symbol)
-        .append_text(req.header).append_text(Binding.separator).append_span(req.names, name).append_text(Binding.end);
+    native = out.append_text(Binding.native).append_span(req.names, name).colon_space().append_text(spelling);
+    binding = symbol_binding(native, req.header, choose_text(imported, CBinding.function, ""))
+        .append_span(req.names, name).append_text(Binding.end);
     binding.append_span(req.names, name).assignment().append_text(spelling)
         .append_text(Binding.body).append_span(req.names, name)
 }
@@ -548,9 +553,7 @@ binding_name = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>,
 }
 
 bind_type = (out: CompilerTextBuffer, req: Request, rows: Ptr<Records<Decl>>, item: Record) CompilerTextBuffer {
-    prefix = binding_name(out.append_text(Binding.bind), req, rows, item).append_text(Binding.adapter)
-        .append_text(adapter_name(rows, item)).append_text(Binding.symbol).append_text(req.header)
-        .append_text(Binding.separator);
+    prefix = symbol_binding(binding_name(out, req, rows, item), req.header, adapter_name(rows, item));
     is_indirect(item) ? pointee_name(prefix, req.text, item, true).append_text(Binding.end)
     binding_name(prefix, req, rows, item).append_text(Binding.end)
 }
@@ -687,10 +690,9 @@ Member = {
     },
 
     body = (self: Member, out: CompilerTextBuffer, req: Request, sig: Slice<u8>) CompilerTextBuffer {
-        native = self.label(out.append_text(Binding.native), req.text).colon_space().append_text(sig).newline();
-        binding = self.label(native.append_text(Binding.start), req.text).append_text(Binding.adapter)
-            .append_choice(self.write, CBinding.write, CBinding.read).append_text(Binding.symbol)
-            .append_text(req.header).append_text(Binding.separator).append_span(req.text, self.field).append_text(Binding.end);
+        native = self.label(out.append_text(Binding.native), req.text).colon_space().append_text(sig);
+        binding = symbol_binding(native, req.header, choose_text(self.write, CBinding.write, CBinding.read))
+            .append_span(req.text, self.field).append_text(Binding.end);
         wrapper = self.label(binding, req.text).assignment().append_text(sig).append_text(Binding.body);
         self.label(wrapper, req.text).append_text(Binding.forward).append_text(Binding.close)
     },

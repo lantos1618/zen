@@ -1,0 +1,353 @@
+{Artifact} = @pkg.local.artifact
+{BackendTrait, Dependencies, EmitScope, EmitProduct, Fullscreen, unsupported_body} = @pkg.local.backend
+{CompilerTextBuffer, compiler_text_buffer, choose_text, infix_operator, logical} = @pkg.local.compiler_text
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{LoweredBody, IrFlowId, IrFlowNode, IrGuard, IrTest, IrCallTarget, IrLoop} = @pkg.local.ir
+{function_symbol} = @pkg.local.link_name
+{Arguments, Assignment, ExprId, ResolvedFunction} = @pkg.local.operands
+{TypeId, TypeCode, BinaryOp} = @pkg.local.primitives
+{SignatureTable, CheckedSignature, NativeBinding} = @pkg.local.signature_table
+{Span} = @pkg.local.syntax
+{Records, records, at, len, push_mut, release} = @pkg.local.storage
+
+// A pure function library by default. A fullscreen request adds the vertex
+// and fragment entry points for the selected function.
+Wgsl* = { scope: EmitScope, code:: CompilerTextBuffer, types:: Records<TypeId> }
+
+new_Wgsl* = (scope: EmitScope, table: Ptr<SignatureTable>) Wgsl {
+    Wgsl(scope: scope, code: compiler_text_buffer(table.mem()), types: records<TypeId>(table.mem()))
+}
+
+Text = {
+    | unsupported: usize = 1
+    | struct_open = "struct zen_"
+    | type_prefix = "zen_"
+    | function_open = "fn "
+    | parameters_end = ") -> "
+    | field = "m"
+    | access = ".m"
+    | parameter = "p"
+    | local = "v_"
+    | immutable = "let "
+    | mutable = "var "
+    | result = "return "
+    | guard = "if "
+    | loop = "while "
+    | float = "f32"
+    | suffix = "f"
+    | boolean = "bool"
+    | yes = "true"
+    | no = "false"
+    | minus = "-"
+    | invert = "!"
+}
+
+// One procedural triangle covers the viewport without a vertex buffer.
+Stage = {
+    | groups: usize = 4
+    | bindings: usize = 1000
+    | uniform_floats: usize = 16384
+    | slot: usize = 4
+    | rgb: usize = 3
+    | rgba: usize = 4
+    | group = "@group("
+    | binding = ") @binding("
+    | uniform = ") var<uniform> uniforms: "
+    | vertex = "\n@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+    | triangle = "    let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);\n}\n\n"
+    | fragment = "@fragment fn fragment(@builtin(position) pixel: vec4f) -> @location(0) vec4f {\n"
+    | color = "    let color = "
+    | arguments = "(pixel.x, pixel.y, uniforms);\n"
+    | result = "    return vec4f(color.m0, color.m1, color.m2, "
+    | alpha = "color.m3"
+    | opaque = "1.0"
+}
+
+// A record is needed only if it occurs in a reachable body or signature.
+// Growing the worklist while writing fields also discovers nested records.
+type_name = (gpu: MutPtr<Wgsl>, writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+    ty.index == TypeCode.f32 ? writer.append_text(Text.float)
+    ty.index == TypeCode.bool ? writer.append_text(Text.boolean)
+    table.record_for(ty) ? .Some(record) => {
+        !record.is_record() || record.generic != 0 ? writer.uses(Text.unsupported)
+        id = record.result_type;
+        i :: usize = 0;
+        while(i < gpu.types.len() && gpu.types.at(i).index != id.index, { i = i + 1; });
+        i == gpu.types.len() && !gpu.types.push_mut(id) ? writer.fail()
+        writer.append_text(Text.type_prefix).append_span(table.declaration_source(record), record.name)
+    }
+    writer.uses(Text.unsupported)
+}
+
+write_type = (gpu: MutPtr<Wgsl>, writer: CompilerTextBuffer, table: Ptr<SignatureTable>, id: TypeId) CompilerTextBuffer {
+    table.record_for(id) ? .Some(record) => {
+        output ::= writer.append_text(Text.struct_open).append_span(table.declaration_source(record), record.name).open_block();
+        i :: usize = 0;
+        while(i < record.record.count, {
+            field = table.field(record.record, i);
+            start = output.indent(1).append_number(Text.field, i).colon_space();
+            output = type_name(gpu, start, table, field.type_id).append_text(",\n");
+            i = i + 1;
+        });
+        output.close_block().newline()
+    }
+    writer.uses(Text.unsupported)
+}
+
+write_types = (gpu: MutPtr<Wgsl>, table: Ptr<SignatureTable>, writer: CompilerTextBuffer) CompilerTextBuffer {
+    output ::= writer;
+    i :: usize = 0;
+    while(i < gpu.types.len() && !output.failed, {
+        id = gpu.types.at(i);
+        output = write_type(gpu, output, table, id);
+        i = i + 1;
+    });
+    output
+}
+
+reject_shader = (writer: CompilerTextBuffer, request: Span, code: DiagnosticCode) Res<Artifact, CompileError> {
+    writer.release();
+    Res.Err(error_at(code, request))
+}
+
+// The preview writes flat f32 records in declaration order. This restriction
+// makes the host and shader offsets identical, including slot boundaries.
+float_fields = (table: Ptr<SignatureTable>, record: CheckedSignature) usize {
+    !record.is_record() || record.generic != 0 ? 0
+    i :: usize = 0;
+    while(i < record.record.count, {
+        table.field(record.record, i).type_id.index != TypeCode.f32 ? 0
+        i = i + 1;
+    });
+    i
+}
+
+channels = (table: Ptr<SignatureTable>, id: TypeId) usize {
+    table.record_for(id) ? .Some(record) => float_fields(table, record)
+    0
+}
+
+write_stages = (out: CompilerTextBuffer, table: Ptr<SignatureTable>, scope: EmitScope,
+                layout: Fullscreen, uniform: CheckedSignature) Res<Artifact, CompileError> {
+    fn = table.at(scope.root.index);
+    size = float_fields(table, uniform);
+    count = channels(table, fn.result_type);
+    size == 0 || Stage.uniform_floats < size || size % Stage.slot != 0 ||
+        (count != Stage.rgb && count != Stage.rgba) ?
+        reject_shader(out, scope.request, DiagnosticCode.InvalidFullscreenSignature())
+    prefix = out.append_number(Stage.group, layout.group).append_number(Stage.binding, layout.binding)
+        .append_text(Stage.uniform).append_text(Text.type_prefix)
+        .append_span(table.declaration_source(uniform), uniform.name).end_statement()
+        .append_text(Stage.vertex).append_text(Stage.triangle)
+        .append_text(Stage.fragment).append_text(Stage.color);
+    function_symbol(prefix, table, fn).append_text(Stage.arguments).append_text(Stage.result)
+        .append_choice(count == Stage.rgba, Stage.alpha, Stage.opaque)
+        .end_call().close_block().finish()
+}
+
+fullscreen = (out: CompilerTextBuffer, table: Ptr<SignatureTable>, scope: EmitScope, layout: Fullscreen) Res<Artifact, CompileError> {
+    !(layout.group < Stage.groups && layout.binding < Stage.bindings) ?
+        reject_shader(out, scope.request, DiagnosticCode.InvalidFullscreenBinding())
+    params = table.at(scope.root.index).parameters;
+    params.count != 3 || table.parameter(params, 0).type_id.index != TypeCode.f32 ||
+        table.parameter(params, 1).type_id.index != TypeCode.f32 ?
+        reject_shader(out, scope.request, DiagnosticCode.InvalidFullscreenSignature())
+    table.record_for(table.parameter(params, 2).type_id) ? .Some(record) =>
+        write_stages(out, table, scope, layout, record)
+    reject_shader(out, scope.request, DiagnosticCode.InvalidFullscreenSignature())
+}
+
+finish_module = (gpu: Wgsl, types: CompilerTextBuffer, table: Ptr<SignatureTable>) Res<Artifact, CompileError> {
+    scope = gpu.scope;
+    gpu.types.release();
+    output = types.append_writer(gpu.code);
+    output.requirements != 0 ? reject_shader(output, scope.request, DiagnosticCode.UnsupportedOutputBody())
+    scope.product ?
+        | .Fullscreen(layout) => fullscreen(output, table, scope, layout)
+        | _ => output.finish()
+}
+
+operator = (op: BinaryOp) Slice<u8> {
+    op ?
+        | .BitAnd => ""
+        | .BitOr => ""
+        | .Remainder => ""
+        | _ => infix_operator(op)
+}
+
+// Both explicit GPU intrinsics and compatible C math calls must match a
+// known name, arity and scalar signature before entering shader text.
+math_builtin = (table: Ptr<SignatureTable>, fn: CheckedSignature) Slice<u8> {
+    source = table.declaration_source(fn);
+    native = fn.native;
+    gpu = native.gpu();
+    (native.javascript() || native.c_import() || fn.result_type.index != TypeCode.f32) ? ""
+    !gpu && (native.header.end == 0 || !native.header.quoted_content().matches(source, "math.h")) ? ""
+    count = fn.parameters.count;
+    i :: usize = 0;
+    while(i < count, {
+        table.parameter(fn.parameters, i).type_id.index != TypeCode.f32 ? ""
+        i = i + 1;
+    });
+    name = native.symbol.quoted_content();
+    count == 2 && name.matches(source, choose_text(gpu, "atan2", "atan2f")) ? "atan2"
+    count == 2 && name.matches(source, choose_text(gpu, "max", "fmaxf")) ? "max"
+    count == 2 && name.matches(source, choose_text(gpu, "min", "fminf")) ? "min"
+    count == 2 && name.matches(source, choose_text(gpu, "pow", "powf")) ? "pow"
+    count != 1 ? ""
+    name.matches(source, choose_text(gpu, "sin", "sinf")) ? "sin"
+    name.matches(source, choose_text(gpu, "cos", "cosf")) ? "cos"
+    name.matches(source, choose_text(gpu, "sqrt", "sqrtf")) ? "sqrt"
+    name.matches(source, choose_text(gpu, "abs", "fabsf")) ? "abs"
+    name.matches(source, choose_text(gpu, "floor", "floorf")) ? "floor"
+    name.matches(source, choose_text(gpu, "exp", "expf")) ? "exp"
+    name.matches(source, choose_text(gpu, "log", "logf")) ? "log"
+    ""
+}
+
+callee_name = (out: CompilerTextBuffer, table: Ptr<SignatureTable>, call: ResolvedFunction) CompilerTextBuffer {
+    fn = table.at(call.id.index);
+    call.local() ? function_symbol(out, table, fn)
+    fn.native.math() ? out.append_span(table.declaration_source(fn), fn.name)
+    !call.foreign() ? out.uses(Text.unsupported)
+    builtin_name = math_builtin(table, fn);
+    builtin_name.len() == 0 ? out.uses(Text.unsupported)
+    out.append_text(builtin_name)
+}
+
+call_name = (out: CompilerTextBuffer, table: Ptr<SignatureTable>, target: IrCallTarget) CompilerTextBuffer {
+    target ?
+        | .Function(call) => callee_name(out, table, call)
+        | .Memory(_) => out.uses(Text.unsupported)
+}
+
+// Zen record constructors allow named arguments in source order. WGSL uses
+// declaration order. The supported expressions have no external effects.
+field_argument = (body: Ptr<LoweredBody>, args: Arguments, slot: usize) usize {
+    body.argument(args, slot).slot == slot ? slot
+    j :: usize = 0;
+    while(j < args.count && body.argument(args, j).slot != slot, { j = j + 1; });
+    j
+}
+
+write_arguments = (gpu: MutPtr<Wgsl>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   args: Arguments, record: bool) CompilerTextBuffer {
+    output ::= writer.open_paren();
+    i :: usize = 0;
+    while(i < args.count && !output.failed, {
+        j = record ? | true => field_argument(body, args, i) | false => i;
+        j == args.count ? output.uses(Text.unsupported)
+        output = value(gpu, output.comma(i), body, body.argument(args, j).value);
+        i = i + 1;
+    });
+    output.close_paren()
+}
+
+pair = (gpu: MutPtr<Wgsl>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+        left: ExprId, op: Slice<u8>, right: ExprId) CompilerTextBuffer {
+    op.len() == 0 ? writer.uses(Text.unsupported)
+    first = value(gpu, writer.open_paren(), body, left);
+    value(gpu, first.append_text(op), body, right).close_paren()
+}
+
+value = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    expr = body.expr(id);
+    expr.node ?
+        | .Parameter(i) => out.append_number(Text.parameter, i)
+        | .Decimal(number) => out.append_span(body.source, number.span).append_text(Text.suffix)
+        | .Integer(n) => out.append_choice(n != 0, Text.yes, Text.no)
+        | .Local(local) => out.append_text(Text.local).append_span(body.source, local.name)
+        | .Field(field) => value(gpu, out, body, field.receiver).append_number(Text.access, field.slot)
+        | .Negate(arg) => value(gpu, out.open_paren().append_text(Text.minus), body, arg).close_paren()
+        | .Not(arg) => value(gpu, out.open_paren().append_text(Text.invert), body, arg).close_paren()
+        | .Binary(op) => pair(gpu, out, body, op.left, operator(op.op), op.right)
+        | .Branch(op) => pair(gpu, out, body, op.condition.value, logical(op.when), op.right)
+        | .Call(plan) => write_arguments(gpu, call_name(out, body.table, plan.target), body, plan.arguments, false)
+        | .Record(args) => construct(gpu, out, body, expr.type_id, args)
+        | _ => out.uses(Text.unsupported)
+}
+
+construct = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, ty: TypeId, args: Arguments) CompilerTextBuffer {
+    name = type_name(gpu, out, body.table, ty);
+    write_arguments(gpu, name, body, args, true)
+}
+
+steps = (gpu: MutPtr<Wgsl>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, first: IrFlowId, depth: usize) CompilerTextBuffer {
+    output ::= writer.open_block();
+    cursor ::= first;
+    while(cursor.index != 0 && !output.failed, {
+        step = body.flow_step(cursor);
+        output = statement(gpu, output.indent(depth + 1), body, step.node, depth + 1);
+        cursor = step.next;
+    });
+    output.indent(depth).close_block()
+}
+
+statement = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrFlowNode, depth: usize) CompilerTextBuffer {
+    node ?
+        | .Return(id) => value(gpu, out.append_text(Text.result), body, id).end_statement()
+        | .Let(binding) => assign(gpu, out.append_choice(binding.writable != 0, Text.mutable, Text.immutable), body, binding)
+        | .Set(binding) => assign(gpu, out, body, binding)
+        | .Guard(guard) => write_guard(gpu, out, body, guard, depth)
+        | .Loop(loop) => write_loop(gpu, out, body, loop, depth)
+        | _ => out.uses(Text.unsupported)
+}
+
+write_loop = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, loop: IrLoop, depth: usize) CompilerTextBuffer {
+    test = value(gpu, out.append_text(Text.loop), body, loop.condition);
+    steps(gpu, test, body, loop.body, depth)
+}
+
+assign = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, binding: Assignment) CompilerTextBuffer {
+    name = out.append_text(Text.local).append_span(body.source, binding.name).assignment();
+    value(gpu, name, body, binding.value).end_statement()
+}
+
+write_guard = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard, depth: usize) CompilerTextBuffer {
+    !guard.test.is_boolean() ? out.uses(Text.unsupported)
+    test = value(gpu, out.append_text(Text.guard), body, guard.test.subject.value);
+    guard.block.index != 0 ? steps(gpu, test, body, guard.block, depth)
+    result = test.append_text(" { return ");
+    value(gpu, result, body, guard.result).append_text("; }\n")
+}
+
+write_function = (gpu: MutPtr<Wgsl>, out: CompilerTextBuffer, body: Ptr<LoweredBody>, fn: CheckedSignature) CompilerTextBuffer {
+    table = body.table;
+    output ::= function_symbol(out.append_text(Text.function_open), table, fn).open_paren();
+    i :: usize = 0;
+    while(i < fn.parameters.count, {
+        param = table.parameter(fn.parameters, i);
+        prefix = output.comma(i).append_number(Text.parameter, i).colon_space();
+        output = type_name(gpu, prefix, table, param.type_id);
+        i = i + 1;
+    });
+    signature = type_name(gpu, output.append_text(Text.parameters_end), table, fn.result_type);
+    steps(gpu, signature, body, body.entry(), 0).newline()
+}
+
+Wgsl.impl(BackendTrait, {
+    include_callees* = (self: Ptr<Wgsl>) bool { true },
+    supports* = (self: Ptr<Wgsl>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
+        i :: usize = 0;
+        while(i < body.expression_count(), {
+            i = i + 1;
+            ty = body.type_of(ExprId(index: i)).index;
+            (ty < TypeCode.first_record && ty != TypeCode.f32 && ty != TypeCode.bool) ? false
+        });
+        true
+    },
+    emit* = (self: MutPtr<Wgsl>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        out = self.code.take(table.mem());
+        updated = write_function(self, out, body, table.at(index));
+        rejected = updated.requirements != 0;
+        self.code.save(updated) ? .Some(error) => Res.Some(error)
+        rejected ? unsupported_body(self.scope, body, index)
+        Res.None()
+    },
+    finish* = (self: Wgsl, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        gpu ::= self;
+        types = write_types(gpu, table, compiler_text_buffer(table.mem()));
+        finish_module(gpu, types, table)
+    },
+    release* = (self: Wgsl) void { self.code.release(); self.types.release() }
+})

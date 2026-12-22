@@ -1,4 +1,4 @@
-{Decimal, ExprId, BindingKey, Arguments, Argument, MemoryOp, LocalRef, Shift, Binary, FieldRef, SliceIndex, Tagged,
+{Decimal, ResolvedFunction, ExprId, BindingKey, Arguments, Argument, MemoryOp, LocalRef, Shift, Binary, FieldRef, SliceIndex, Tagged,
  PayloadBinding, LiteralByte, StaticBytes, Assignment, parameter_key, local_key, OperandData, operand_data} = @pkg.local.operands
 {CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
 {TypeId, TypeCode, no_type} = @pkg.local.primitives
@@ -8,7 +8,7 @@
 
 StmtId* = { index*: usize }
 
-CheckedCall* = { callee*: FunctionId, arguments*: Arguments }
+CheckedCall* = { callee*: ResolvedFunction, arguments*: Arguments }
 CheckedMemoryCall* = { op*: MemoryOp, arguments*: Arguments }
 MemorySignature* = { arity*: usize, second_parameter*: TypeId, result_type*: TypeId }
 
@@ -17,9 +17,11 @@ CheckedReplace* = { receiver*: ExprId, value*: ExprId }
 CheckedLogical* = { left*: ExprId, right*: ExprId }
 CheckedTry* = { operand*: ExprId, return_type*: TypeId }
 CheckedTest* = { subject*: ExprId, binding*: PayloadBinding }
-CheckedSelection* = { test*: CheckedTest, when_true*: ExprId, when_false*: ExprId }
+CheckedSelection* = { test*: CheckedTest, error*: PayloadBinding, when_true*: ExprId, when_false*: ExprId }
 
-ArtifactRequest* = { function*: FunctionId, output*: Span }
+ArtifactRequest* = { function*: FunctionId, output*: Span, options*: ExprId, runtime*: u8 }
+ComptimeLimit* = { | work: usize = 100000 | depth: usize = 96 }
+ComptimeRequest* = { first*: usize, operand*: ExprId, fields*: Arguments }
 
 CheckedExprNode* =
     | Parameter: usize
@@ -30,6 +32,7 @@ CheckedExprNode* =
     | StaticBytes: StaticBytes
     | ByteArray: Span
     | EmitArtifact: ArtifactRequest
+    | Comptime: ComptimeRequest
     | Consume: ExprId
     | Local: LocalRef
     | Call: CheckedCall
@@ -87,18 +90,33 @@ BodyData* = {
     statements:: Records<CheckedStmt>,
     arguments:: Records<Argument>,
     bytes:: Records<LiteralByte>,
-    first: StmtId,
+    first*: StmtId,
     first_emit*: ExprId,
 
     install_artifact* = (self: MutPtr<BodyData>, index: usize, bytes: Slice<u8>) Res<CompileError> {
-        original = self.expressions.at(index);
-        error = error_at(DiagnosticCode.AllocationFailed(), original.span);
+        error = error_at(DiagnosticCode.AllocationFailed(), self.expressions.at(index).span);
         start = self.bytes.len();
         offset :: usize = 0;
         while(offset < bytes.len(), {
             !self.bytes.push_mut(LiteralByte(value: bytes[offset].as_usize())) ? Res.Some(error)
             offset = offset + 1;
         });
+        self.finish_artifact(index, start)
+    },
+
+    install_byte_range* = (self: MutPtr<BodyData>, index: usize, source: Ptr<Records<LiteralByte>>, range: Span) Res<CompileError> {
+        start = self.bytes.len();
+        i ::= range.begin;
+        while(i < range.end, {
+            !self.bytes.push_mut(source.at(i)) ?
+                Res.Some(error_at(DiagnosticCode.AllocationFailed(), self.expressions.at(index).span))
+            i = i + 1;
+        });
+        self.finish_artifact(index, start)
+    },
+
+    finish_artifact = (self: MutPtr<BodyData>, index: usize, start: usize) Res<CompileError> {
+        original = self.expressions.at(index);
         span = Span(begin: start, end: self.bytes.len());
         updated = CheckedExpr(span: original.span, type_id: original.type_id,
             node: CheckedExprNode.ByteArray(span), propagates: original.propagates);
@@ -107,8 +125,18 @@ BodyData* = {
     },
 
     expression_count* = (self: Ptr<BodyData>) usize { self.expressions.len() },
+    at_mut* = (self: MutPtr<BodyData>, id: ExprId) CheckedExpr { self.expressions.at(id.index - 1) },
+    statement_mut* = (self: MutPtr<BodyData>, id: StmtId) CheckedStmt { self.statements.at(id.index - 1) },
+    byte_mut* = (self: MutPtr<BodyData>, index: usize) usize { self.bytes.at(index).value },
+    argument_mut* = (self: MutPtr<BodyData>, args: Arguments, index: usize) Argument { self.arguments.at(args.start + index) },
     expression_at* = (self: Ptr<BodyData>, id: ExprId) CheckedExpr {
         self.expressions.at(id.index - 1)
+    },
+    statement_at* = (self: Ptr<BodyData>, id: StmtId) CheckedStmt { self.statements.at(id.index - 1) },
+    argument* = (self: Ptr<BodyData>, args: Arguments, index: usize) Argument { self.arguments.at(args.start + index) },
+    byte_at* = (self: Ptr<BodyData>, index: usize) usize { self.bytes.at(index).value },
+    replace_expression* = (self: MutPtr<BodyData>, index: usize, value: CheckedExpr) bool {
+        self.expressions.set_mut(index, value)
     },
 
     reject* = (self: BodyData, error: CompileError) Res<BodyData, CompileError> {
@@ -124,18 +152,20 @@ BodyData* = {
     into_operands = (self: BodyData) OperandData {
         self.expressions.release();
         self.statements.release();
-        operand_data(self.arguments, self.bytes)
+        self.bytes.release();
+        operand_data(self.arguments)
     },
-    release* = (self: BodyData) () { self.into_operands().release() },
+    release* = (self: BodyData) void { self.into_operands().release() },
 }
 
 CheckedBody* = {
     table*: SignatureTable, data: BodyData,
+    byte_at* = (self: Ptr<CheckedBody>, index: usize) usize { self.data.byte_at(index) },
     byte_count* = (self: Ptr<CheckedBody>) usize { self.data.bytes.len() },
     into_operands* = (self: CheckedBody) OperandData { self.data.into_operands() },
 
     argument* = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) Argument {
-        self.data.arguments.at(arguments.start + index)
+        self.data.argument(arguments, index)
     },
 
     expression_count* = (self: Ptr<CheckedBody>) usize { self.data.expression_count() },
@@ -165,10 +195,10 @@ CheckedBody* = {
     },
 
     statement_at* = (self: Ptr<CheckedBody>, id: StmtId) CheckedStmt {
-        self.data.statements.at(id.index - 1)
+        self.data.statement_at(id)
     },
 
-    release* = (self: CheckedBody) () {
+    release* = (self: CheckedBody) void {
         self.data.release()
     },
 }

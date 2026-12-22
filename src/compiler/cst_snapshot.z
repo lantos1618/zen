@@ -36,9 +36,11 @@ GrammarName = {
     | local_root = "local_root"
     | function_signature = "function_signature"
     | struct_body = "struct_body"
-    | ffi_binding = "ffi_binding"
+    | ffi_expression = "ffi_expression"
     | c_symbol = "c_symbol"
     | js_import = "js_import"
+    | gpu_intrinsic = "gpu_intrinsic"
+    | initializer = "initializer"
     | generic_type = "generic_type"
     | string_literal = "string_literal"
     | member_declaration = "member_declaration"
@@ -76,6 +78,7 @@ GrammarName = {
     | fixed_array_expression = "fixed_array_expression"
     | scope_expression = "scope_expression"
     | meta_expression = "meta_expression"
+    | comptime_expression = "comptime_expression"
     | typed_meta_argument = "typed_meta_argument"
     | name = "name"
     | value = "value"
@@ -178,6 +181,8 @@ CstField* = {
     | element: u8 = 39
     | length: u8 = 40
     | argument: u8 = 41
+    | source_boundary: u8 = 42
+    | initializer: u8 = 43
 }
 
 CstKind* = {
@@ -258,6 +263,8 @@ CstKind* = {
     | local_root: u8 = 76
     | builtin_path: u8 = 77
     | std_path: u8 = 78
+    | comptime_expression: u8 = 79
+    | gpu_intrinsic: u8 = 80
 }
 
 // Tree-sitter symbol IDs vary by grammar build. The host caches these stable
@@ -306,8 +313,9 @@ cst_kind_tag* = (name: Slice<u8>) u8 {
     spelling(name, GrammarName.local_root) ? CstKind.local_root
     spelling(name, GrammarName.function_signature) ? CstKind.signature
     spelling(name, GrammarName.struct_body) ? CstKind.record
-    spelling(name, GrammarName.ffi_binding) ? CstKind.ffi
+    spelling(name, GrammarName.ffi_expression) ? CstKind.ffi
     spelling(name, GrammarName.c_symbol) ? CstKind.c_symbol
+    spelling(name, GrammarName.gpu_intrinsic) ? CstKind.gpu_intrinsic
     spelling(name, GrammarName.js_import) ? CstKind.js_import
     spelling(name, GrammarName.generic_type) ? CstKind.generic_type
     spelling(name, GrammarName.string_literal) ? CstKind.string
@@ -346,6 +354,7 @@ cst_kind_tag* = (name: Slice<u8>) u8 {
     spelling(name, GrammarName.fixed_array_expression) ? CstKind.fixed_array_expression
     spelling(name, GrammarName.scope_expression) ? CstKind.scope_expression
     spelling(name, GrammarName.meta_expression) ? CstKind.meta_expression
+    spelling(name, GrammarName.comptime_expression) ? CstKind.comptime_expression
     spelling(name, GrammarName.typed_meta_argument) ? CstKind.typed_meta_argument
     CstTag.unknown
 }
@@ -373,6 +382,7 @@ cst_field_tag* = (name: Slice<u8>) u8 {
     spelling(name, GrammarName.property) ? CstField.property
     spelling(name, GrammarName.module) ? CstField.module
     spelling(name, GrammarName.host) ? CstField.host
+    spelling(name, GrammarName.initializer) ? CstField.initializer
     spelling(name, GrammarName.adapter) ? CstField.adapter
     spelling(name, GrammarName.header) ? CstField.header
     spelling(name, GrammarName.symbol) ? CstField.symbol
@@ -452,6 +462,14 @@ next_child* = (cst: Slice<u8>, parent: usize, start: usize, field: u8) usize {
     cst.len()
 }
 
+// Starting at the first child and stepping over whole subtrees keeps
+// the parent fixed, so this common search needs no parent-link lookups.
 child* = (cst: Slice<u8>, parent: usize, field: u8) usize {
-    cst.next_child(parent, parent + CstLayout.row_width, field)
+    end = cst.after_subtree(parent);
+    row ::= parent + CstLayout.row_width;
+    while(row < end, {
+        (field == CstField.any || cst[row + CstLayout.row_field_offset] == field) ? row
+        row = cst.after_subtree(row);
+    });
+    cst.len()
 }

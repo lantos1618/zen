@@ -1,0 +1,24 @@
+{CompilerOptions} = @pkg.local.package_host
+
+// Each project owns its module index and compiled objects. A previous
+// project's objects remain available to dependent targets until close_sources.
+LibraryObject* = { source*: usize, object*: usize, includes*: usize, count*: usize }
+PackageObject* = { source*: usize, object*: usize, standard*: bool }
+
+open_native_library*: (current: usize, args: usize, count: usize) bool
+next_library_object*: (sources: usize) usize
+package_includes*: (sources: usize, out: usize) usize
+package_libraries*: (sources: usize, out: usize) usize
+open_sources*: (current: usize, directory: usize, entry: usize, local: usize, native: usize) bool
+open_build_sources*: (current: usize, directory: usize, entry: usize, root: usize, manifest: usize, host: usize) bool
+add_resolved_packages*: (sources: usize, paths: Slice<u8>, edges: Slice<u8>, roots: usize) bool
+close_sources*: (sources: usize) void
+add_dependency*: (sources: usize, original: usize, header: usize, direct: bool) bool
+add_package*: (sources: usize, name: usize, source: usize) bool
+compile_package_module*: (sources: usize, options: CompilerOptions) bool
+next_package_object*: (sources: usize, object: MutPtr<PackageObject>) bool
+package_objects*: (sources: usize, out: usize) usize
+
+// Called while the file driver resolves catalog imports.
+package_source*: (sources: usize, requester: usize, name: Slice<u8>) usize
+require_standard*: (sources: usize, name: Slice<u8>) bool

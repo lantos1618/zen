@@ -1,0 +1,249 @@
+{sin, cos, sqrt, abs, floor, exp, log, min, max, atan2} = @pkg.std.math
+
+// The uniform occupies four 16-byte slots. Keep the color padding explicit.
+Sky* = {
+    width*: f32, height*: f32, time*: f32, waves*: f32,
+    yaw*: f32, pitch*: f32, radius*: f32, glow*: f32,
+    low_r*: f32, low_g*: f32, low_b*: f32, low_pad*: f32,
+    high_r*: f32, high_g*: f32, high_b*: f32, high_pad*: f32
+}
+Rgb* = { r*: f32, g*: f32, b*: f32 }
+Vec3* = { x*: f32, y*: f32, z*: f32 }
+Rotation* = { x*: Vec3, y*: Vec3, z*: Vec3 }
+Trefoil* = { ring*: f32, braid*: f32, tube*: f32 }
+
+shade* = (x: f32, y: f32, sky: Sky) Rgb {
+    size = min(sky.width, sky.height);
+    u = (x - 0.5 * sky.width) / size;
+    v: f32 = (0.5 * sky.height - y) / size;
+    camera = vec(0.0, -1.2, 6.55);
+    forward = normalize(vec(0.0, 0.083, -1.0));
+    ray = normalize(add(scale(forward, 1.035), vec(u, -v * forward.z, v * forward.y)));
+    center = vec(0.0, 0.07 * sin(sky.time * 0.78), 0.0);
+    turn = rotation(sky);
+    knot = Trefoil(ring: 1.08, braid: 0.53, tube: clamp(sky.radius, 0.08, 0.42));
+    origin = sub(camera, center);
+    hit = march(rotate(turn, origin), rotate(turn, ray), knot);
+    !(hit < 0.0) ? rgb(chrome(rotate(turn, add(origin, scale(ray, hit))), ray, turn, knot, sky))
+    background = scenery(origin, ray, u, camera.y, turn, knot, sky);
+    rgb(add(background, gray((random(x, y) - 0.5) / 65.0)))
+}
+
+vec = (x: f32, y: f32, z: f32) Vec3 { Vec3(x: x, y: y, z: z) }
+gray = (value: f32) Vec3 { vec(value, value, value) }
+rgb = (v: Vec3) Rgb { Rgb(r: v.x, g: v.y, b: v.z) }
+dot = (a: Vec3, b: Vec3) f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+add = (a: Vec3, b: Vec3) Vec3 { vec(a.x + b.x, a.y + b.y, a.z + b.z) }
+sub = (a: Vec3, b: Vec3) Vec3 { vec(a.x - b.x, a.y - b.y, a.z - b.z) }
+scale = (a: Vec3, k: f32) Vec3 { vec(a.x * k, a.y * k, a.z * k) }
+normalize = (a: Vec3) Vec3 { scale(a, 1.0 / sqrt(dot(a, a))) }
+length_xy = (p: Vec3) f32 { sqrt(p.x * p.x + p.y * p.y) }
+
+clamp = (n: f32, low: f32, high: f32) f32 { min(max(n, low), high) }
+fract = (n: f32) f32 { n - floor(n) }
+smooth = (t: f32) f32 { t * t * (3.0 - 2.0 * t) }
+smoothstep = (a: f32, b: f32, n: f32) f32 { smooth(clamp((n - a) / (b - a), 0.0, 1.0)) }
+mix = (a: f32, b: f32, t: f32) f32 { a * (1.0 - t) + b * t }
+blend = (a: Vec3, b: Vec3, t: f32) Vec3 { add(scale(a, 1.0 - t), scale(b, t)) }
+palette = (sky: Sky, t: f32) Vec3 {
+    blend(vec(sky.low_r, sky.low_g, sky.low_b), vec(sky.high_r, sky.high_g, sky.high_b), t)
+}
+
+// The columns rotate a ray from camera space into the spinning knot.
+rotation = (sky: Sky) Rotation {
+    a = sky.yaw + 0.52 * sin(sky.time * 0.46);
+    b = sky.pitch + 0.18 * sin(sky.time * 0.42);
+    c: f32 = 0.18 * sky.time;
+    ca = cos(a);
+    sa = sin(a);
+    cb = cos(b);
+    sb = sin(b);
+    cc = cos(c);
+    sc = sin(c);
+    Rotation(
+        x: vec(cc * ca + sc * sb * sa, sc * ca - cc * sb * sa, cb * sa),
+        y: vec(-sc * cb, cc * cb, sb),
+        z: vec(-cc * sa + sc * sb * ca, -sc * sa - cc * sb * ca, cb * ca)
+    )
+}
+rotate = (m: Rotation, p: Vec3) Vec3 {
+    add(add(scale(m.x, p.x), scale(m.y, p.y)), scale(m.z, p.z))
+}
+unrotate = (m: Rotation, p: Vec3) Vec3 { vec(dot(m.x, p), dot(m.y, p), dot(m.z, p)) }
+
+// Remove the component along the strand tangent to keep the tube round
+// on the inside of a bend, where it crosses the section at an angle.
+radial = (x: f32, y: f32, strand_x: f32, strand_y: f32, ring: f32) f32 {
+    dx = x - strand_x;
+    dy = y - strand_y;
+    tx: f32 = -1.5 * strand_y;
+    ty: f32 = 1.5 * strand_x;
+    r = ring + strand_x;
+    along = dx * tx + dy * ty;
+    dx * dx + dy * dy - along * along / (r * r + tx * tx + ty * ty)
+}
+
+// Two strands make three half twists around the ring.
+field = (p: Vec3, knot: Trefoil) f32 {
+    x = length_xy(p) - knot.ring;
+    angle: f32 = 1.5 * atan2(p.y, p.x) - 2.35619449;
+    sx = knot.braid * cos(angle);
+    sy = knot.braid * sin(angle);
+    d = min(radial(x, p.z, sx, sy, knot.ring), radial(x, p.z, -sx, -sy, knot.ring));
+    sqrt(max(0.0, d)) - knot.tube
+}
+
+bounds = (knot: Trefoil) f32 { knot.ring + knot.braid + knot.tube }
+
+// Clip the ray to the bounding sphere, then step more slowly on tight bends.
+march = (origin: Vec3, ray: Vec3, knot: Trefoil) f32 {
+    bound = bounds(knot);
+    b = dot(origin, ray);
+    h = b * b - dot(origin, origin) + bound * bound;
+    h < 0.0 ? -1.0
+    span = sqrt(h);
+    t ::= max(0.0, -b - span);
+    i :: f32 = 0.0;
+    while(i < 88.0, {
+        p = add(origin, scale(ray, t));
+        d = field(p, knot);
+        d < 0.0015 ? t
+        r = length_xy(p);
+        step = d * clamp(0.24 + 0.45 * r, 0.28, 0.78);
+        t = t + max(knot.ring - knot.braid - knot.tube - r, step);
+        span - b < t ? -1.0
+        i = i + 1.0;
+    });
+    -1.0
+}
+
+normal = (p: Vec3, knot: Trefoil) Vec3 {
+    e: f32 = 0.001;
+    a = field(add(p, vec(e, -e, -e)), knot);
+    b = field(add(p, vec(-e, -e, e)), knot);
+    c = field(add(p, vec(-e, e, -e)), knot);
+    d = field(add(p, vec(e, e, e)), knot);
+    normalize(vec(a - b - c + d, -a - b + c + d, -a + b - c + d))
+}
+
+// Long reflected lights make the curvature of the metal visible.
+chrome = (p: Vec3, ray: Vec3, turn: Rotation, knot: Trefoil, sky: Sky) Vec3 {
+    local = normal(p, knot);
+    n = unrotate(turn, local);
+    incident = dot(ray, n);
+    r = sub(ray, scale(n, 2.0 * incident));
+    grazing: f32 = 1.0 - clamp(-incident, 0.0, 1.0);
+    rim = grazing * grazing * grazing;
+    near = field(add(p, scale(local, 0.16)), knot);
+    far = field(add(p, scale(local, 0.46)), knot);
+    occlusion = clamp(0.55 * near / 0.16 + 0.45 * far / 0.46, 0.12, 1.0);
+    tint = palette(sky, smoothstep(-0.85, 0.8, r.x + 0.4 * n.y));
+    edge = r.y + 0.26 * r.x - 0.12 * r.z;
+    strip: f32 = 0.85 * exp(-17.0 * abs(edge - 0.44)) + 0.42 * exp(-60.0 * abs(edge - 0.55));
+    band = smoothstep(-0.36, 0.24, edge) * (1.0 - smoothstep(0.24, 0.32, edge));
+    metal = add(vec(0.042, 0.048, 0.13), scale(tint, 0.12 + band * 0.62 + 0.6 * rim));
+    sheen = scale(blend(tint, gray(1.0), 0.6), strip + smoothstep(0.46, 1.1, edge));
+    gold = scale(vec(1.0, 0.49, 0.23), 0.82 * exp(-16.0 * abs(edge + 0.45)) + 0.62 * max(0.0, -edge - 0.5));
+    light = scale(vec(1.0, 0.94, 0.82), 1.5 * exp(-85.0 * abs(edge + 0.445)) + 0.65 * rim);
+    scale(add(add(add(metal, sheen), gold), light), (0.32 + 0.68 * sky.glow) * occlusion)
+}
+
+random = (x: f32, y: f32) f32 {
+    a = fract(x * 0.1031);
+    b = fract(y * 0.1030);
+    c = fract(x * 0.0973);
+    bias = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+    fract((a + bias + (b + bias)) * (c + bias))
+}
+
+// Interpolate the four corners of a cell to get smooth noise.
+noise = (x: f32, y: f32) f32 {
+    i = floor(x);
+    j = floor(y);
+    u = smooth(x - i);
+    a = mix(random(i, j), random(i + 1.0, j), u);
+    b = mix(random(i, j + 1.0), random(i + 1.0, j + 1.0), u);
+    mix(a, b, smooth(y - j))
+}
+
+stars = (x: f32, y: f32, time: f32) f32 {
+    i = floor(x);
+    j = floor(y);
+    seed = random(i, j);
+    dx = x - i - mix(0.2, 0.8, random(i + 31.0, j + 31.0));
+    dy = y - j - mix(0.2, 0.8, random(i + 76.0, j + 76.0));
+    pulse: f32 = 0.75 + 0.25 * sin(91.0 * seed + time);
+    smoothstep(0.58, 1.0, seed) * pulse * exp(-260.0 * (dx * dx + dy * dy))
+}
+
+// Strands follow a folded curtain. The glow trails up from its hem.
+curtain = (u: f32, y: f32, phase: f32, sky: Sky) Vec3 {
+    t: f32 = 0.32 * sky.time + phase;
+    x = u + 0.17 * y * sin(u * 6.0 + t);
+    sweep = sin(x * 5.0 - t) + 0.38 * sin(x * 12.0 + t);
+    fold = sin(x * 26.0 + 3.5 * sweep + t);
+    h = y - (0.26 + 0.105 * sweep + 0.029 * fold);
+    streaks = noise(x * 160.0 + fold, t);
+    light: f32 = 0.36 + 0.4 * streaks + 0.24 * noise(21.0 * x, t);
+    edge = smoothstep(-0.023, 0.035, h) * exp(-8.5 * max(h, 0.0));
+    haze: f32 = 0.13 * exp(-8.0 * abs(h));
+    color = palette(sky, smoothstep(0.01, 0.19, h + 0.058 * phase));
+    scale(color, (edge + haze) * light)
+}
+
+ridge = (x: f32, seed: f32) f32 {
+    h :: f32 = 0.0;
+    frequency :: f32 = 4.5;
+    i :: f32 = 0.0;
+    while(i < 7.0, {
+        h = h + noise(frequency * x, seed) / frequency;
+        frequency = frequency * 2.07;
+        i = i + 1.0;
+    });
+    h
+}
+
+landscape = (ray: Vec3, sky: Sky) Vec3 {
+    x = ray.x / -ray.z;
+    y = abs(ray.y) / -ray.z;
+    dusk = scale(vec(1.1, 0.48, 0.27), exp(-14.0 * y));
+    horizon = blend(vec(0.012, 0.015, 0.08), vec(0.17, 0.17, 0.37), exp(-4.0 * y));
+    lights = stars(x * 38.0, y * 38.0, sky.time) + 0.52 * stars(x * 76.0 + 0.5, y * 76.0 + 0.5, sky.time);
+    aurora = add(curtain(x, y - 0.09, 0.0, sky), scale(curtain(x, y - 0.23, 2.4, sky), 0.8));
+    night = add(add(add(horizon, dusk), gray(lights)), scale(aurora, sky.glow * 0.62));
+    !(y < 0.22) ? night
+    shore = smoothstep(0.08, 0.54, abs(x));
+    back: f32 = 0.28 * ridge(x + 0.3, 19.0) + 0.06 * shore;
+    front: f32 = 0.085 * ridge(x, 43.0) + 0.42 * ridge(x, 7.0) * shore;
+    mist = blend(vec(0.45, 0.24, 0.49), vec(0.10, 0.09, 0.26), smoothstep(0.0, 0.14, y));
+    aa: f32 = 1.0 / sky.height;
+    mountains = blend(mist, night, smoothstep(back - aa, back + aa, y));
+    blend(vec(0.022, 0.026, 0.091), mountains, smoothstep(front - aa, front + aa, y))
+}
+
+// Mirror the camera across the lake. Perturb the reflected ray so the
+// knot ripples with the sky, even where it crosses the horizon.
+scenery = (origin: Vec3, ray: Vec3, u: f32, camera_y: f32, turn: Rotation, knot: Trefoil, sky: Sky) Vec3 {
+    depth = -ray.y;
+    !(0.0 < depth) ? landscape(ray, sky)
+    x: f32 = 15.0 * u;
+    y: f32 = 86.0 * log(1.0 + depth * 5.0);
+    dx = sky.time * 0.4;
+    dy = sky.time * -1.6;
+    ripples = noise(x + dx, y + dy) + 0.5 * noise(x * 2.3 - dx, y * 2.3 - dy) - 0.75;
+    wave = sky.waves * depth;
+    reflection = normalize(vec(ray.x + wave * 0.09 * (noise(x - dx, y - dy) - 0.5),
+        depth + wave * 0.22 * ripples, ray.z));
+    level = -(bounds(knot) + 0.11);
+    mirror = vec(origin.x, origin.y + 2.0 * (level - camera_y), origin.z);
+    water(reflected_color(mirror, reflection, turn, knot, sky))
+}
+
+reflected_color = (origin: Vec3, ray: Vec3, turn: Rotation, knot: Trefoil, sky: Sky) Vec3 {
+    distance = march(rotate(turn, origin), rotate(turn, ray), knot);
+    distance < 0.0 ? landscape(ray, sky)
+    chrome(rotate(turn, add(origin, scale(ray, distance))), ray, turn, knot, sky)
+}
+water = (c: Vec3) Vec3 {
+    vec(c.x * 0.58 + 0.01, c.y * 0.66 + 0.016, c.z * 0.84 + 0.055)
+}

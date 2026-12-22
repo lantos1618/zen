@@ -1,3 +1,10 @@
-project = StaticLibrary(source: "src/project.z", header: "src/project.zh")
-playground = Executable(source: "server/workers.z", local: "server", dependencies: [project],
-                        native_sources: ["server/launcher.c"], include_dirs: ["server"])
+{Build, Artifact} = @pkg.std.build
+
+build* = (b: Build) Artifact {
+    project = b.library("project", "src/project.z").header("src/project.zh");
+    b.executable("playground", "server/workers.z")
+        .local("server")
+        .depends_on(project)
+        .native("server/https.c")
+        .include_dir("server")
+}

@@ -4,7 +4,10 @@
 
 // Discovery and AST construction evaluate the same source expression. Only
 // the selected row reaches the loader, the dependency walk or runtime IR.
-Builtin = { | target = "target" | module = "Module" | os = "os" }
+Builtin = {
+    | target = "target" | module = "Module" | os = "os"
+    | meta = "meta" | output = "Output" | shader = "Wgsl"
+}
 ImportScope* = {
     | declared: u8 = 0
     | local: u8 = 1
@@ -212,6 +215,18 @@ target_value* = (text: Slice<u8>, rows: Slice<u8>, row: usize, os: TargetOs) usi
     select_arm(text, rows, row, os)
 }
 
+// Each selection strictly descends into the chosen arm. Reject an unbound
+// target or a non-target match instead of retaining the other adapters.
+initializer_value* = (text: Slice<u8>, rows: Slice<u8>, start: usize, os: TargetOs) usize {
+    row ::= ungroup(rows, start);
+    while(rows.is_kind(row, CstKind.match_expression), {
+        selected = target_value(text, rows, row, os);
+        (selected == row || selected == rows.len()) ? rows.len()
+        row = ungroup(rows, selected);
+    });
+    row
+}
+
 called_body = (text: Slice<u8>, rows: Slice<u8>, call: usize, scope: Scope) usize {
     name = rows.child(call, CstField.callee);
     (!scope.modules || !rows.is_kind(name, CstKind.identifier) ||
@@ -247,4 +262,21 @@ module_value* = (text: Slice<u8>, rows: Slice<u8>, start: usize, os: TargetOs) u
         row = ungroup(rows, next);
     });
     rows.len()
+}
+
+// A different OS may select another arm or change a retained @meta image.
+// Inspect parsed nodes only, so comments and strings cannot trigger a split.
+target_dependent* = (text: Slice<u8>, rows: Slice<u8>) bool {
+    row :: usize = 0;
+    while(row < rows.len(), {
+        rows.is_kind(row, CstKind.match_expression) && target_subject(text, rows, row) &&
+            select_arm(text, rows, row, TargetOs.Web()) != select_arm(text, rows, row, TargetOs.MacOS()) ? true
+        // Runtime emission retains the target OS. Static WGSL and ordinary
+        // reflection are portable. Other emitters may select a target ABI.
+        rows.is_kind(row, CstKind.std_path) && rows.field_span(row, CstField.any).matches(text, Builtin.meta) ? true
+        rows.is_kind(row, CstKind.member) && rows.field_span(row, CstField.object).matches(text, Builtin.output) &&
+            !rows.field_span(row, CstField.property).matches(text, Builtin.shader) ? true
+        row = row + CstLayout.row_width;
+    });
+    false
 }

@@ -1,0 +1,6 @@
+{OutputFile} = @pkg.local.output_file
+
+// Pack host objects, then consume the compiled modules from the batch.
+// Standalone links pass zero for both batch and total.
+stage_mac*: (output: MutPtr<OutputFile>, objects: usize, count: usize, wait: bool,
+             batch: usize, total: usize) bool

@@ -1,0 +1,13 @@
+// Borrowed process memory. The owner must keep the region live for the whole
+// borrow. Word indices count native pointer slots, byte addresses count bytes.
+raw_slice*: (address: usize, length: usize) Slice<u8>
+raw_address*: (bytes: Slice<u8>) usize
+raw_string*: (address: usize) Slice<u8>
+load_word*: (address: usize, index: usize) usize
+store_word*: (address: usize, index: usize, value: usize) void
+load_byte*: (address: usize) u8
+store_byte*: (address: usize, value: u8) void
+raw_alloc*: (size: usize) usize
+raw_free*: (address: usize) void
+process_once*: (value: usize) usize
+process_environment*: () usize

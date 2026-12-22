@@ -1,0 +1,140 @@
+{strndup, fileno, tmpfile, fclose, fseek, perror} = @pkg.local.posix
+{CompileOutput} = @pkg.local.outputs
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+{BuildOptions} = @pkg.local.build
+{default_output} = @pkg.local.compiler
+{DynVec, SystemAllocator, system_allocator, dyn_vec} = @pkg.local.mem
+{FileIdentity, OutputFile} = @pkg.local.output_file
+{HeaderPath, CompilerOptions, DriverSource, FileBuffer, ModuleInput} = @pkg.local.package_host
+{Span} = @pkg.local.syntax
+{raw_address, raw_slice, raw_string, load_word} = @pkg.local.zen_host_memory
+{write_output} = @pkg.local.zen_host_file
+
+open_stream: (path: usize, mode: usize) usize = ffi(c.symbol("zen_host_posix.h", "fopen"))
+
+stream* = (path: usize, mode: Slice<u8>) usize { open_stream(path, raw_address(mode)) }
+close_stream* = (file: usize) bool { file != 0 && fclose(file) == 0 }
+rewind_stream* = (file: usize) bool { fseek(file, 0, 0) == 0 }
+system_error* = (name: usize) bool { perror(name); false }
+temporary_stream* = () usize {
+    file = tmpfile();
+    file == 0 ? { perror(raw_address("tmpfile\0")); 0 }
+    file
+}
+
+Signed = { fd: i32 }
+Unsigned = { value: u32 }
+descriptor* = (fd: i32) usize {
+    bits = Signed(fd: fd);
+    record_at<Unsigned>(record_bytes<Signed>(bits), 0).value.as_usize()
+}
+stream_descriptor* = (file: usize) usize { descriptor(fileno(file)) }
+
+message* = (text: Slice<u8>) bool { write_output(2, text); false }
+
+diagnostic_line* = (code: DiagnosticCode) bool {
+    message(diagnostic_message(code));
+    message("\n")
+}
+
+package_error* = (path: usize, text: Slice<u8>) bool {
+    message(raw_string(path)); message(": "); message(text); message("\n")
+}
+
+package_detail* = (path: usize, code: DiagnosticCode, detail: Slice<u8>) bool {
+    message(raw_string(path)); message(": "); message(diagnostic_message(code));
+    message(" "); message(detail); message("\n")
+}
+
+matches* = (text: Slice<u8>, word: Slice<u8>) bool {
+    Span(begin: 0, end: text.len()).matches(text, word)
+}
+
+prefix* = (text: Slice<u8>, word: Slice<u8>) bool {
+    !(text.len() < word.len()) && Span(begin: 0, end: word.len()).matches(text, word)
+}
+
+unknown_file* = () FileIdentity { FileIdentity(device: 0, inode: 0, known: false, memory: 0) }
+
+output_file* = (path: usize) OutputFile {
+    OutputFile(path: path, temporary_path: 0, fresh: false, published: false, identity: unknown_file())
+}
+
+compilation* = (build: BuildOptions, source: usize, header: usize, generated: usize) CompilerOptions {
+    host_options(default_output(), build, false, "", source, header, 0, generated)
+}
+
+host_options* = (mode: CompileOutput, build: BuildOptions, extract: bool, preamble: Slice<u8>,
+                 source: usize, header: usize, directory: usize, generated: usize) CompilerOptions {
+    CompilerOptions(output: mode, build: build, extract_header: extract, web_executable: false,
+        bindings: 0, inspect: 0, package: 0, preamble: preamble, destination: output_file(generated),
+        input: source, header: HeaderPath(address: header), directory: directory, source_root: 0, cache: 0)
+}
+
+source_file* = (identity: FileIdentity) DriverSource {
+    buffer = FileBuffer(bytes: 0, capacity: 0, alignment: 1, length: 0, snapshot: 0, snapshot_capacity: 0, snapshot_alignment: 1);
+    DriverSource(alignment: 1, buffer: buffer, snapshot: 0, length: 0, identity: identity,
+               borrowed: false, interfaces: 0)
+}
+
+module_input* = () ModuleInput {
+    file = source_file(unknown_file());
+    ModuleInput(source: file, header: file, catalog: file, adjacent: 0)
+}
+
+package_file_text* = (file: DriverSource) Slice<u8> { raw_slice(file.buffer.bytes, file.buffer.length) }
+package_file_rows* = (file: DriverSource) Slice<u8> { raw_slice(file.snapshot, file.length) }
+
+// The words borrow their strings. Finish growing the pointer vector before
+// handing it to the process API, and keep the strings alive until it returns.
+Word = { value: usize }
+ProcessArgs* = {
+    data:: DynVec<SystemAllocator>,
+
+    add* = (self: MutPtr<ProcessArgs>, address: usize) bool {
+        slot = Word(value: address);
+        self.data.append_range_into(record_bytes<Word>(slot), 0, 8)
+    },
+
+    extend* = (self: MutPtr<ProcessArgs>, words: usize, count: usize) bool {
+        count == 0 || self.data.append_range_into(raw_slice(words, count * 8), 0, count * 8)
+    },
+
+    list* = (self: MutPtr<ProcessArgs>, words: usize) bool {
+        i :: usize = 0;
+        while(words != 0 && load_word(words, i) != 0, { i = i + 1; });
+        self.extend(words, i)
+    },
+
+    count* = (self: MutPtr<ProcessArgs>) usize { self.data.len() / 8 },
+    address* = (self: MutPtr<ProcessArgs>) usize { raw_address(self.data.slice()) },
+    release* = (self: ProcessArgs) void { self.data.release() },
+}
+
+arguments* = () ProcessArgs { ProcessArgs(data: dyn_vec(system_allocator())) }
+
+{path_limit} = @pkg.local.zen_host_std
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+
+// Return a private C string. Paths that exceed the platform limit fail
+// before reaching a system call, including intermediate generated paths.
+finish_path* = (out: CompilerTextBuffer) usize {
+    valid = !out.failed && out.len() < path_limit();
+    bytes = out.into_bytes();
+    result :: usize = valid ? | true => strndup(raw_address(bytes.slice()), bytes.len()) | false => 0;
+    bytes.release();
+    result
+}
+
+path_start* = (root: usize) CompilerTextBuffer {
+    compiler_text_buffer(system_allocator()).append_text(raw_string(root)).append_text("/")
+}
+
+join_path* = (root: usize, name: Slice<u8>) usize { finish_path(path_start(root).append_text(name)) }
+
+write_file_text* = (path: usize, text: Slice<u8>) bool {
+    file = stream(path, "wx\0");
+    file == 0 ? false
+    ok = write_output(stream_descriptor(file), text);
+    close_stream(file) && ok
+}

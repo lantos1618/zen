@@ -9,7 +9,7 @@
 #endif
 
 size_t zen_linux_read(int32_t fd, size_t address, size_t length);
-size_t zen_linux_write(int32_t fd, const uint8_t *bytes, size_t length, size_t start);
+size_t zen_linux_write(int32_t fd, const uint8_t *bytes, size_t size, size_t start, size_t length);
 int32_t zen_linux_openat(int32_t directory, const uint8_t *path, size_t length, int32_t flags, int32_t mode);
 int32_t zen_linux_close(int32_t fd);
 size_t zen_linux_mmap(size_t hint, size_t length, int32_t protection, int32_t flags, int32_t fd, size_t offset);

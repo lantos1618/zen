@@ -121,7 +121,7 @@ Layouts* = {
         self.data.replace(self.data.empty_like())
     },
     into_offsets* = (self: Layouts) DynVec<SystemAllocator> { self.data.release(); self.offsets },
-    release* = (self: Layouts) () { self.data.release(); self.offsets.release() },
+    release* = (self: Layouts) void { self.data.release(); self.offsets.release() },
 }
 
 type_layouts* = (table: Ptr<SignatureTable>) Layouts {

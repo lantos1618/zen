@@ -1,0 +1,12 @@
+// Shared file and compilation ABI in driver.h. The file driver owns the
+// memory behind each handle until its matching release or discard call.
+FileIdentity* = { device*: usize, inode*: usize, known*: bool, memory*: usize }
+OutputFile* = { path*: usize, temporary_path*: usize, fresh*: bool, published*: bool, identity*: FileIdentity }
+
+same_file*: (first: FileIdentity, second: FileIdentity) bool
+report_write_error*: (path: usize, error: i32) bool
+prepare_output*: (file: MutPtr<OutputFile>, fresh: bool) bool
+open_output*: (output: MutPtr<OutputFile>) i32
+close_output*: (file: MutPtr<OutputFile>, fd: i32) bool
+publish_output*: (file: MutPtr<OutputFile>) bool
+discard_output*: (file: OutputFile, rollback: bool) void

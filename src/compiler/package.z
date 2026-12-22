@@ -1,11 +1,12 @@
-{CompileError} = @pkg.local.diagnostic
+{CompileError, DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
 {CompilerTextBuffer, compiler_text_buffer, choose_text} = @pkg.local.compiler_text
-{ModuleAst, ModuleRange, ModuleTree, ModuleRanges, build_modules, manifest_declarations} = @pkg.local.ast_module
+{empty_module_ast, ModuleAst, ModuleRange, ModuleTree, ModuleRanges, build_modules, manifest_declarations} = @pkg.local.ast_module
 {TargetOs} = @pkg.local.build
 {Span} = @pkg.local.syntax
 {DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
 {Records, records} = @pkg.local.storage
 
+{BuildRow, GraphKey, BuildRows, build_rows, Graph, Fields} = @pkg.local.build_graph
 ManifestWord = {
     | native_program = "NativeExecutable"
     | native_library = "NativeLibrary"
@@ -42,7 +43,7 @@ ManifestWord = {
 
 // Operations have a fixed host ABI. Arguments are NUL-terminated so the driver
 // can call posix_spawn directly, including when paths contain shell characters.
-Op = {
+Op* = {
     | input: usize = 0
     | directory: usize = 1
     | native: usize = 2
@@ -64,6 +65,14 @@ Op = {
     | batch: usize = 18
     | system_libraries: usize = 19
     | native_library: usize = 20
+    | web: usize = 21
+    | assemble: usize = 22
+    | resolve: usize = 23
+    | copy: usize = 24
+    | bindings: usize = 25
+    | write: usize = 26
+    | asset: usize = 27
+    | assemble_private: usize = 28
 }
 
 Word = {
@@ -72,6 +81,9 @@ Word = {
     | slash = "/"
     | objects = "/obj/"
     | targets = "/targets/"
+    | wat = "/main.wat"
+    | wasm = "/main.wasm"
+    | loader = "/main.js"
     | prefix = "/lib"
     | archive = ".a"
     | zen = ".z"
@@ -89,35 +101,39 @@ Word = {
     | cxx = "-std=c++17\0"
 }
 
-PackageProblem* = | None | Target | Argument | Missing | Path | Native | Paths | Dependencies | Duplicate | Unknown | Repeated | Cycle | Unsupported | Fetch | External | Memory | NativeLibrary
+PackageProblem* = | None | Target | Argument | Missing | Path | Native | Paths | Dependencies | Duplicate | Unknown | Repeated | Cycle | Unsupported | Fetch | External | Memory | NativeLibrary | Web | Products
 
 package_message* = (problem: PackageProblem) Slice<u8> {
     problem ?
         | .None => ""
-        | .Target => "expected a named StaticLibrary, NativeLibrary, Executable, or Test target"
-        | .Argument => "unexpected or repeated target argument"
-        | .Missing => "target needs source; Test also needs a library dependency and harness"
-        | .Path => "expected a relative path in a plain string"
-        | .Native => "native source must be a C, C++ or preprocessed assembly translation unit"
-        | .Paths => "expected an array of package paths"
-        | .Dependencies => "expected an array of package target names"
-        | .Duplicate => "duplicate package target"
-        | .Unknown => "unknown package dependency"
-        | .Repeated => "duplicate package dependency"
-        | .Cycle => "package dependency cycle"
-        | .Unsupported => "package dependencies must be StaticLibrary or NativeLibrary targets"
-        | .Fetch => "packages must be supplied by packages.fetch()"
-        | .External => "expected a named StaticLibrary(source: ...) or Git(url: ..., commit: ..., source: ...) in packages.z"
-        | .Memory => "could not allocate package plan"
-        | .NativeLibrary => "NativeLibrary requires root and nonempty include_dirs, library_dirs, libraries and headers"
+        | .Target => diagnostic_message(DiagnosticCode.ExpectedPackageTarget())
+        | .Argument => diagnostic_message(DiagnosticCode.InvalidPackageArgument())
+        | .Missing => diagnostic_message(DiagnosticCode.MissingPackageArgument())
+        | .Path => diagnostic_message(DiagnosticCode.InvalidPackagePath())
+        | .Native => diagnostic_message(DiagnosticCode.InvalidPackageNativeSource())
+        | .Paths => diagnostic_message(DiagnosticCode.InvalidPackagePathList())
+        | .Dependencies => diagnostic_message(DiagnosticCode.InvalidPackageDependencyList())
+        | .Duplicate => diagnostic_message(DiagnosticCode.DuplicatePackageTarget())
+        | .Unknown => diagnostic_message(DiagnosticCode.UnknownPackageDependency())
+        | .Repeated => diagnostic_message(DiagnosticCode.DuplicatePackageDependency())
+        | .Cycle => diagnostic_message(DiagnosticCode.PackageDependencyCycle())
+        | .Unsupported => diagnostic_message(DiagnosticCode.UnsupportedPackageDependency())
+        | .Fetch => diagnostic_message(DiagnosticCode.InvalidPackageFetch())
+        | .External => diagnostic_message(DiagnosticCode.InvalidExternalPackage())
+        | .Memory => diagnostic_message(DiagnosticCode.PackagePlanAllocationFailed())
+        | .NativeLibrary => diagnostic_message(DiagnosticCode.InvalidNativeLibrary())
+        | .Products => diagnostic_message(DiagnosticCode.InvalidPackageProducts())
+        | .Web => diagnostic_message(DiagnosticCode.InvalidWebPackage())
 }
 
 failed = (issue: PackageProblem) bool { issue ? | .None => false | _ => true }
 
 PathChar = { | slash: u8 = 0x2f | escape: u8 = 0x5c | quote: u8 = 0x22 | newline: u8 = 0x0a | carriage: u8 = 0x0d }
-Kind = { | library: usize = 1 | executable: usize = 2 | test: usize = 3 | native_library: usize = 4 }
+Kind = { | library: usize = 1 | executable: usize = 2 | test: usize = 3 | native_library: usize = 4 | batch: usize = 5 }
 
-Manifest = { text: Slice<u8>, tree: ModuleAst, root: Slice<u8>, out: Slice<u8> }
+Manifest = { text: Slice<u8>, tree: ModuleAst, root: Slice<u8>, out: Slice<u8>, web: bool, graph: Graph,
+    fields = (self: Manifest) Fields { Fields(tree: self.tree, graph: self.graph) },
+}
 Target = {
     name: Span, kind: usize, source: usize, header: usize, harness: usize,
     deps: usize, native: usize, includes: usize, libraries: usize, local: usize, packages: usize,
@@ -143,6 +159,7 @@ present = (tree: ModuleAst, item: usize) usize {
 }
 
 path_span = (file: Manifest, row: usize) Span {
+    file.graph.size != 0 ? file.graph.row(row).value
     literal = file.tree.span(row);
     Span(begin: literal.begin + 1, end: literal.end - 1)
 }
@@ -282,8 +299,10 @@ read_target = (targets: MutPtr<Records<Target>>, file: Manifest, decl: usize) Pa
     PackageProblem.None()
 }
 
-Action = { op: usize, end: usize }
-PackagePlan* = { actions: DynVec<SystemAllocator>, words: DynVec<SystemAllocator>, error*: PackageProblem }
+Action* = { op*: usize, end*: usize }
+PackagePlan* = { actions:: DynVec<SystemAllocator>, words:: DynVec<SystemAllocator>, error*: PackageProblem }
+take_plan_actions* = (plan: MutPtr<PackagePlan>) DynVec<SystemAllocator> { plan.actions.replace(plan.actions.empty_like()) }
+take_plan_words* = (plan: MutPtr<PackagePlan>) DynVec<SystemAllocator> { plan.words.replace(plan.words.empty_like()) }
 
 Builder = {
     order:: Records<TargetId>, pending:: Records<DependencyCount>,
@@ -303,10 +322,10 @@ Builder = {
 validate_dependencies = (targets: Ptr<Records<Target>>, file: Manifest, index: usize) PackageProblem {
     target = targets.at(index);
     (find_target(file, targets, target.name) != index) ? PackageProblem.Duplicate()
-    tree = file.tree;
+    tree = file.fields();
     first = tree.first(target.deps);
     dep ::= first;
-    while(dep < tree.after(target.deps), {
+    while(dep < tree.limit(target.deps), {
         !tree.is_identifier(dep) ? PackageProblem.Dependencies()
         name = tree.span(dep);
         (find_target(file, targets, name) == targets.len()) ? PackageProblem.Unknown()
@@ -332,9 +351,9 @@ parse_manifest = (targets: MutPtr<Records<Target>>, file: Manifest) PackageProbl
 }
 
 depends_on = (file: Manifest, target: Target, name: Span) bool {
-    tree = file.tree;
+    tree = file.fields();
     dep ::= tree.first(target.deps);
-    while(dep < tree.after(target.deps), {
+    while(dep < tree.limit(target.deps), {
         tree.span(dep).same_name(file.text, name) ? true
         dep = tree.after(dep);
     });
@@ -349,7 +368,7 @@ schedule = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest
     while(index < n, {
         issue = validate_dependencies(targets, file, index);
         failed(issue) ? issue
-        count = file.tree.count(targets.at(index).deps);
+        count = file.fields().count(targets.at(index).deps);
         (!self.pending.push_mut(DependencyCount(remaining: count)) ||
             (count == 0 && !self.order.push_mut(TargetId(index: index)))) ? PackageProblem.Memory()
         index = index + 1;
@@ -395,26 +414,27 @@ object = (out: CompilerTextBuffer, file: Manifest, target: Target, row: usize, i
 }
 
 check_input = (self: MutPtr<Builder>, file: Manifest, row: usize, op: usize) bool {
-    (row == file.tree.len()) ? true
+    (row == file.fields().len()) ? true
     path = input(self.take(), file, row);
     self.add(op, path)
 }
 
 check_target = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
-    tree = file.tree;
+    tree = file.fields();
+    target.kind == Kind.batch ? true
     target.kind == Kind.native_library ? check_input(self, file, target.root, Op.directory)
     (!check_input(self, file, target.source, Op.input) || !check_input(self, file, target.header, Op.input) ||
         !check_input(self, file, target.harness, Op.input)) ? false
     dir ::= tree.first(target.includes);
-    while(dir < tree.after(target.includes), {
+    while(dir < tree.limit(target.includes), {
         !check_input(self, file, dir, Op.directory) ? false
         dir = tree.after(dir);
     });
     native ::= tree.first(target.native);
-    !(native < tree.after(target.native)) ? true
+    !(native < tree.limit(target.native)) ? true
     files ::= input(self.take(), file, native);
     native = tree.after(native);
-    while(native < tree.after(target.native), {
+    while(native < tree.limit(target.native), {
         files = input(files.append_text(Word.end), file, native);
         native = tree.after(native);
     });
@@ -427,17 +447,17 @@ emit_module = (self: MutPtr<Builder>, file: Manifest, target: Target, op: usize)
     source = input(start, file, target.source).append_text(Word.end);
     dir = directory(source, file, target.name).append_text(Word.end);
     result = output(dir, file, target.name, choose_text(op == Op.interface, Word.header, ManifestWord.c));
-    (target.header == file.tree.len()) ? self.add(op, result)
+    (target.header == file.fields().len()) ? self.add(op, result)
     self.add(op, input(result.append_text(Word.end), file, target.header))
 }
 
 compile_object = (self: MutPtr<Builder>, file: Manifest, target: Target, row: usize, index: usize) bool {
-    tree = file.tree;
+    tree = file.fields();
     generated = row == target.source;
     cxx = !generated && !extension(file, row, ManifestWord.c) && !extension(file, row, ManifestWord.assembly);
     args ::= self.take().append_text(choose_text(cxx, Word.cxx, Word.c));
     dir ::= tree.first(target.includes);
-    while(dir < tree.after(target.includes), {
+    while(dir < tree.limit(target.includes), {
         args = input(args.append_text(Word.include), file, dir).append_text(Word.end);
         dir = tree.after(dir);
     });
@@ -451,9 +471,9 @@ compile_object = (self: MutPtr<Builder>, file: Manifest, target: Target, row: us
 }
 
 uses_cxx = (file: Manifest, target: Target) bool {
-    tree = file.tree;
+    tree = file.fields();
     row ::= tree.first(target.native);
-    while(row < tree.after(target.native), {
+    while(row < tree.limit(target.native), {
         !extension(file, row, ManifestWord.c) && !extension(file, row, ManifestWord.assembly) ? true
         row = tree.after(row);
     });
@@ -461,7 +481,7 @@ uses_cxx = (file: Manifest, target: Target) bool {
 }
 
 link_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, target: Target) bool {
-    tree = file.tree;
+    tree = file.fields();
     library = target.kind == Kind.library;
     prefix = self.take();
     base = library ?
@@ -473,7 +493,7 @@ link_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manif
     args ::= object(harness, file, target, target.source, 0);
     index :: usize = 0;
     row ::= tree.first(target.native);
-    while(row < tree.after(target.native), {
+    while(row < tree.limit(target.native), {
         args = object(args.append_text(Word.end), file, target, row, index);
         index = index + 1;
         row = tree.after(row);
@@ -497,15 +517,50 @@ link_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manif
 open_project = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
     args = directory(self.take(), file, target.name).append_text(Word.end);
     root = input(args, file, target.source).append_text(Word.end);
-    local = target.local == file.tree.len() ? | true => root | false => input(root, file, target.local);
-    fetch = target.packages != file.tree.len();
+    local = file.web || target.local == file.fields().len() ? | true => root | false => input(root, file, target.local);
+    fetch = file.graph.size == 0 && target.packages != file.fields().len();
     names ::= local.append_text(Word.end).append_if(file.root, fetch).append_if(Word.packages, fetch);
-    row ::= file.tree.first(target.native);
-    while(row < file.tree.after(target.native), {
+    row ::= file.fields().first(target.native);
+    while(row < file.fields().limit(target.native), {
         names = input(names.append_text(Word.end), file, row);
-        row = file.tree.after(row);
+        row = file.fields().after(row);
     });
-    self.add(Op.project, names)
+    !self.add(Op.project, names) ? false
+    file.graph.size == 0 || target.packages == file.graph.size ? true
+    bind_direct(self, file, target.packages)
+}
+
+// Resolve once for the selected graph, then grant each product only the
+// direct imports it requested. Two products must agree on shared versions.
+resolve_graph = (self: MutPtr<Builder>, graph: Graph) bool {
+    data ::= self.take();
+    i :: usize = 0;
+    while(i < graph.size, {
+        field = graph.row(i);
+        data = (field.active != 0 && field.key.matches(graph.text, GraphKey.packages)) ?
+            | true => data.append_span(graph.text, field.value)
+            | false => data;
+        i = i + 1;
+    });
+    self.add(Op.resolve, data)
+}
+
+bind_direct = (self: MutPtr<Builder>, file: Manifest, start: usize) bool {
+    names ::= self.take();
+    i ::= start;
+    while(i < file.graph.size, {
+        list = file.graph.row(i).value;
+        at ::= list.begin;
+        while(at < list.end, {
+            key ::= at;
+            while(at < list.end && file.text[at] != '\t', { at = at + 1; });
+            names = names.append_range(file.text, key, at - key).append_text(Word.end);
+            while(at < list.end && file.text[at] != '\n', { at = at + 1; });
+            at = at + 1;
+        });
+        i = file.graph.next(i);
+    });
+    self.add(Op.bindings, names)
 }
 
 // Visit consumers before providers, once each even for a diamond. Indirect
@@ -513,7 +568,7 @@ open_project = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
 collect_libraries = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest,
                      target: Target, position: usize) PackageProblem {
     self.libraries.truncate_mut(0);
-    file.tree.count(target.deps) == 0 ? PackageProblem.None()
+    file.fields().count(target.deps) == 0 ? PackageProblem.None()
     i ::= position;
     while(i != 0, {
         i = i - 1;
@@ -548,11 +603,11 @@ system_libraries = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: 
     i :: usize = 0;
     while(i < self.libraries.len() + 1, {
         item = i == 0 ? | true => target | false => targets.at(self.libraries.at(i - 1).index);
-        list = item.kind == Kind.native_library ? | true => file.tree.len() | false => item.libraries;
-        row ::= file.tree.first(list);
-        while(row < file.tree.after(list), {
+        list = item.kind == Kind.native_library ? | true => file.fields().len() | false => item.libraries;
+        row ::= file.fields().first(list);
+        while(row < file.fields().limit(list), {
             names = names.append_text(Word.end).append_span(file.text, path_span(file, row));
-            row = file.tree.after(row);
+            row = file.fields().after(row);
         });
         i = i + 1;
     });
@@ -562,12 +617,12 @@ system_libraries = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: 
 // Directories start at the declared root. Header and library names stay
 // relative until the host finds the corresponding file in those directories.
 native_paths = (out: CompilerTextBuffer, file: Manifest, root: usize, list: usize) CompilerTextBuffer {
-    row ::= file.tree.first(list);
+    row ::= file.fields().first(list);
     result ::= out;
-    while(row < file.tree.after(list), {
-        prefix = root == file.tree.len() ? | true => result | false => input(result, file, root).append_text(Word.slash);
+    while(row < file.fields().limit(list), {
+        prefix = root == file.fields().len() ? | true => result | false => input(result, file, root).append_text(Word.slash);
         result = prefix.append_span(file.text, path_span(file, row)).append_text(Word.end);
-        row = file.tree.after(row);
+        row = file.fields().after(row);
     });
     result.append_text(Word.end)
 }
@@ -581,17 +636,54 @@ plan_native_library = (self: MutPtr<Builder>, file: Manifest, target: Target) Pa
     obj = output(c, file, name, Word.object).append_text(Word.end);
     includes = native_paths(obj, file, target.root, target.includes);
     dirs = native_paths(includes, file, target.root, target.library_dirs);
-    headers = native_paths(dirs, file, file.tree.len(), target.headers);
-    !self.add(Op.native_library, native_paths(headers, file, file.tree.len(), target.libraries)) ? PackageProblem.Memory()
+    headers = native_paths(dirs, file, file.fields().len(), target.headers);
+    !self.add(Op.native_library, native_paths(headers, file, file.fields().len(), target.libraries)) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+// Select a single compilation per executable. Bindings depend on a Wasm
+// binary. Assembly needs WAT even when no published text was requested.
+selected = (file: Manifest, target: Target, key: Slice<u8>) bool {
+    file.graph.find(target.name, key) < file.graph.size
+}
+
+// The source catalog links sibling Zen bodies directly into one Wasm module.
+// Keep the loader and the binary beside each other, even in multi-app builds.
+plan_web = (self: MutPtr<Builder>, file: Manifest, target: Target) PackageProblem {
+    tree = file.fields();
+    (target.kind != Kind.executable || (file.graph.size == 0 && target.packages != tree.len()) || tree.count(target.deps) != 0 ||
+        tree.count(target.native) != 0 || tree.count(target.libraries) != 0 || tree.count(target.includes) != 0) ?
+        PackageProblem.Web()
+    defaults = !selected(file, target, GraphKey.files);
+    bindings = defaults || selected(file, target, GraphKey.bindings);
+    binary = bindings || selected(file, target, GraphKey.wasm);
+    publish_wat = defaults || selected(file, target, GraphKey.wat);
+    !binary && !publish_wat ? PackageProblem.Products()
+    !check_input(self, file, target.local, Op.directory) ? PackageProblem.Memory()
+    file.graph.size != 0 && !open_project(self, file, target) ? PackageProblem.Memory()
+    source = input(self.take(), file, target.source).append_text(Word.end);
+    wat = directory(source, file, target.name).append_text(Word.wat).append_text(Word.end);
+    js = bindings ? | true => directory(wat, file, target.name).append_text(Word.loader) | false => wat;
+    loader = js.append_text(Word.end);
+    local = target.local == tree.len() ? | true => loader | false => input(loader, file, target.local);
+    args = target.header == tree.len() ? | true => local | false => input(local.append_text(Word.end), file, target.header);
+    !self.add(Op.web, args) ? PackageProblem.Memory()
+    !binary ? PackageProblem.None()
+    operation = publish_wat ? | true => Op.assemble | false => Op.assemble_private;
+    assemble = directory(self.take(), file, target.name).append_text(Word.wat).append_text(Word.end).append_text(Word.output);
+    !self.add(operation, directory(assemble, file, target.name).append_text(Word.wasm)) ? PackageProblem.Memory()
     PackageProblem.None()
 }
 
 plan_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, position: usize) PackageProblem {
-    tree = file.tree;
+    tree = file.fields();
     target = targets.at(self.order.at(position).index);
+    target.kind == Kind.batch ? typed_batch(self, file, target.name)
     dir = directory(self.take(), file, target.name);
     !self.add(Op.mkdir, dir) ? PackageProblem.Memory()
+    file.web ? plan_web(self, file, target)
     target.kind == Kind.native_library ? plan_native_library(self, file, target)
+    selected(file, target, GraphKey.files) && !selected(file, target, GraphKey.binary) ? PackageProblem.Products()
     !open_project(self, file, target) ? PackageProblem.Memory()
     issue = collect_libraries(self, targets, file, target, position);
     failed(issue) ? issue
@@ -602,7 +694,7 @@ plan_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manif
         !compile_object(self, file, target, target.source, 0)) ? PackageProblem.Memory()
     row ::= tree.first(target.native);
     index :: usize = 0;
-    while(row < tree.after(target.native), {
+    while(row < tree.limit(target.native), {
         !compile_object(self, file, target, row, index) ? PackageProblem.Memory()
         index = index + 1;
         row = tree.after(row);
@@ -613,6 +705,7 @@ plan_target = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manif
 }
 
 plan = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, testing: bool) PackageProblem {
+    targets.len() == 0 ? PackageProblem.Target()
     problem = schedule(self, targets, file);
     failed(problem) ? problem
     index :: usize = 0;
@@ -620,14 +713,23 @@ plan = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, te
         !check_target(self, file, targets.at(index)) ? PackageProblem.Memory()
         index = index + 1;
     });
-    objects = self.take().append_text(file.out).append_text(Word.objects);
-    !self.add(Op.mkdir, objects) ? PackageProblem.Memory()
-    dirs = self.take().append_text(file.out).append_text(Word.targets);
-    !self.add(Op.mkdir, dirs) ? PackageProblem.Memory()
+    file.graph.size != 0 && !resolve_graph(self, file.graph) ? PackageProblem.Memory()
+    batch_only = targets.len() == 1 && targets.at(0).kind == Kind.batch;
+    !batch_only && !file.web && !make_directory(self, file, Word.objects) ? PackageProblem.Memory()
+    !batch_only && !make_directory(self, file, Word.targets) ? PackageProblem.Memory()
     index = 0;
     while(index < self.order.len(), {
         issue = plan_target(self, targets, file, index);
         failed(issue) ? issue
+        index = index + 1;
+    });
+    index = 0;
+    while(index < file.graph.size, {
+        item = file.graph.row(index);
+        (item.active != 0 && item.key.matches(file.text, GraphKey.copy) &&
+            !copy_output(self, file, targets, item, index)) ? PackageProblem.Memory()
+        (item.active != 0 && (item.is_output(file.text) || item.key.matches(file.text, GraphKey.asset)) &&
+            !write_output(self, file, item)) ? PackageProblem.Memory()
         index = index + 1;
     });
     index = 0;
@@ -637,6 +739,11 @@ plan = (self: MutPtr<Builder>, targets: Ptr<Records<Target>>, file: Manifest, te
         index = index + 1;
     });
     PackageProblem.None()
+}
+
+make_directory = (self: MutPtr<Builder>, file: Manifest, name: Slice<u8>) bool {
+    path = self.take().append_text(file.out).append_text(name);
+    self.add(Op.mkdir, path)
 }
 
 run_test = (self: MutPtr<Builder>, file: Manifest, target: Target) bool {
@@ -656,15 +763,16 @@ native_batch = (file: Manifest) bool {
 
 batch_paths = (prefix: CompilerTextBuffer, file: Manifest, list: usize) CompilerTextBuffer {
     out ::= prefix;
-    row ::= file.tree.first(list);
-    while(row < file.tree.after(list), {
+    row ::= file.fields().first(list);
+    while(row < file.fields().limit(list), {
         out = input(out, file, row).append_text(Word.end);
-        row = file.tree.after(row);
+        row = file.fields().after(row);
     });
     out.append_text(Word.end)
 }
 
 plan_batch = (self: MutPtr<Builder>, file: Manifest) PackageProblem {
+    file.web ? PackageProblem.Web()
     tree = file.tree;
     decl = tree.first(0);
     binding = tree.name(decl);
@@ -690,6 +798,11 @@ plan_batch = (self: MutPtr<Builder>, file: Manifest) PackageProblem {
     (failed(validate_paths(file, sources, false)) || failed(validate_paths(file, registry, false)) ||
         failed(validate_paths(file, includes, false)) || failed(validate_paths(file, objects, false)) ||
         failed(validate_paths(file, native, true))) ? PackageProblem.Paths()
+    batch_action(self, file, name, root, modules, interfaces, sources, registry, includes, native, objects)
+}
+
+batch_action = (self: MutPtr<Builder>, file: Manifest, name: Span, root: usize, modules: usize, interfaces: usize,
+                sources: usize, registry: usize, includes: usize, native: usize, objects: usize) PackageProblem {
     start = self.take().append_text(file.out).append_text(Word.slash).append_span(file.text, name);
     base = input(start.append_text(Word.end), file, root);
     list = input(base.append_text(Word.end), file, modules);
@@ -736,6 +849,8 @@ plan_packages = (self: MutPtr<Builder>, file: Manifest) PackageProblem {
     PackageProblem.None()
 }
 
+is_web = (os: TargetOs) bool { os ? | .Web => true | _ => false }
+
 package_plan* = (text: Slice<u8>, rows: Slice<u8>, root: Slice<u8>, out: Slice<u8>, testing: bool, external: bool, os: TargetOs) PackagePlan {
     empty = Word.empty;
     tree ::= build_modules(system_allocator(), os, text, rows, empty, empty, empty, empty);
@@ -743,31 +858,216 @@ package_plan* = (text: Slice<u8>, rows: Slice<u8>, root: Slice<u8>, out: Slice<u
     valid = tree.valid && manifest_declarations(rows);
     entries = tree.take_entries();
     tree.into_bodies().release();
-    result = from_entries(text, root, out, testing, external, valid, local, entries.slice());
+    result = from_entries(text, root, out, testing, external, valid, local, entries.slice(), is_web(os));
     entries.release();
     result
 }
 
 from_entries = (text: Slice<u8>, root: Slice<u8>, out: Slice<u8>, testing: bool, external: bool, valid: bool,
-                local: ModuleRange, entries: Slice<u8>) PackagePlan {
+                local: ModuleRange, entries: Slice<u8>, web: bool) PackagePlan {
     mem = system_allocator();
-    file = Manifest(text: text, tree: local.view(entries, Word.empty), root: root, out: out);
+    file = Manifest(text: text, tree: local.view(entries, Word.empty), root: root, out: out, web: web, graph: Graph(bytes: "", text: "", size: 0));
     targets ::= records<Target>(mem);
-    builder ::= Builder(order: records<TargetId>(mem), pending: records<DependencyCount>(mem), libraries: records<TargetId>(mem),
-                        actions: records<Action>(mem), words: compiler_text_buffer(mem));
+    builder ::= new_builder(mem);
     batch = valid && !external && !testing && native_batch(file);
     parsed = valid && !external && !batch ? | true => parse_manifest(targets, file) | false => PackageProblem.Target();
     result = failed(parsed) ? | true => parsed | false => plan(builder, targets, file, testing);
     normal = valid && external ? | true => plan_packages(builder, file) | false => result;
     issue = batch ? | true => plan_batch(builder, file) | false => normal;
     targets.release();
+    finish_plan(builder, issue)
+}
+
+new_builder = (mem: SystemAllocator) Builder {
+    Builder(order: records<TargetId>(mem), pending: records<DependencyCount>(mem), libraries: records<TargetId>(mem),
+                        actions: records<Action>(mem), words: compiler_text_buffer(mem))
+}
+
+finish_plan = (builder: Builder, issue: PackageProblem) PackagePlan {
     builder.order.release();
     builder.pending.release();
     builder.libraries.release();
     PackagePlan(actions: builder.actions.into_storage(), words: builder.words.into_bytes(), error: issue)
 }
 
-release_package_plan* = (plan: PackagePlan) () {
+release_package_plan* = (plan: PackagePlan) void {
     plan.words.release();
     plan.actions.release()
+}
+
+
+write_output = (self: MutPtr<Builder>, file: Manifest, item: BuildRow) bool {
+    path = directory(self.take(), file, item.owner).append_text(Word.slash).append_span(file.text, item.output_name(file.text));
+    op = item.is_output(file.text) ? | true => Op.write | false => Op.asset;
+    self.add(op, path.append_text(Word.end).append_span(file.text, item.value))
+}
+
+copy_output = (self: MutPtr<Builder>, file: Manifest, targets: Ptr<Records<Target>>, item: BuildRow, row: usize) bool {
+    index = find_target(file, targets, item.owner);
+    index == targets.len() ? false
+    kind = targets.at(index).kind;
+    path = self.take().append_text("cp\0");
+    source = product_path(path, file, item.owner, kind).append_text(Word.end);
+    self.add(Op.copy, input(source, file, row))
+}
+
+product_path = (out: CompilerTextBuffer, file: Manifest, name: Span, kind: usize) CompilerTextBuffer {
+    kind == Kind.batch ? out.append_text(file.out).append_text(Word.slash).append_span(file.text, name)
+    kind == Kind.library ? archive(out, file, name)
+    output(out, file, name, Word.empty)
+}
+
+// Only the host script chooses what to return. A selected executable carries
+// its own dependencies, even if several products share the same package.
+typed_target = (targets: MutPtr<Records<Target>>, file: Manifest, item: BuildRow, kind: usize, entry: usize) PackageProblem {
+    graph = file.graph;
+    name = item.owner;
+    sdk = kind == Kind.native_library;
+
+    header = graph.find(name, GraphKey.header);
+    includes = graph.find(name, GraphKey.include);
+    dirs = graph.find(name, GraphKey.library_dir);
+    libraries = graph.find(name, GraphKey.link);
+    local = graph.find(name, GraphKey.local);
+    harness = graph.find(name, GraphKey.harness);
+    packages = graph.find(name, GraphKey.packages);
+    sdk && (includes == graph.size || dirs == graph.size || libraries == graph.size || header == graph.size) ? PackageProblem.NativeLibrary()
+    kind == Kind.test && harness == graph.size ? PackageProblem.Missing()
+    (!sdk && graph.next(header) < graph.size) || graph.next(local) < graph.size || graph.next(harness) < graph.size ? PackageProblem.Argument()
+    source = sdk ? | true => graph.size | false => entry;
+    published = sdk ? | true => graph.size | false => header;
+    !targets.push_mut(Target(name: name, kind: kind, source: source, header: published, harness: harness,
+        deps: graph.find(name, GraphKey.depends), native: graph.find(name, GraphKey.native), includes: includes,
+        libraries: libraries, local: local, packages: packages, root: entry, library_dirs: dirs, headers: header)) ? PackageProblem.Memory()
+    PackageProblem.None()
+}
+
+graph_kind = (text: Slice<u8>, key: Span) usize {
+    key.matches(text, GraphKey.batch) ? Kind.batch
+    key.matches(text, GraphKey.exe) ? Kind.executable
+    key.matches(text, GraphKey.lib) ? Kind.library
+    key.matches(text, GraphKey.sdk) ? Kind.native_library
+    key.matches(text, GraphKey.test) ? Kind.test
+    0
+}
+
+allowed = (text: Slice<u8>, key: Span, kind: usize, web: bool) bool {
+    key.matches(text, GraphKey.also) ? true
+    key.matches(text, GraphKey.copy) ? !web && kind != Kind.native_library
+    key.matches(text, GraphKey.include) ? true
+    kind == Kind.batch ? key.matches(text, GraphKey.modules) || key.matches(text, GraphKey.interfaces) ||
+        key.matches(text, GraphKey.registry) || key.matches(text, GraphKey.source) ||
+        key.matches(text, GraphKey.native) || key.matches(text, GraphKey.object)
+    key.matches(text, GraphKey.header) || key.matches(text, GraphKey.link) ? true
+    kind == Kind.native_library ? key.matches(text, GraphKey.library_dir)
+    key.matches(text, GraphKey.harness) ? kind == Kind.test
+    key.matches(text, GraphKey.depends) || key.matches(text, GraphKey.native) ||
+        key.matches(text, GraphKey.local) || key.matches(text, GraphKey.packages)
+}
+
+check_field = (file: Manifest, index: usize, item: BuildRow) PackageProblem {
+    item.active == 0 ? PackageProblem.None()
+    key = item.key;
+    text = file.text;
+    graph_kind(text, key) == 0 ? check_option(file, index, item)
+    check_path(file, index, item)
+}
+
+check_option = (file: Manifest, index: usize, item: BuildRow) PackageProblem {
+    key = item.key;
+    text = file.text;
+    first = index + 1;
+    i :: usize = 0;
+    while(i < first, {
+        owner = file.graph.row(i);
+        kind = graph_kind(text, owner.key);
+        kind != 0 && item.owner.same_name(text, owner.owner) ?
+            validate_option(file, index, item, kind)
+        i = i + 1;
+    });
+    PackageProblem.Unknown()
+}
+
+validate_option = (file: Manifest, index: usize, item: BuildRow, kind: usize) PackageProblem {
+    key = item.key;
+    text = file.text;
+    product = key.matches(text, GraphKey.wasm) || key.matches(text, GraphKey.wat) || key.matches(text, GraphKey.bindings);
+    binary = key.matches(text, GraphKey.binary);
+    (product || binary || key.matches(text, GraphKey.files)) ? {
+        kind != Kind.executable || (product && !file.web) || (binary && file.web) ||
+            file.graph.next(index) < file.graph.size ? PackageProblem.Products()
+        PackageProblem.None()
+    }
+    (item.is_output(text) || key.matches(text, GraphKey.asset)) ? {
+        kind != Kind.executable ? PackageProblem.Argument()
+        !item.valid_output(text) ? PackageProblem.Path()
+        PackageProblem.None()
+    }
+    !allowed(text, key, kind, file.web) ? PackageProblem.Argument()
+    key.matches(text, GraphKey.packages) ? PackageProblem.None()
+    key.matches(text, GraphKey.also) || key.matches(text, GraphKey.depends) ? PackageProblem.None()
+    check_path(file, index, item)
+}
+
+check_path = (file: Manifest, index: usize, item: BuildRow) PackageProblem {
+    text = file.text;
+    key = item.key;
+    value = item.value;
+    (value.begin == value.end || text[value.begin] == PathChar.slash) ? PackageProblem.Path()
+    key.matches(text, GraphKey.native) && !(extension(file, index, ManifestWord.c) || extension(file, index, ManifestWord.assembly) ||
+        extension(file, index, ManifestWord.cpp) || extension(file, index, ManifestWord.cc) || extension(file, index, ManifestWord.cxx)) ? PackageProblem.Native()
+    PackageProblem.None()
+}
+
+plan_graph = (self: MutPtr<Builder>, targets: MutPtr<Records<Target>>, file: Manifest) PackageProblem {
+    i :: usize = 0;
+    while(i < file.graph.size, {
+        item = file.graph.row(i);
+        issue = check_field(file, i, item);
+        failed(issue) ? issue
+        kind = graph_kind(file.text, item.key);
+        status = item.active != 0 && kind != 0 ?
+            | true => typed_target(targets, file, item, kind, i)
+            | false => PackageProblem.None();
+        failed(status) ? status
+        i = i + 1;
+    });
+    PackageProblem.None()
+}
+
+typed_batch = (self: MutPtr<Builder>, file: Manifest, name: Span) PackageProblem {
+    file.web ? PackageProblem.Web()
+    graph = file.graph;
+    root = graph.find(name, GraphKey.batch);
+    modules = graph.find(name, GraphKey.modules);
+    interfaces = graph.find(name, GraphKey.interfaces);
+    (modules == graph.size || interfaces == graph.size) ? PackageProblem.Missing()
+    registry = graph.find(name, GraphKey.registry);
+    fields = file.fields();
+    registry != graph.size && fields.count(registry) != 3 ? PackageProblem.Paths()
+    batch_action(self, file, name, root, modules, interfaces, graph.find(name, GraphKey.source), registry,
+        graph.find(name, GraphKey.include), graph.find(name, GraphKey.native), graph.find(name, GraphKey.object))
+}
+
+graph_actions = (text: Slice<u8>, root: Slice<u8>, out: Slice<u8>, web: bool, testing: bool,
+                 bytes: Slice<u8>, size: usize) PackagePlan {
+    graph = Graph(bytes: bytes, text: text, size: size);
+    file = Manifest(text: text, tree: empty_module_ast(), root: root, out: out, web: web, graph: graph);
+    mem = system_allocator();
+    targets ::= records<Target>(mem);
+    builder ::= new_builder(mem);
+    status = size == 0 ? | true => PackageProblem.Target() | false => plan_graph(builder, targets, file);
+    issue = failed(status) ? | true => status | false => plan(builder, targets, file, testing);
+    targets.release();
+    finish_plan(builder, issue)
+}
+
+graph_plan* = (text: Slice<u8>, root: Slice<u8>, out: Slice<u8>, testing: bool, os: TargetOs) PackagePlan {
+    rows ::= build_rows();
+    valid = rows.read(text);
+    size = valid ? | true => rows.len() | false => 0;
+    bytes = rows.into_rows();
+    result = graph_actions(text, root, out, is_web(os), testing, bytes.slice(), size);
+    bytes.release();
+    result
 }

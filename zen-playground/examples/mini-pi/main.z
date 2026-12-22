@@ -1,0 +1,45 @@
+{ActorTrait, Mail} = @pkg.std.actor
+{Address, Limit, Capability, can_spawn, has, can_delegate, valid_name, can_manage, can_update, can_remove,
+    worker_grants, orchestrator_grants, instructions} = @pkg.local.agent
+{title, hint, spawn_label, lane, priority} = @pkg.local.ui
+
+Agent* = {
+    id*: usize, grants*: usize, last_message: usize,
+
+    spawn* = (self: Agent, id: usize, name: Slice<u8>, grants: usize) Agent {
+        !can_spawn(self.grants, id, name, grants) ? agent(Address.none, 0)
+        agent(id, grants)
+    },
+
+    update* = (self: MutPtr<Agent>, actor: Agent, grants: usize) bool {
+        !can_update(actor.grants, self.grants, grants) ? false
+        self.replace(Agent(id: self.id, grants: grants, last_message: self.last_message));
+        true
+    },
+}
+
+room: { start: (pi: Agent) void } = ffi(js.import("room"))
+
+main* = () void {
+    room.start(agent(Address.pi, orchestrator_grants()));
+}
+
+agent = (id: usize, grants: usize) Agent { Agent(id: id, grants: grants, last_message: 0) }
+
+Agent.impl(ActorTrait, {
+    send* = (self: Agent, recipient: usize, message: usize) Mail {
+        !has(self.grants, Capability.SendMessage) ? Mail(sender: 0, recipient: 0, message: 0)
+        Mail(sender: self.id, recipient: recipient, message: message)
+    },
+    receive* = (self: MutPtr<Agent>, mail: Mail) bool {
+        self.id == Address.none || mail.recipient != self.id || mail.sender == self.id ? false
+        !(self.last_message < mail.message) ? false
+        self.replace(Agent(id: self.id, grants: self.grants, last_message: mail.message));
+        true
+    }
+})
+
+// The UI sends from outside the set of agents.
+submit* = (recipient: usize, message: usize) Mail {
+    Mail(sender: Address.none, recipient: recipient, message: message)
+}

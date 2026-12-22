@@ -1,7 +1,8 @@
 {CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
 {DynVec, GrowFailure, SystemAllocator, dyn_vec} = @pkg.local.mem
-{LoweredBody, LiteralBytes} = @pkg.local.ir
-{Span, empty_span, StringByte} = @pkg.local.syntax
+{Constants, ConstantId, BranchWhen} = @pkg.local.ir
+{BinaryOp} = @pkg.local.primitives
+{Span, empty_span, StringSpelling} = @pkg.local.syntax
 {Artifact, artifact} = @pkg.local.artifact
 
 Text = {
@@ -10,12 +11,41 @@ Text = {
     | close_pair = "))"
     | space = " "
     | newline = "\n"
+    | indent = "    "
+    | open_block = " {\n"
+    | close_block = "}\n"
+    | end_call = ");\n"
+    | begin_body = ") {\n"
     | end_statement = ";\n"
     | comma = ", "
     | assignment = " = "
     | colon = ": "
+    | escape = "\\"
+    | hex = "0123456789abcdef"
     | decimal_digits = "0123456789"
     | decimal_radix: usize = 10
+}
+
+// Shared spellings only. Backends choose when a native operator preserves Zen semantics.
+infix_operator* = (op: BinaryOp) Slice<u8> {
+    op ?
+        | .Equal => " == "
+        | .NotEqual => " != "
+        | .LessThan => " < "
+        | .BitAnd => " & "
+        | .BitOr => " | "
+        | .Add => " + "
+        | .Subtract => " - "
+        | .Multiply => " * "
+        | .Divide => " / "
+        | .Remainder => " % "
+}
+
+logical* = (when: BranchWhen) Slice<u8> { when ? | .True => " && " | .False => " || " }
+
+// C11 trigraphs start with two question marks. Escape them in octal mode.
+plain_byte = (byte: u8, octal: bool) bool {
+    !(byte < 0x20 || 0x7e < byte || byte == StringSpelling.quote || byte == StringSpelling.slash || (octal && byte == 0x3f))
 }
 
 choose_text* = (condition: bool, yes: Slice<u8>, no: Slice<u8>) Slice<u8> {
@@ -57,6 +87,10 @@ CompilerTextBuffer* = {
 
     append_text* = (self: CompilerTextBuffer, text: Slice<u8>) CompilerTextBuffer { self.append_range(text, 0, text.len()) },
 
+    use_text* = (self: CompilerTextBuffer, flags: usize, text: Slice<u8>) CompilerTextBuffer {
+        self.uses(flags).append_text(text)
+    },
+
     append_if* = (self: CompilerTextBuffer, text: Slice<u8>, condition: bool) CompilerTextBuffer {
         condition ? self.append_text(text)
         self
@@ -67,14 +101,16 @@ CompilerTextBuffer* = {
         self.append_if(definition, needed)
     },
 
+    append_buffer* = (self: CompilerTextBuffer, other: Ptr<CompilerTextBuffer>) CompilerTextBuffer {
+        target = self.uses(other.requirements);
+        result = target.append_text(other.bytes.slice());
+        other.failed ? result.fail()
+        result
+    },
+
     append_writer* = (self: CompilerTextBuffer, other: CompilerTextBuffer) CompilerTextBuffer {
-        failed = other.failed;
-        flags = other.requirements;
-        bytes = other.into_bytes();
-        target = self.uses(flags);
-        result = target.append_text(bytes.slice());
-        bytes.release();
-        failed ? result.fail()
+        result = self.append_buffer(other);
+        other.release();
         result
     },
 
@@ -95,6 +131,20 @@ CompilerTextBuffer* = {
         self.append_text(choose_text(condition, yes, no))
     },
 
+    indent* = (self: CompilerTextBuffer, depth: usize) CompilerTextBuffer {
+        result ::= self;
+        level :: usize = 0;
+        while(level < depth && !result.failed, {
+            result = result.append_text(Text.indent);
+            level = level + 1;
+        });
+        result
+    },
+
+    open_block* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.open_block) },
+    close_block* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.close_block) },
+    begin_body* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.begin_body) },
+    end_call* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.end_call) },
     comma* = (self: CompilerTextBuffer, index: usize) CompilerTextBuffer { self.append_if(Text.comma, index != 0) },
 
     open_paren* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.open_paren) },
@@ -107,14 +157,40 @@ CompilerTextBuffer* = {
     assignment* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.assignment) },
     colon_space* = (self: CompilerTextBuffer) CompilerTextBuffer { self.append_text(Text.colon) },
 
-    append_literal* = (self: CompilerTextBuffer, body: Ptr<LoweredBody>, bytes: LiteralBytes, separator: Slice<u8>) CompilerTextBuffer {
+    append_literal* = (self: CompilerTextBuffer, pool: Ptr<Constants>, id: ConstantId, separator: Slice<u8>) CompilerTextBuffer {
         output ::= self;
-        index ::= bytes.span.begin;
-        while(index < bytes.span.end && !output.failed, {
-            byte = bytes.read(body, index);
-            (byte.width == 0) ? output.fail()
-            output = output.append_if(separator, index != bytes.span.begin).append_unsigned(byte.value);
-            index = index + byte.width;
+        span = pool.span(id);
+        index ::= span.begin;
+        while(index < span.end && !output.failed, {
+            output = output.append_if(separator, index != span.begin).append_unsigned(pool.data[index].as_usize());
+            index = index + 1;
+        });
+        output
+    },
+
+    append_octal* = (self: CompilerTextBuffer, data: Slice<u8>, span: Span) CompilerTextBuffer {
+        self.escaped(data, span, true)
+    },
+
+    append_escaped* = (self: CompilerTextBuffer, data: Slice<u8>, span: Span) CompilerTextBuffer {
+        self.escaped(data, span, false)
+    },
+
+    escaped = (self: CompilerTextBuffer, data: Slice<u8>, span: Span, octal: bool) CompilerTextBuffer {
+        output ::= self;
+        offset ::= span.begin;
+        while(offset < span.end && !output.failed, {
+            first = offset;
+            while(offset < span.end && plain_byte(data[offset], octal), { offset = offset + 1; });
+            output = output.append_range(data, first, offset - first);
+            offset == span.end ? output
+            byte = data[offset].as_usize();
+            escape = output.append_text(Text.escape);
+            output = octal ?
+                | true => escape.append_range(Text.hex, byte / 64, 1)
+                    .append_range(Text.hex, (byte / 8) % 8, 1).append_range(Text.hex, byte % 8, 1)
+                | false => escape.append_range(Text.hex, byte / 16, 1).append_range(Text.hex, byte % 16, 1);
+            offset = offset + 1;
         });
         output
     },
@@ -148,5 +224,5 @@ CompilerTextBuffer* = {
         Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
     },
 
-    release* = (self: CompilerTextBuffer) () { self.bytes.release() },
+    release* = (self: CompilerTextBuffer) void { self.bytes.release() },
 }

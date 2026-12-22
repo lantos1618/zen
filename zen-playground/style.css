@@ -30,9 +30,13 @@ h1 span { font-weight: 450; color: #c0c0d0 }
 label { position: relative; font-size: 13px; color: #dedee9 }
 select { appearance: none; padding: 0 27px 0 8px; height: 29px; border-radius: 6px }
 label svg { position: absolute; right: 7px; pointer-events: none; color: var(--dim); width: 14px }
-.picker select { height: 36px; padding: 0 30px 0 36px; background: #22232e; border: 1px solid #363744; border-radius: 8px }
-.picker svg:first-child { left: 12px; width: 16px; color: #b0b1c3 }
+.project-name { display: flex; gap: 8px; align-items: center; padding-left: 22px; border-left: 1px solid #383946; font-weight: 600; white-space: nowrap }
+#example { color: var(--ink); background: #252633; border: 1px solid #3a3b4e; height: 34px; font-size: 14px; padding-left: 12px }
+#example:hover { border-color: var(--accent) }
+#example-preview iframe { flex: 1; width: 100%; min-height: 0; border: none }
+#example-preview { flex: 1; min-height: 0; display: flex; flex-direction: column }
 select:hover { background-color: #2d2e3b }
+#example-actions:empty, body:has(#example-preview[hidden]) #example-actions { display: none }
 .actions { margin-left: auto; gap: 8px }
 .actions button { font-size: 13px; color: #b9baca; height: 37px }
 #run, #apply { margin-left: 9px; padding: 0 13px; color: #211632; background: var(--accent); font-size: 14px; font-weight: 650; border-radius: 8px }
@@ -60,7 +64,8 @@ nav > div button.active { color: var(--accent); background: #b298ff0b; box-shado
 #files button.active { color: var(--ink); background: var(--base); box-shadow: inset 0 2px var(--accent) }
 #files svg { color: #797998; width: 14px }
 #files .active svg { color: var(--accent) }
-#expand, #remove { margin-left: auto }
+#expand { border: 1px solid #393b49; padding-inline: 12px; margin-right: 5px; color: #d5d5e5 }
+#remove { margin-left: auto }
 #targets button:first-child { padding-left: 18px }
 #editor { position: relative; flex: 1; min-height: 0; overflow: hidden; --indent: 62px }
 #input, #highlight, #numbers, #code {
@@ -86,8 +91,8 @@ nav > div button.active { color: var(--accent); background: #b298ff0b; box-shado
   padding: clamp(12px, 1.8vw, 30px); container-type: size;
   background: radial-gradient(#272835 0.8px, transparent 1px) center / 15px 15px;
 }
-canvas, .controls { width: min(100%, (100cqh - 44px) * 5 / 3) }
-canvas { image-rendering: pixelated; aspect-ratio: 5 / 3; border-radius: 7px; box-shadow: 0 9px 26px #0004; background: #171720 }
+#art canvas, .controls { width: min(100%, (100cqh - 44px) * 5 / 3) }
+#art canvas { image-rendering: pixelated; aspect-ratio: 5 / 3; border-radius: 7px; box-shadow: 0 9px 26px #0004; background: #171720 }
 .controls { gap: 6px; height: 34px; margin-top: 10px; color: var(--dim); font: 12px var(--mono) }
 .controls button { padding: 6px; color: #c4c7d9 }
 .controls button:hover { color: white }
@@ -138,8 +143,8 @@ footer label { font: 12px var(--mono) }
   h1 svg { margin: 0; width: 26px }
   header { gap: 8px }
   #run { padding: 0 9px; margin-left: 3px; gap: 3px }
-  .picker select { padding-left: 9px; width: 136px; font-size: 12px }
-  .picker svg:first-child { display: none }
+  .project-name { padding-left: 9px; gap: 6px }
+  #expand { padding-inline: 8px }
   #editor { --indent: 36px }
   #numbers { padding-right: 9px }
   :root { --type: 12px }

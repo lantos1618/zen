@@ -1,30 +1,49 @@
-{Project, same, available} = @pkg.local.project
+{Catalog, asset, inspection_target} = @pkg.local.catalog
+{HttpField} = @pkg.std.http
+{Project, available} = @pkg.local.project
+{equal, equal_range} = @pkg.std.bytes
 {DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
-{append_text} = @pkg.std.io
+{append_text, append_usize} = @pkg.std.io
 {JsonReader, json_reader} = @pkg.std.json
-{argument, write_file, Run, run_job, environment} = @pkg.std.process
+{argument, write_file, Run, run_job_with_env, environment} = @pkg.std.process
 
 Field = { | files: usize = 1 | target: usize = 2 | opt: usize = 4 }
 Compiler = {
     | executable = "ZEN_PLAY_COMPILER"
+    | standard = "ZEN_STD"
+    | web_launcher = "ZEN_PLAY_WEB"
+    | cache = "ZEN_BUILD_CACHE"
     | emit = "--emit="
     | os = "--target-os="
     | seconds: u32 = 4
-    | output_limit: usize = 2097152
 }
 
-output_limit* = () usize { Compiler.output_limit }
-
-select_target = (args: MutPtr<DynVec<SystemAllocator>>, target: Slice<u8>) bool {
-    !argument(args, Compiler.emit, target) ? false
-    same(target, "mac-arm64") ? argument(args, Compiler.os, "macos")
-    same(target, "js") || same(target, "c") || same(target, "ir") ||
-        same(target, "backend-ir") || same(target, "wat") || same(target, "zh") ? argument(args, Compiler.os, "web")
-    false
+web_build = (args: MutPtr<DynVec<SystemAllocator>>, compiler: Slice<u8>, root: Slice<u8>, target: Slice<u8>) bool {
+    argument(args, "", "/bin/bash") && argument(args, "", environment(Compiler.web_launcher)) &&
+        argument(args, "", compiler) && argument(args, "", environment("PATH")) &&
+        argument(args, "", environment("WAT2WASM")) && argument(args, "", environment(Compiler.cache)) &&
+        argument(args, "", root) && (equal(target, "web") ||
+            (argument(args, "", target) && append_usize(args, Catalog.limit) && append_text(args, "\0")))
 }
 
-Scratch = { text:: DynVec<SystemAllocator> }
+select_target = (args: MutPtr<DynVec<SystemAllocator>>, target: Slice<u8>, root: Slice<u8>) bool {
+    compiler = environment(Compiler.executable);
+    equal(target, "web") || equal(target, "inspect") ? web_build(args, compiler, root, target)
+    !inspection_target(target, HttpField(begin: 0, end: target.len())) ? false
+    !argument(args, "", compiler) || !argument(args, Compiler.emit, target) ? false
+    ok = equal(target, "mac-arm64") ? | true => argument(args, Compiler.os, "macos") | false => argument(args, Compiler.os, "web");
+    ok && argument(args, "", Project.main)
+}
+
+Scratch = { root: Slice<u8>, text:: DynVec<SystemAllocator>, opt:: DynVec<SystemAllocator> }
 Names = { data:: DynVec<SystemAllocator> }
+
+store = (root: Slice<u8>, names: Slice<u8>, start: usize, length: usize, content: Slice<u8>) bool {
+    // Read-only tabs are optional. Their bytes never become host input.
+    equal_range(names, start, start + length, Project.build) ? equal(content, asset(root, Project.build))
+    equal_range(names, start, start + length, Project.index) ? equal(content, asset(root, Project.index))
+    write_file(names, start, length, content)
+}
 
 files = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, names: MutPtr<Names>) bool {
     !self.take('{') ? false
@@ -36,8 +55,8 @@ files = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, names: MutPtr<Names
         start = names.data.len();
         length = scratch.text.len();
         !append_text(names.data, scratch.text.slice()) ? false
-        main = main || same(scratch.text.slice(), Project.main);
-        !self.string(scratch.text) || !write_file(names.data.slice(), start, length, scratch.text.slice()) ? false
+        main = main || equal(scratch.text.slice(), Project.main);
+        !self.string(scratch.text) || !store(scratch.root, names.data.slice(), start, length, scratch.text.slice()) ? false
         self.take('}') ? main
         !self.take(',') ? false
         count = count + 1;
@@ -51,8 +70,8 @@ field = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>) usize {
 }
 
 value = (self: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, field: usize, args: MutPtr<DynVec<SystemAllocator>>) bool {
-    field == Field.opt ? self.level(args)
-    field == Field.target ? self.string(scratch.text) && select_target(args, scratch.text.slice())
+    field == Field.opt ? self.level(scratch.opt)
+    field == Field.target ? self.string(scratch.text) && select_target(args, scratch.text.slice(), scratch.root)
     names ::= Names(data: dyn_vec(system_allocator()));
     ok = self.files(scratch, names);
     names.data.release();
@@ -68,9 +87,9 @@ level = (self: MutPtr<JsonReader>, args: MutPtr<DynVec<SystemAllocator>>) bool {
 }
 
 field_id = (key: Slice<u8>) usize {
-    same(key, "files") ? Field.files
-    same(key, "target") ? Field.target
-    same(key, "opt") ? Field.opt
+    equal(key, "files") ? Field.files
+    equal(key, "target") ? Field.target
+    equal(key, "opt") ? Field.opt
     0
 }
 
@@ -86,24 +105,29 @@ parse = (json: MutPtr<JsonReader>, scratch: MutPtr<Scratch>, args: MutPtr<DynVec
     json.take('}') && json.done()
 }
 
-compile = (valid: bool, args: Slice<u8>) Res<Run> {
+compile = (valid: bool, args: Slice<u8>, variable: Slice<u8>) Res<Run> {
     !valid ? Res.None()
-    Res.Some(run_job(args, Compiler.seconds, Compiler.output_limit))
+    Res.Some(run_job_with_env(args, variable, Compiler.seconds, Catalog.limit))
 }
 
-compile_request = (input: JsonReader, allocator: SystemAllocator) Res<Run> {
+compile_request = (input: JsonReader, root: Slice<u8>, allocator: SystemAllocator) Res<Run> {
     json ::= input;
-    scratch ::= Scratch(text: dyn_vec(allocator));
+    scratch ::= Scratch(root: root, text: dyn_vec(allocator), opt: dyn_vec(allocator));
     args ::= dyn_vec<SystemAllocator>(allocator);
-    ok = argument(args, "", environment(Compiler.executable)) && parse(json, scratch, args) && argument(args, "", Project.main);
+    variable ::= dyn_vec<SystemAllocator>(allocator);
+    standard = environment(Compiler.standard);
+    passed = standard.len() == 0 || argument(variable, "ZEN_STD=", standard);
+    ok = passed && parse(json, scratch, args) && append_text(args, scratch.opt.slice());
     scratch.text.release();
-    result = compile(ok, args.slice());
+    scratch.opt.release();
+    result = compile(ok, args.slice(), variable.slice());
     args.release();
+    variable.release();
     result
 }
 
-request* = (bytes: Slice<u8>, begin: usize, count: usize) Res<Run> {
+request* = (bytes: Slice<u8>, begin: usize, count: usize, root: Slice<u8>) Res<Run> {
     allocator = system_allocator();
-    json_reader(bytes, begin, count) ? .Some(input) => compile_request(input, allocator)
+    json_reader(bytes, begin, count) ? .Some(input) => compile_request(input, root, allocator)
     Res.None()
 }

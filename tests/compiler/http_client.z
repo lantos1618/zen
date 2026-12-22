@@ -1,0 +1,72 @@
+{HttpStatus, http_reason, HttpField, HttpRequest, HttpParse, parse_http, append_http_response} = @pkg.std.http
+{SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{equal, equal_range} = @pkg.std.bytes
+
+ranges = () bool {
+    bytes = "/Zen";
+    bytes.equal_range(1, 4, "Zen") && bytes.equal_range(4, 4, "") &&
+        !bytes.equal_range(1, 4, "zen") && !bytes.equal_range(1, 4, "Ze") &&
+        !bytes.equal_range(2, 1, "") && !bytes.equal_range(5, 5, "") &&
+        !bytes.equal_range(2, 5, "en!")
+}
+
+responses = () bool {
+    out ::= dyn_vec<SystemAllocator>(system_allocator());
+    first = append_http_response(out, HttpStatus.ok, "text/plain", "utf-8",
+        "\r\nConnection: close", "Zen") &&
+        out.slice().equal("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\nZen");
+    out.clear();
+    second = append_http_response(out, HttpStatus.not_found, "application/octet-stream", "", "", "") &&
+        out.slice().equal("HTTP/1.1 404 Not Found\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n");
+    out.release();
+    first && second &&
+        http_reason(HttpStatus.unauthorized).equal("Unauthorized") &&
+        http_reason(HttpStatus.too_many_requests).equal("Too Many Requests") &&
+        http_reason(HttpStatus.bad_gateway).equal("Bad Gateway")
+}
+
+// PUT, a remote host and plain text are legal outside the playground.
+// Only the first payload byte has arrived.
+check = (bytes: Slice<u8>) bool {
+    parse_http(bytes, 256) ?
+        | .Complete(head) =>
+            head.method.equals(bytes, "PUT") && !head.method.equals(bytes, "put") && head.path.equals(bytes, "/notes") &&
+            head.host.equals(bytes, "example.org") && head.content_type.media_is(bytes, "text/plain") &&
+            head.authorization.begin == 0 && head.authorization.end == 0 &&
+            head.has_length && head.length == 3 && head.body + 1 == bytes.len()
+        | _ => false
+}
+
+authorization = () bool {
+    duplicate = "GET / HTTP/1.1\r\nAuthorization: \t\r\nauthorization: test\r\n\r\n";
+    !malformed(parse_http(duplicate, 128)) ? false
+    bytes = "GET / HTTP/1.1\r\naUtHoRiZaTiOn: \tBearer AbC\t \r\n\r\n";
+    parse_http(bytes, 128) ?
+        | .Complete(head) => head.authorization.equals(bytes, "Bearer AbC")
+        | _ => false
+}
+
+incomplete = (head: HttpParse) bool { head ? | .Incomplete => true | _ => false }
+limited = (head: HttpParse) bool { head ? | .HeaderTooLarge => true | _ => false }
+malformed = (head: HttpParse) bool { head ? | .Malformed => true | _ => false }
+
+lengths = () bool {
+    field = HttpField(begin: 0, end: 9);
+    !field.number_is("999999999", 999999999) || !field.number_is("000000012", 12) ||
+        field.number_is("123", 123) || field.number_is("10000000x", 1000000000) ? false
+    malformed(parse_http("POST / HTTP/1.1\r\nContent-Length: 0000000000\r\n\r\n", 128))
+}
+
+main* = () u8 {
+    bytes = "PUT /notes?page=2 HTTP/1.1\r\nHost: example.org\r\nContent-Type: Text/Plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nx";
+    http_reason(HttpStatus.ok).len() != 2 || http_reason(HttpStatus.none).len() != 0 ? 5
+    !check(bytes) ? 1
+    !incomplete(parse_http("GET / HTTP/1.0\r\n", 64)) ? 2
+    !limited(parse_http(bytes, 16)) ? 3
+    !responses() ? 6
+    !ranges() ? 7
+    !lengths() ? 8
+    !authorization() ? 9
+    duplicate = "POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n";
+    parse_http(duplicate, 128) ? | .Malformed => 0 | _ => 4
+}

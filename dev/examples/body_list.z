@@ -24,5 +24,5 @@ BodyList.impl(BackendTrait, {
     finish* = (self: BodyList, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
         self.writer.finish()
     },
-    release* = (self: BodyList) () { self.writer.release() }
+    release* = (self: BodyList) void { self.writer.release() }
 })

@@ -1,4 +1,0 @@
-// Change the last f to e to stay within usize.
-next = (value: usize) usize { value + 1 }
-
-main* = () usize { next(0xffffffffffffffff) }

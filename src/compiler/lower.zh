@@ -1,6 +1,6 @@
 {CompileError} = @pkg.local.diagnostic
 {CheckedBody} = @pkg.local.sema_checked_body
 {CheckedSignature} = @pkg.local.signature_table
-{VerifiedBody} = @pkg.local.ir
+{VerifiedBody, ConstantPool} = @pkg.local.ir
 
-lower_body*: (checked: CheckedBody, signature: CheckedSignature) Res<VerifiedBody, CompileError>
+lower_body*: (checked: CheckedBody, signature: CheckedSignature, source: Slice<u8>, pool: MutPtr<ConstantPool>) Res<VerifiedBody, CompileError>

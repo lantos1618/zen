@@ -1,35 +1,125 @@
-{system_allocator} = @pkg.local.mem
-{compiler_build, build_flag} = @pkg.local.build
-{Span, empty_span} = @pkg.local.syntax
-{DiagnosticCode, error_at} = @pkg.local.diagnostic
-{SignatureBuilder, TableInfo, borrow_table, ModuleSources, ModuleNames, CheckedSignature, FunctionId, declaration_error} = @pkg.local.signature_table
-{load_signatures} = @pkg.local.signatures
-{ImplSource} = @pkg.local.impls
-{new_index, view_index, Index} = @pkg.local.index
-{ModuleAst, ModuleTree, ModuleRange, build_modules, valid_module_inputs, CatalogAst,
- select_interfaces, index_import, index_selections} = @pkg.local.ast_module
-{check_body} = @pkg.local.sema
-{lower_body} = @pkg.local.lower
-{optimize_body} = @pkg.local.ir_optimize
-{BodyData, CheckedExpr, ArtifactRequest} = @pkg.local.sema_checked_body
-{ExprId} = @pkg.local.operands
-{check_output_symbols} = @pkg.local.link_name
-{output_mode, artifact_output, render} = @pkg.local.registry
-{Definition, Dependencies, dependencies, failed_collection} = @pkg.local.backend
-{emit_header} = @pkg.local.emit_header
-{compiler_text_buffer, CompilerTextBuffer} = @pkg.local.compiler_text
-{TraitDeclaration, resolve_trait, next_trait_implementation, check_template_bound} = @pkg.local.signature_records
-{registry_text} = @pkg.local.registry_writer
+{no_cache} = @pkg.local.package_cache
+{cli_package} = @pkg.local.package_command
+{cli_import} = @pkg.local.import_driver
+{run_batch} = @pkg.local.batch_driver
+{BatchImage, cli_prepare_writes, cli_phase} = @pkg.local.batch_host
+{compile_one} = @pkg.local.file_driver
+{host_options, output_file, diagnostic_line} = @pkg.local.package_io
+{prepare_output, publish_output, discard_output} = @pkg.local.output_file
+{stage_mac} = @pkg.local.mac_link_driver
+{HostIndex, HostJobs} = @pkg.local.native_host
+{load_word, raw_string} = @pkg.local.zen_host_memory
+{interface_name, write_output} = @pkg.local.zen_host_file
+{compiler_build, build_flag, BuildOptions} = @pkg.local.build
+{Span, Ascii, ascii_digit} = @pkg.local.syntax
+{CompileOutput} = @pkg.local.outputs
+{DiagnosticCode} = @pkg.local.diagnostic
+{default_output, mac_object_output, resolve_target} = @pkg.local.compiler
+{output_mode, backend_inventory} = @pkg.local.registry
 
 Cli = {
+    | main = "main"
+    | inventory = "inventory"
+    | word: usize = 8
+    | first_object: usize = 4
+    | stdout: usize = 1
+    | stderr: usize = 2
+    | build = "build"
+    | test = "test"
+    | import_c = "import-c"
+    | link_mac = "--link-mac"
+    | short_help = "-h"
+    | help = "--help"
+    | list = "--list-backends"
+    | heading = "\nOutput selector and --emit target (default c)\n"
+    | usage = """usage: zen-compiler [-O0|-O1|-O2] [--target-os=macos|linux|web|windows] [--emit=target|zh] [input.z] [-o output] [--header own.zh]
+                    [--interfaces directory]
+       -g includes source lines in mac-object and --build-mac programs.
+       -O0 skips folding and register allocation, -O1 is the default, -O2 adds ARM64 optimizations.
+       All levels check overflow. Batch and --build-mac commands also accept these flags.
+       zen-compiler build|test [directory|build.z|Package.z] [--target os_arch] [--pkg=name]
+                    [-o directory] [-- CFLAGS [-- LDFLAGS [-- CXXFLAGS]]]
+       zen-compiler import-c <header> <symbol>... -o <module.z> [--pkg=name] [-- CFLAGS...]
+       zen-compiler --list-backends
+       zen-compiler --link-mac -o executable module.o ...
+       zen-compiler --build-mac [--jobs=N] [--registry imports.z outputs.zh registry.z]
+                    --interfaces directory -o new-program [--wait-for-objects] [--objects host.o ...]
+                    -- input.z new.zh|- ...
+       add --memory after --jobs to keep interfaces and registry private, with -- input.z ...
+       omit input.z to read stdin
+       zen-compiler --batch [--emit=...] [--interfaces directory] -- input.z new-output ...
+       zen-compiler --batch-with-headers [--jobs=N] [--registry imports.z outputs.zh registry.z]
+                    [--emit=...] --interfaces directory -- input.z new-output new.zh|- ...
+"""
     | empty = ""
-    | newline = "\n"
     | output = "-o"
     | extract_header = "--emit=zh"
     | header = "--header"
     | interfaces = "--interfaces"
-    | backend = "BackendTrait"
     | dash: u8 = 0x2d
+    | max_workers: usize = 64
+    | registry_paths: usize = 3
+    | build_mac = "--build-mac"
+    | headers = "--batch-with-headers"
+    | batch = "--batch"
+    | jobs = "--jobs="
+    | emit = "--emit="
+    | objects = "--objects"
+    | wait = "--wait-for-objects"
+    | registry = "--registry"
+    | memory = "--memory"
+    | separator = "--"
+    | bad_header = "zen-compiler: expected a .zh interface path\n"
+}
+
+matches_option = (token: Slice<u8>, flag: Slice<u8>) bool {
+    Span(begin: 0, end: token.len()).matches(token, flag)
+}
+
+usage_error = (reason: Slice<u8>, status: i32) i32 {
+    write_output(Cli.stderr, reason);
+    write_output(Cli.stderr, Cli.usage);
+    status
+}
+
+inventory = (help: bool) i32 {
+    help && (!write_output(Cli.stdout, Cli.usage) || !write_output(Cli.stdout, Cli.heading)) ? 1
+    ok = write_output(Cli.stdout, backend_inventory());
+    cli_phase(Cli.inventory);
+    !ok ? 1
+    0
+}
+
+main = (argc: usize, argv: usize) i32 {
+    !cli_prepare_writes() ? 1
+    cli_phase(Cli.main);
+    argc < 2 ? compile_command(argc, argv, Cli.empty)
+    command = raw_string(load_word(argv, 1));
+    matches_option(command, Cli.build) ? cli_package(argc, argv, false)
+    matches_option(command, Cli.test) ? cli_package(argc, argv, true)
+    matches_option(command, Cli.import_c) ? cli_import(argc, argv)
+    matches_option(command, Cli.link_mac) ? link_command(CommandLine(count: argc, values: argv))
+    argc == 2 && (matches_option(command, Cli.help) || matches_option(command, Cli.short_help)) ? inventory(true)
+    argc == 2 && matches_option(command, Cli.list) ? inventory(false)
+    compile_command(argc, argv, command)
+}
+
+link_command = (args: CommandLine) i32 {
+    (args.count < 5 || !matches_option(args.at(2), Cli.output) || args.at(3).len() == 0) ?
+        usage_error(Cli.empty, 2)
+    output ::= output_file(args.path(3));
+    ok = prepare_output(output, false) &&
+        stage_mac(output, args.words(Cli.first_object), args.count - Cli.first_object, false, 0, 0) &&
+        publish_output(output);
+    discard_output(output, false);
+    ok ? 0
+    1
+}
+
+// argv belongs to the process. Zero is the sentinel for an absent option.
+CompilerArgs = {
+    next: usize, input: usize, destination: usize, header: usize, directory: usize,
+    output: CompileOutput, extract_header: bool, build: BuildOptions,
 }
 
 option_index = (selected: bool, index: usize, previous: usize) usize {
@@ -43,9 +133,6 @@ parse_build_flag = (args: CompilerArgs, token: Slice<u8>) Res<CompilerArgs> {
         output: args.output, extract_header: args.extract_header, build: options))
     Res.None()
 }
-
-default_output = () CompileOutput { CompileOutput.C() }
-mac_object_output = () CompileOutput { CompileOutput.MacObject() }
 
 parse_argument = (args: CompilerArgs, token: Slice<u8>, value: Slice<u8>, argc: usize) Res<CompilerArgs> {
     name = Span(begin: 0, end: token.len());
@@ -72,430 +159,159 @@ parse_argument = (args: CompilerArgs, token: Slice<u8>, value: Slice<u8>, argc: 
         extract_header: extract || (!mode.known && args.extract_header)))
 }
 
-definition_source = (sources: ModuleSources, signature: CheckedSignature) ImplSource {
-    signature.is_header_template() ? sources.header
-    signature.uses_interface_body() ? sources.interface
-    sources.local
+option_space = (byte: u8) bool { byte == ' ' || !(byte < 9 || 13 < byte) }
+
+starts_option = (token: Slice<u8>, prefix: Slice<u8>) bool {
+    !(token.len() < prefix.len()) && Span(begin: 0, end: prefix.len()).matches(token, prefix)
 }
 
-resolve_expression = (body: MutPtr<BodyData>, signatures: Ptr<SignatureTable>, expression: CheckedExpr,
-                      index: usize, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
-    expression.node ?
-        | .EmitArtifact(request) => emit_artifact(body, signatures, expression.span, index, request, source, outer)
-        | _ => Res.None()
-}
+CommandLine = {
+    count: usize, values: usize,
 
-emit_artifact = (body: MutPtr<BodyData>, signatures: Ptr<SignatureTable>, span: Span, index: usize,
-                 request: ArtifactRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
-    outer.embedded() ? Res.Some(error_at(DiagnosticCode.UnsupportedSyntax(), outer.request))
-    choice = artifact_output(source, request.output);
-    !choice.known ? Res.Some(error_at(DiagnosticCode.UnsupportedSyntax(), request.output))
-    incompatible_target(choice.output, outer.build.target_os) ? Res.Some(error_at(DiagnosticCode.IncompatibleTarget(), span))
-    scope = EmitScope(request: span, root: request.function, build: outer.build);
-    render(choice.output, signatures, scope) ?
-        | .Ok(output) => save_artifact(body, index, output)
-        | .Err(error) => Res.Some(error)
-}
-
-save_artifact = (body: MutPtr<BodyData>, index: usize, output: Artifact) Res<CompileError> {
-    bytes = output.into_bytes();
-    result = body.install_artifact(index, bytes.slice());
-    bytes.release();
-    result
-}
-
-remap_body_error = (signature: CheckedSignature, error: CompileError) CompileError {
-    signature.is_header_template() || signature.uses_interface_body() ?
-        declaration_error(signature.origin, error.code, Span(begin: error.begin, end: error.end))
-    error
-}
-
-resolve_emits = (checked: BodyData, signatures: Ptr<SignatureTable>, source: Slice<u8>, outer: EmitScope) Res<BodyData, CompileError> {
-    // Most bodies contain no @meta(...).emit requests.
-    checked.first_emit.index == 0 ? Res.Ok(checked)
-    index ::= checked.first_emit.index - 1;
-    body ::= checked;
-    while(index < body.expression_count(), {
-        expression = body.expression_at(ExprId(index: index + 1));
-        resolve_expression(body, signatures, expression, index, source, outer) ? .Some(error) => body.reject(error)
-        index = index + 1;
-    });
-    Res.Ok(body)
-}
-
-lower_definition = (table: Ptr<SignatureTable>, index: usize, scope: EmitScope) Res<LoweredBody, CompileError> {
-    signature = table.at(index);
-    (signature.body == 0) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), scope.request))
-    check_template_bound(table, signature) ? .Some(error) => Res.Err(error)
-    lower(table, signature, scope) ?
-        | .Ok(body) => Res.Ok(body)
-        | .Err(error) => Res.Err(remap_body_error(signature, error))
-}
-
-lower = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, scope: EmitScope) Res<LoweredBody, CompileError> {
-    source = definition_source(signatures.sources(), signature);
-    tree = source.ast;
-    checked = check_body(tree.expressions(source.text), signatures, signature,
-        tree.body_root(signature.body), tree.binder(signature.body)).try();
-    resolved = resolve_emits(checked, signatures, source.text, scope).try();
-    verified = lower_body(resolved.with_table(signatures), signature).try();
-    optimize_body(verified, scope.build.ir_options(), signatures, source.text)
-}
-
-compiler = () CompilerBuilder { compiler_with_allocator(system_allocator()) }
-
-compiler_with_allocator = (mem: SystemAllocator) CompilerBuilder {
-    CompilerBuilder(mem: mem, mode: default_output(), options: compiler_build())
-}
-
-CompilerBuilder.impl(CompilerBuilderTrait, {
-    target = (self: CompilerBuilder, output: CompileOutput) CompilerBuilder {
-        CompilerBuilder(mem: self.mem, mode: output, options: self.options)
+    at = (self: CommandLine, index: usize) Slice<u8> {
+        index < self.count ? raw_string(load_word(self.values, index))
+        Cli.empty
     },
 
-    target_os = (self: CompilerBuilder, os: TargetOs) CompilerBuilder {
-        CompilerBuilder(mem: self.mem, mode: self.mode, options: self.options.with_target_os(os))
+    path = (self: CommandLine, index: usize) usize {
+        index == 0 ? 0
+        load_word(self.values, index)
     },
 
-    optimization = (self: CompilerBuilder, level: Optimization) CompilerBuilder {
-        CompilerBuilder(mem: self.mem, mode: self.mode, options: self.options.with_optimization(level))
+    words = (self: CommandLine, index: usize) usize {
+        index == 0 ? 0
+        self.values + index * Cli.word
     },
 
-    build = (self: CompilerBuilder, input: CompilerInput) Res<Artifact, CompileError> {
-        build_input(CompilerEnv(plan: self, job: CompilerJob.Render(), path: Cli.empty), input)
+    separator = (self: CommandLine) usize {
+        index :: usize = 2;
+        while(index < self.count && !matches_option(self.at(index), Cli.separator), { index = index + 1; });
+        index
     },
-})
-
-build_input = (env: CompilerEnv, input: CompilerInput) Res<Artifact, CompileError> {
-    source = input.source;
-    header = input.header;
-    imports = input.imports;
-    !valid_module_inputs(source.rows, header.rows, imports.rows) ?
-        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), Span(begin: 0, end: source.text.len())))
-    resolve_target(env.plan.mode, env.plan.options) ? .Some(build) => prepare_input(env, input, build.target_os)
-    Res.Err(error_at(DiagnosticCode.IncompatibleTarget(), empty_span()))
 }
 
-prepare_input = (env: CompilerEnv, input: CompilerInput, os: TargetOs) Res<Artifact, CompileError> {
-    source = input.source;
-    header = input.header;
-    imports = input.imports;
-    prepared = prepare_module(env.plan.mem, os, source.text, source.rows, header.text, header.rows, imports.text, imports.rows);
-    result = compile_trees(env, prepared, source.text, header.text, imports.text);
-    release_prepared(prepared);
-    result
-}
+BatchFlags = {
+    workers: usize, registry: usize, objects: usize, memory: bool, wait: bool,
 
-// Mac outputs use Darwin symbols even when the compiler itself runs elsewhere.
-mac_output = (mode: CompileOutput) bool {
-    mode ? | .MacArm64 => true | .MacObject => true | _ => false
-}
-
-incompatible_target = (mode: CompileOutput, os: TargetOs) bool {
-    os ? | .MacOS => false | .Posix => false | _ => mac_output(mode)
-}
-
-resolve_target = (output: CompileOutput, options: BuildOptions) Res<BuildOptions> {
-    incompatible_target(output, options.target_os) ? Res.None()
-    mac_output(output) ? Res.Some(options.with_target_os(TargetOs.MacOS()))
-    Res.Some(options)
-}
-
-CompilerJob = | Render | Header | Registry
-CompilerEnv = {
-    plan: CompilerBuilder, job: CompilerJob, path: Slice<u8>,
-
-    compile = (self: CompilerEnv, sources: ModuleSources, first: usize) Res<Artifact, CompileError> {
-        builder ::= load_signatures(sources, first, self.plan.mem).try();
-        info = builder.info();
-        entries = builder.take_entries();
-        parameters = builder.take_parameters();
-        constants = builder.take_constants();
-        buckets = builder.take_buckets();
-        links = builder.take_links();
-        nodes = builder.take_nodes();
-        fields = builder.take_fields();
-        order = builder.take_order();
-        flags = builder.take_flags();
-        builder.release();
-        result = self.compile_view(info, sources, entries.slice(), parameters.slice(), constants.slice(),
-            buckets.slice(), links.slice(), nodes.slice(), fields.slice(), order.slice(), flags.slice());
-        entries.release();
-        parameters.release();
-        constants.release();
-        buckets.release();
-        links.release();
-        nodes.release();
-        fields.release();
-        order.release();
-        flags.release();
-        result
+    consume = (self: MutPtr<BatchFlags>, args: CommandLine, index: usize, end: usize, paired: bool, native: bool) Res<usize> {
+        !paired ? Res.Some(0)
+        token = args.at(index);
+        starts_option(token, Cli.jobs) ? self.jobs(token)
+        matches_option(token, Cli.registry) ? self.paths(index, end)
+        !native ? Res.Some(0)
+        matches_option(token, Cli.memory) ? self.in_memory()
+        wait = matches_option(token, Cli.wait);
+        (wait || matches_option(token, Cli.objects)) ? self.inputs(args, index, end, wait)
+        starts_option(token, Cli.emit) ? Res.None()
+        Res.Some(0)
     },
 
-    compile_view = (self: CompilerEnv, info: TableInfo, sources: ModuleSources,
-                    entries: Slice<u8>, parameters: Slice<u8>, constants: Slice<u8>, buckets: Slice<u8>,
-                    links: Slice<u8>, nodes: Slice<u8>, fields: Slice<u8>, order: Slice<u8>, flags: Slice<u8>) Res<Artifact, CompileError> {
-        table = borrow_table(info, sources, entries, parameters, constants, buckets, links, nodes, fields, order, flags);
-        self.emit(table)
-    },
-
-    emit = (self: CompilerEnv, signatures: Ptr<SignatureTable>) Res<Artifact, CompileError> {
-        check_output_symbols(signatures) ? .Some(error) => Res.Err(error)
-        scope = EmitScope(request: empty_span(), root: FunctionId(index: 0), build: self.plan.options);
-        self.job ?
-            | .Render => render(self.plan.mode, signatures, scope)
-            | .Header => self.header(signatures, scope)
-            | .Registry => registry_names(signatures)
-    },
-
-    header = (self: CompilerEnv, signatures: Ptr<SignatureTable>, scope: EmitScope) Res<Artifact, CompileError> {
-        calls ::= dependencies(signatures, scope);
-        calls.prepare(signatures) ? .Some(error) => reject_header(calls, error)
-        fn ::= calls.next_definition(signatures, 0);
-        while(!fn.done, {
-            validate_definition(calls, signatures, fn.index) ? .Some(error) => reject_header(calls, error)
-            fn = calls.next_definition(signatures, fn.next);
+    jobs = (self: MutPtr<BatchFlags>, token: Slice<u8>) Res<usize> {
+        (self.workers != 0 || token.len() == Cli.jobs.len()) ? Res.None()
+        cursor ::= Cli.jobs.len();
+        while(cursor < token.len() && option_space(token[cursor]), { cursor = cursor + 1; });
+        cursor = cursor + (cursor < token.len() && token[cursor] == '+').as_usize();
+        count :: usize = 0;
+        while(cursor < token.len(), {
+            digit = token[cursor];
+            !ascii_digit(digit) ? Res.None()
+            count = count * 10 + digit.as_usize() - Ascii.zero.as_usize();
+            Cli.max_workers < count ? Res.None()
+            cursor = cursor + 1;
         });
-        calls.release();
-        sources = signatures.sources();
-        emit_header(self.plan.mem, sources.local, sources.header)
+        count == 0 ? Res.None()
+        self.replace(BatchFlags(workers: count, registry: self.registry, objects: self.objects, memory: self.memory, wait: self.wait));
+        Res.Some(1)
+    },
+
+    paths = (self: MutPtr<BatchFlags>, index: usize, end: usize) Res<usize> {
+        (self.registry != 0 || !(index + Cli.registry_paths < end)) ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: index + 1, objects: self.objects, memory: self.memory, wait: self.wait));
+        Res.Some(1 + Cli.registry_paths)
+    },
+
+    in_memory = (self: MutPtr<BatchFlags>) Res<usize> {
+        self.memory ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: self.registry, objects: self.objects, memory: true, wait: self.wait));
+        Res.Some(1)
+    },
+
+    inputs = (self: MutPtr<BatchFlags>, args: CommandLine, index: usize, end: usize, wait: bool) Res<usize> {
+        flag = index + wait.as_usize();
+        (!(flag + 1 < end) || !matches_option(args.at(flag), Cli.objects)) ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: self.registry, objects: flag + 1, memory: self.memory, wait: wait));
+        Res.Some(end - index)
     },
 }
 
-// The bootstrap generator uses @meta(BackendTrait).implementations(). In a native
-// build query the current imports directly, independent of the seed's targets.
-render_registry = (os: TargetOs, source: Slice<u8>, rows: Slice<u8>, imports: ImportedAst) Res<RegistryFiles, CompileError> {
-    env = CompilerEnv(plan: compiler().target_os(os), job: CompilerJob.Registry(), path: Cli.empty);
-    input = prepare_module(env.plan.mem, os, source, rows, Cli.empty, Cli.empty, Cli.empty, Cli.empty);
-    result = compile_selection(env, input, source, Cli.empty, imports);
-    release_prepared(input);
-    names = result.try();
-    finish_backends(names, source)
+is_object = (mode: CompileOutput) bool { mode ? | .MacObject => true | _ => false }
+
+// A driver option consumes a whole group. Paths which look like flags
+// remain values of the option that introduced them.
+advance = (options: CompilerArgs, args: CommandLine, end: usize, skipped: usize) Res<CompilerArgs> {
+    index = options.next;
+    skipped == 0 ? parse_argument(options, args.at(index), args.at(index + 1), end)
+    Res.Some(CompilerArgs(next: index + skipped, input: options.input, destination: options.destination,
+        header: options.header, directory: options.directory, output: options.output,
+        extract_header: options.extract_header, build: options.build))
 }
 
-registry_names = (table: Ptr<SignatureTable>) Res<Artifact, CompileError> {
-    tree = table.sources().local.ast;
-    row ::= tree.first(0);
-    while(row < tree.len(), {
-        !tree.is_import_declaration(row) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), tree.span(row)))
-        row = tree.next(row);
-    });
-    name = Span(begin: 0, end: Cli.backend.len());
-    trait = resolve_trait(table.sources(), Cli.backend, name).try();
-    collect_backends(compiler_text_buffer(table.mem()), table, trait, 0)
-}
-
-collect_backends = (names: CompilerTextBuffer, table: Ptr<SignatureTable>, trait: TraitDeclaration,
-                    start: usize) Res<Artifact, CompileError> {
-    next_trait_implementation(table, trait, start) ?
-        | .Ok(index) => append_backend(names, table, trait, index.signature_index)
-        | .Err(error) => fail_backends(names, error)
-}
-
-append_backend = (names: CompilerTextBuffer, table: Ptr<SignatureTable>, trait: TraitDeclaration,
-                  index: usize) Res<Artifact, CompileError> {
-    (index == table.len()) ? names.finish()
-    item = table.at(index);
-    output = names.append_span(table.declaration_source(item), item.name).append_text(Cli.newline);
-    output.failed ? fail_backends(output, error_at(DiagnosticCode.AllocationFailed(), item.name))
-    collect_backends(output, table, trait, index + 1)
-}
-
-fail_backends = (names: CompilerTextBuffer, error: CompileError) Res<Artifact, CompileError> {
-    names.release();
-    Res.Err(error)
-}
-
-finish_backends = (names: Artifact, imports: Slice<u8>) Res<RegistryFiles, CompileError> {
-    bytes = names.into_bytes();
-    files = registry_files(bytes.slice(), imports);
-    bytes.release();
-    files
-}
-
-registry_files = (names: Slice<u8>, imports: Slice<u8>) Res<RegistryFiles, CompileError> {
-    types = registry_text(names, imports, true).try();
-    registry_text(names, imports, false) ?
-        | .Ok(dispatch) => Res.Ok(RegistryFiles(types: types, dispatch: dispatch))
-        | .Err(error) => discard_types(types, error)
-}
-
-discard_types = (types: Artifact, error: CompileError) Res<RegistryFiles, CompileError> {
-    types.release();
-    Res.Err(error)
-}
-
-flush_artifact = (fd: usize, result: Res<Artifact, CompileError>) Res<CompileError> {
-    result ?
-        | .Ok(output) => output.flush(fd)
-        | .Err(error) => Res.Some(error)
-}
-
-reject_header = (calls: Dependencies, error: CompileError) Res<Artifact, CompileError> {
-    calls.release();
-    Res.Err(error)
-}
-
-validate_definition = (calls: MutPtr<Dependencies>, table: Ptr<SignatureTable>, index: usize) Res<CompileError> {
-    lower_definition(table, index, calls.scope) ?
-        | .Ok(body) => discard_definition(calls, body)
-        | .Err(error) => Res.Some(error)
-}
-
-discard_definition = (calls: MutPtr<Dependencies>, body: LoweredBody) Res<CompileError> {
-    ok = calls.collect(body);
-    body.release();
-    !ok ? failed_collection(calls.scope)
+next_options = (flags: MutPtr<BatchFlags>, args: CommandLine, options: CompilerArgs,
+                end: usize, paired: bool, native: bool) Res<CompilerArgs> {
+    flags.consume(args, options.next, end, paired, native) ? .Some(count) => advance(options, args, end, count)
     Res.None()
 }
 
-compile_module_with_headers = (fd: usize, output: CompileOutput, source: Slice<u8>, cst: Slice<u8>,
-                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
-                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError> {
-    compile_with_allocator(system_allocator(), fd, output, compiler_build(), false, Cli.empty, source, cst,
-        interface_source, interface_cst, header_source, header_cst)
+valid_header = (path: Slice<u8>) bool {
+    name = interface_name(path);
+    name.begin < name.end
 }
 
-compile_with_allocator = (mem: SystemAllocator, fd: usize, output: CompileOutput, build: BuildOptions, extract_header: bool, path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>,
-                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
-                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError> {
-    input = CompilerInput(source: ParsedSource(text: source, rows: cst),
-        header: ParsedSource(text: header_source, rows: header_cst),
-        imports: ParsedSource(text: interface_source, rows: interface_cst));
-    plan = CompilerBuilder(mem: mem, mode: output, options: build);
-    job = extract_header ? | true => CompilerJob.Header() | false => CompilerJob.Render();
-    flush_artifact(fd, build_input(CompilerEnv(plan: plan, job: job, path: path), input))
-}
-
-prepare_module = (mem: SystemAllocator, os: TargetOs, source: Slice<u8>, rows: Slice<u8>, header: Slice<u8>, header_rows: Slice<u8>,
-                  interface: Slice<u8>, interface_rows: Slice<u8>) PreparedModule {
-    tree ::= build_modules(mem, os, source, rows, header, header_rows, interface, interface_rows);
-    ranges = tree.ranges;
-    valid = tree.valid;
-    entries = tree.take_entries();
-    PreparedModule(entries: entries, bodies: tree.into_bodies(), ranges: ranges, valid: valid)
-}
-
-release_prepared = (input: PreparedModule) () { input.entries.release(); input.bodies.release() }
-
-// Project declarations before resolving imports. The driver keeps this output
-// private until every body in the batch has passed normal compilation.
-render_header = (mem: SystemAllocator, input: Ptr<PreparedModule>, source: Slice<u8>,
-                 header: Slice<u8>) Res<Artifact, CompileError> {
-    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
-    header_views(mem, source, header, input.ranges, input.entries.slice(), input.bodies.slice())
-}
-
-header_views = (mem: SystemAllocator, source: Slice<u8>, header: Slice<u8>, ranges: ModuleRanges,
-                entries: Slice<u8>, bodies: Slice<u8>) Res<Artifact, CompileError> {
-    emit_header(mem, ImplSource(text: source, ast: ranges.local.view(entries, bodies)),
-        ImplSource(text: header, ast: ranges.header.view(entries, bodies)))
-}
-
-render_prepared = (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, extract_header: bool, path: Slice<u8>, input: Ptr<PreparedModule>,
-                   source: Slice<u8>, header: Slice<u8>, imports: ImportedAst) Res<Artifact, CompileError> {
-    job = extract_header ? | true => CompilerJob.Header() | false => CompilerJob.Render();
-    env = CompilerEnv(plan: CompilerBuilder(mem: mem, mode: output, options: build), job: job, path: path);
-    compile_selection(env, input, source, header, imports)
-}
-
-compile_selection = (env: CompilerEnv, input: Ptr<PreparedModule>, source: Slice<u8>,
-                     header: Slice<u8>, imports: ImportedAst) Res<Artifact, CompileError> {
-    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
-    catalog = select_interfaces(env.plan.mem, imports.entries, imports.ranges);
-    valid = catalog.valid;
-    range = catalog.range;
-    entries = catalog.into_entries();
-    result = valid ?
-        | true => index_modules(env, source, header, imports.text, input.ranges, input.entries.slice(),
-            input.bodies.slice(), range, entries.slice(), imports.bodies, imports.ranges, imports.selections)
-        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
-    entries.release();
-    result
-}
-
-compile_trees = (env: CompilerEnv, input: Ptr<PreparedModule>,
-                 source: Slice<u8>, header_source: Slice<u8>, interface_source: Slice<u8>) Res<Artifact, CompileError> {
-    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
-    names ::= new_index(env.plan.mem);
-    ready = index_selections(names, input.ranges.interface, input.entries.slice(), interface_source);
-    bytes = names.into_bytes();
-    result = ready ?
-        | true => index_modules(env, source, header_source, interface_source, input.ranges, input.entries.slice(), input.bodies.slice(),
-            input.ranges.interface, input.entries.slice(), input.bodies.slice(), Cli.empty, bytes.slice())
-        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
-    bytes.release();
-    result
-}
-
-index_modules = (env: CompilerEnv, source: Slice<u8>, header_source: Slice<u8>, interface_source: Slice<u8>,
-                 ranges: ModuleRanges, entries: Slice<u8>, bodies: Slice<u8>, imported: ModuleRange,
-                 import_entries: Slice<u8>, import_bodies: Slice<u8>, import_ranges: Slice<u8>,
-                 interface_names: Slice<u8>) Res<Artifact, CompileError> {
-    tree = ranges.local.view(entries, bodies);
-    local = ImplSource(text: source, ast: tree);
-    header = ImplSource(text: header_source, ast: ranges.header.view(entries, bodies));
-    interface = ImplSource(text: interface_source, ast: imported.view(import_entries, import_bodies));
-    catalog ::= CatalogBuilder(modules: new_index(env.plan.mem), exports: new_index(env.plan.mem),
-        local_names: new_index(env.plan.mem), header_names: new_index(env.plan.mem));
-    indexed = catalog.index_catalog(interface) && index_file(catalog.local_names, local) &&
-        index_file(catalog.header_names, header);
-    local_names = catalog.local_names.into_bytes();
-    header_names = catalog.header_names.into_bytes();
-    module_bytes = catalog.modules.into_bytes();
-    export_bytes = catalog.exports.into_bytes();
-    result = indexed ?
-        | true => compile_indexed(env, local, header, interface, import_ranges, module_bytes.slice(), export_bytes.slice(),
-            local_names.slice(), header_names.slice(), interface_names)
-        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
-    header_names.release();
-    local_names.release();
-    export_bytes.release();
-    module_bytes.release();
-    result
-}
-
-// All index views borrow the buffers owned by index_modules for this compilation.
-compile_indexed = (env: CompilerEnv, local: ImplSource, header: ImplSource, interface: ImplSource,
-                   import_ranges: Slice<u8>, modules: Slice<u8>, exports: Slice<u8>, local_names: Slice<u8>,
-                   header_names: Slice<u8>, interface_names: Slice<u8>) Res<Artifact, CompileError> {
-    names = ModuleNames(local: view_index(local_names), header: view_index(header_names),
-        interface: view_index(interface_names));
-    sources = ModuleSources(path: env.path, local: local, header: header, interface: interface, import_ranges: import_ranges,
-        modules: view_index(modules), exports: view_index(exports), names: names);
-    env.compile(sources, local.ast.first(0))
-}
-
-index_file = (index: MutPtr<Index>, file: Ptr<ImplSource>) bool {
-    ast = file.ast;
-    key ::= ast.first(0);
-    while(key < ast.len(), {
-        ast.is_import_declaration(key) && !index_import(index, ast, file.text, key, 0, 0) ? false
-        ast.is_declaration(key) &&
-            !index.add(ast.member_name(key).symbol_hash(file.text), key) ? false
-        key = ast.next(key);
+compile_command = (argc: usize, argv: usize, command: Slice<u8>) i32 {
+    args = CommandLine(count: argc, values: argv);
+    native = matches_option(command, Cli.build_mac);
+    paired = native || matches_option(command, Cli.headers);
+    batch = paired || matches_option(command, Cli.batch);
+    end = batch ? | true => args.separator() | false => argc;
+    first :: usize = batch ? | true => 2 | false => 1;
+    options ::= CompilerArgs(next: first, input: 0, destination: 0, header: 0, directory: 0,
+        output: default_output(), extract_header: false, build: compiler_build());
+    flags ::= BatchFlags(workers: 0, registry: 0, objects: 0, memory: false, wait: false);
+    while(options.next < end, {
+        index = options.next;
+        next = next_options(flags, args, options, end, paired, native);
+        options = next ? | .Some(parsed) => parsed | .None => options;
+        options.next == index ? usage_error(Cli.empty, 1)
+        options.header == index + 1 && !valid_header(args.at(index + 1)) ? usage_error(Cli.bad_header, 1)
     });
-    index.sort()
+    native && options.destination == 0 ? usage_error(Cli.empty, 1)
+    mode = native ? | true => mac_object_output() | false => options.output;
+    options.build.debug && (!is_object(mode) || options.extract_header) ? usage_error(Cli.empty, 1)
+    resolve_target(mode, options.build) ? .Some(build) =>
+        execute(args, end, batch, paired, native, flags,
+            CompilerArgs(next: end, input: options.input, destination: options.destination, header: options.header,
+                directory: options.directory, output: mode, extract_header: options.extract_header, build: build))
+    diagnostic_line(DiagnosticCode.IncompatibleTarget());
+    usage_error(Cli.empty, 1)
 }
 
-CatalogBuilder = {
-    modules:: Index, exports:: Index, local_names:: Index, header_names:: Index,
-
-    index_catalog = (self: MutPtr<CatalogBuilder>, interface: Ptr<ImplSource>) bool {
-        tree = interface.ast;
-        row ::= tree.first(0);
-        while(row < tree.len(), {
-            tree.is_interface_boundary(row) &&
-                !self.modules.add(tree.span(row).begin, row) ? false
-            declared = tree.name(row);
-            name = tree.span(tree.name(declared));
-            // Index sorts ties by descending value. Preserve declaration order.
-            tree.exported(declared) &&
-                !self.exports.add(name.symbol_hash(interface.text), tree.len() - row) ? false
-            row = tree.next(row);
-        });
-        // Batch text follows first use across all jobs. Declaration keys still
-        // follow this job's imports, so index module spans independently.
-        self.modules.sort() && self.exports.sort()
-    },
+execute = (args: CommandLine, end: usize, batch: bool, paired: bool, native: bool,
+           flags: BatchFlags, options: CompilerArgs) i32 {
+    width :: usize = flags.memory ? | true => 1 | false => 2 + (paired && !native).as_usize();
+    batch && (!(end + 1 < args.count) || (args.count - end - 1) % width != 0 ||
+        options.input != 0 || options.header != 0 || (!native && options.destination != 0) ||
+        (paired && (options.extract_header || options.directory == 0))) ? usage_error(Cli.empty, 1)
+    count :: usize = batch ? | true => (args.count - end - 1) / width | false => 0;
+    objects :: usize = flags.objects == 0 ? | true => 0 | false => end - flags.objects;
+    workers :: usize = flags.workers == 0 ? | true => 1 | false => flags.workers;
+    destination = args.path(options.destination);
+    file :: usize = native ? | true => 0 | false => destination;
+    output :: usize = native ? | true => destination | false => 0;
+    plan = host_options(options.output, options.build, options.extract_header, "",
+        args.path(options.input), args.path(options.header), args.path(options.directory), file);
+    !batch ? compile_one(plan)
+    image ::= BatchImage(output: output_file(output), objects: args.words(flags.objects),
+        pending: HostJobs(tasks: "", first: HostIndex(value: 0), count: 0, status: 0),
+        count: objects, wait: flags.wait, memory: flags.memory, cache: no_cache());
+    run_batch(plan, args.words(end + 1), count, workers, args.words(flags.registry), image, paired)
 }

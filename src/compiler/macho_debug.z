@@ -114,7 +114,7 @@ DebugUnit* = {
     path_length: usize, position:: SourcePosition, addresses:: Records<DebugAddress>,
     children:: MachBytes, program:: MachBytes,
 
-    release* = (self: DebugUnit) () {
+    release* = (self: DebugUnit) void {
         self.addresses.release();
         self.children.release();
         self.program.release()

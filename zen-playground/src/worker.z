@@ -1,31 +1,33 @@
 {Reply, Preview} = @pkg.local.preview
-{has_export, call_main, call_pixel, allocate_frame, post_frame, reject_frame, post} = @pkg.local.runtime
+{has_export, call_main, mounted, call_pixel, allocate_frame, post_frame, reject_frame, post} = @pkg.local.runtime
 
 Limits = {
     | max_rgb: usize = 0xffffff
     | max_lines: usize = 100
     | max_chars: usize = 4096
     | truncated = "Console output limited to 100 lines."
-    | missing = "Export main* = () usize { 42 } or pixel*(x, y, frame) to run a preview."
+    | missing = "Export main*() to start this program."
     | invalid = "pixel must return 0x000000 to 0xffffff."
     | no_frame = "Unable to allocate preview frame."
 }
 
-start* = () () {
+start* = () void {
+    !has_export("main", 0) ? failed(Limits.missing)
+    result = call_main();
+    mounted() ? void
     has_export("pixel", 3) ? render(0)
-    has_export("main", 0) ? post(Reply.Result(), call_main())
-    failed(Limits.missing)
+    post(Reply.Result(), result)
 }
 
-failed* = (message: Slice<u8>) () { post(Reply.Error(), message) }
+failed* = (message: Slice<u8>) void { post(Reply.Error(), message) }
 line_limit* = () usize { Limits.max_chars }
 
 Console* = { lines: usize }
 
 new_console* = () Console { Console(lines: 0) }
 
-log* = (sink: MutPtr<Console>, line: Slice<u8>) () {
-    Limits.max_lines < sink.lines ? ()
+log* = (sink: MutPtr<Console>, line: Slice<u8>) void {
+    Limits.max_lines < sink.lines ? void
     previous = sink.replace(Console(lines: sink.lines + 1));
     previous.lines < Limits.max_lines ? post(Reply.Line(), line)
     post(Reply.Line(), Limits.truncated)
@@ -42,19 +44,19 @@ Frame = {
             .store_byte_unchecked(i + 2, bytes[0])
             .store_byte_unchecked(i + 3, 255))
     },
-    invalid = (self: Frame) () {
+    invalid = (self: Frame) void {
         self.data ? .Some(address) => reject_frame(Reply.Error(), Limits.invalid, address)
         failed(Limits.no_frame)
     }
 }
 
-render* = (frame: usize) () {
+render* = (frame: usize) void {
     size = Preview.width * Preview.height * Preview.channels;
     allocate_frame(size) ? .Some(address) => draw(frame, address, size)
     failed(Limits.no_frame)
 }
 
-draw = (frame: usize, address: OwnedPtr<u8>, size: usize) () {
+draw = (frame: usize, address: OwnedPtr<u8>, size: usize) void {
     buffer ::= Frame(data: Res.Some(address));
     i :: usize = 0;
     while(i < size, {

@@ -1,0 +1,18 @@
+{read_body} = @pkg.local.retained_body
+{IndexView} = @pkg.local.index
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+
+// Same provider interface as the compiler, linked independently. Resolve the
+// ID in this image only. No mutable cursor is shared between calls.
+load_definition = (table: Ptr<SignatureTable>, index: usize, scope: EmitScope, pool: MutPtr<ConstantPool>) Res<IndexedBody, CompileError> {
+    sources = table.sources();
+    bodies = sources.retained;
+    offsets = bodies.offsets;
+    at = offsets.lower_bound(index);
+    invalid = error_at(DiagnosticCode.InvalidCheckedBody(), scope.request);
+    !(at < offsets.count) ? Res.Err(invalid)
+    entry = offsets.at(at);
+    entry.key != index || !(entry.value < bodies.data.len() - bodies.base) ? Res.Err(invalid)
+    read_body(table, index, bodies.base + entry.value, pool) ? .Some(body) => Res.Ok(body)
+    Res.Err(invalid)
+}

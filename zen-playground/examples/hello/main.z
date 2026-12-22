@@ -1,7 +1,0 @@
-console = { log: (message: Slice<u8>) () }
-ffi.bind(console, js.import("console"))
-
-main* = () usize {
-    console.log("Hello, Zen!");
-    6 * 7
-}

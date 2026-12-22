@@ -1,7 +1,18 @@
+{memcpy, fileno} = @pkg.local.posix
+{FileIdentity} = @pkg.local.output_file
+{native_stat} = @pkg.local.native_host
+{header_suffix, source_stem, read_chunk} = @pkg.local.zen_host_file
+{raw_alloc, raw_free, raw_string, raw_slice, raw_address, store_byte} = @pkg.local.zen_host_memory
 {Block, DynVec, GrowFailure, Layout, SystemAllocator, allocate_block, dyn_vec} = @pkg.local.mem
 
 // Source text and the concatenated interface text share the CST's u32 limit.
-SourceLimit = { | bytes: usize = 0xffffffff }
+SourceLimit = {
+    | bytes: usize = 0xffffffff
+    | chunk: usize = 16384
+    | eof: usize = 1
+    | slash: u8 = 0x2f
+    | source = ".z"
+}
 
 SourceBuffer* = {
     bytes:: DynVec<SystemAllocator>,
@@ -24,7 +35,7 @@ SourceBuffer* = {
         success
     },
 
-    release* = (self: SourceBuffer) () {
+    release* = (self: SourceBuffer) void {
         self.snapshot.release();
         self.bytes.release()
     },
@@ -34,4 +45,76 @@ source_buffer* = (mem: SystemAllocator, capacity: usize) Res<SourceBuffer> {
     allocate_block<SystemAllocator>(mem, Layout(size: capacity, align: 1)) ? .Some(snapshot) =>
         Res.Some(SourceBuffer(bytes: dyn_vec(mem), snapshot: snapshot))
     Res.None()
+}
+
+source_descriptor = (file: usize) i32 {
+    file == 0 ? 0
+    fileno(file)
+}
+
+identify_file* = (file: usize) FileIdentity {
+    info = native_stat(source_descriptor(file), 0);
+    FileIdentity(device: info.device, inode: info.inode, known: info.ok && info.regular, memory: 0)
+}
+
+read_source* = (file: usize, text: MutPtr<SourceBuffer>) bool {
+    chunk = raw_alloc(SourceLimit.chunk);
+    chunk == 0 ? false
+    ok = read_chunks(text, source_descriptor(file), chunk);
+    raw_free(chunk);
+    ok
+}
+
+read_chunks = (text: MutPtr<SourceBuffer>, fd: i32, chunk: usize) bool {
+    count ::= read_chunk(fd, chunk, SourceLimit.chunk);
+    while(SourceLimit.eof < count, {
+        !text.extend(raw_slice(chunk, count - SourceLimit.eof)) ? false
+        count = read_chunk(fd, chunk, SourceLimit.chunk);
+    });
+    count == SourceLimit.eof
+}
+
+// A path lives until the catalog or the importing module releases it.
+named_path = (root: Slice<u8>, name: Slice<u8>, suffix: Slice<u8>) usize {
+    slash = root.len() != 0 && root[root.len() - 1] != SourceLimit.slash;
+    begin = root.len() + slash.as_usize();
+    end = begin + name.len();
+    path = raw_alloc(end + suffix.len() + 1);
+    path == 0 ? 0
+    copy_directory(path, root, slash);
+    memcpy(path + begin, raw_address(name), name.len());
+    memcpy(path + end, raw_address(suffix), suffix.len());
+    path
+}
+
+copy_directory = (path: usize, root: Slice<u8>, slash: bool) void {
+    root.len() == 0 ? void
+    memcpy(path, raw_address(root), root.len());
+    !slash ? void
+    store_byte(path + root.len(), SourceLimit.slash)
+}
+
+module_path* = (directory: usize, name: Slice<u8>) usize {
+    named_path(raw_string(directory), name, header_suffix())
+}
+
+import_path* = (directory: usize, input: usize, root: usize, name: Slice<u8>) usize {
+    directory != 0 ? module_path(directory, name)
+    root != 0 ? named_path(raw_string(root), name, SourceLimit.source)
+    path = raw_string(input);
+    length ::= path.len();
+    while(length != 0 && path[length - 1] != SourceLimit.slash, { length = length - 1; });
+    named_path(raw_slice(input, length), name, SourceLimit.source)
+}
+
+// Absence is normal for a single-file module. Only allocation failure aborts.
+adjacent_header* = (input: usize) Res<usize> {
+    path = raw_string(input);
+    stem = source_stem(path);
+    stem == path.len() ? Res.Some(0)
+    header = named_path("", raw_slice(input, stem), header_suffix());
+    header == 0 ? Res.None()
+    native_stat(-1, header).regular ? Res.Some(header)
+    raw_free(header);
+    Res.Some(0)
 }

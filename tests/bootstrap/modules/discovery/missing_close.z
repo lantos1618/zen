@@ -1,4 +1,0 @@
-ffi.bind(log, js.import("console", "log")
-
-/* One */ // Two
-x = () usize { 1 }

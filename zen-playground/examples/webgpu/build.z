@@ -1,0 +1,15 @@
+{Build, Artifact, File, Files, Output, Language} = @pkg.std.build
+{html} = @pkg.local.index
+
+build* = (b: Build) Artifact {
+    app = b.executable("webgpu", "main.z");
+    wasm = app.emit(Output.Wasm());
+    bindings = wasm.bindings(Language.JavaScript());
+    page = b.text("index.html", html);
+    app.files([
+        page, wasm, bindings,
+        app.emit(Output.Wat()),
+        b.file("preview.css"),
+        b.file("preview.js")
+    ])
+}

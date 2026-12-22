@@ -1,0 +1,1 @@
+platform_println*: (message: Slice<u8>) bool

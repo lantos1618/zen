@@ -17,6 +17,7 @@ package_build = (target: Slice<u8>) BuildOptions {
     options = compiler_build();
     name.matches(target, "macos") ? options.with_target_os(TargetOs.MacOS())
     name.matches(target, "linux") ? options.with_target_os(TargetOs.Linux())
+    name.matches(target, "web") ? options.with_target_os(TargetOs.Web())
     options
 }
 

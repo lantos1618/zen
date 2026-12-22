@@ -2,7 +2,7 @@
 
 [Language reference](language-reference.md) · [Header and build diagrams](header-build-states.md) · [Tree-sitter grammar](../grammar.js)
 
-The [output table](#output-variants-and-third-party-backends) describes what the compiler emits today. The rest of this reference includes proposed designs. Use the [execution tests](../dev/target-coverage.md) to check support for a particular operation. See Appendix D for linking C and C++ through the C ABI.
+The [output table](#output-variants-and-third-party-backends) describes what the compiler emits today. The rest of this reference includes proposed designs. Use the [execution tests](target-coverage.md) to check support for a particular operation. See Appendix D for linking C and C++ through the C ABI.
 
 ## Contents
 
@@ -48,7 +48,8 @@ The [output table](#output-variants-and-third-party-backends) describes what the
     → lower and verify control flow, operands and ownership → VerifiedBody
     → propagate and fold constants when enabled
     → index binding reads → LoweredBody
-        ├─ C, TextIr, BackendIr, Wat, Js
+        ├─ C, TextIr, BackendIr, Wat, Js, Wgsl
+        ├─ retained IR → native runtime emitter → selected output
         └─ ARM64 register homes and instruction selection → ArmCode
             ├─ write_assembly → system assembler
             └─ write_object_code → Mach-O → Zen or system linker → executable
@@ -58,7 +59,23 @@ The [output table](#output-variants-and-third-party-backends) describes what the
 
 [Import resolution](../src/compiler/imports.z), [specialisation](../src/compiler/signature_imports.z), trait checks, record layout and header generation use these ASTs. The [host loader](../src/host/zen_host_parse.z) reads import paths before the catalog exists and maps diagnostics back to files after checking. The compiler releases both arenas after emission, including on errors.
 
-[Lowering](../src/compiler/lower.z) consumes the checked body. Each [IR value](../src/compiler/ir.z) has one operation. A call carries its argument capture plan, and a branch keeps its lazy operand. The argument and literal buffers move into the IR with their original IDs. Lowering releases the checked expressions and statements.
+[Call lookup](../src/compiler/signature_lookup.z) selects a concrete function before lowering. A method or trait helper already has its receiver and any type argument resolved. Each [call operand](../src/compiler/operands.z) carries a function ID and its linkage (local body, imported Zen function or foreign binding). Ownership checking uses the foreign boundary for slice loans. JS and WAT use the linkage for result checks, and ARM64 uses it for argument placement. A runtime choice such as [file or socket](../std/writer.z) is an ordinary exhaustive match in Zen.
+
+[Lowering](../src/compiler/lower.z) consumes the checked body. Each [IR value](../src/compiler/ir.z) has one operation. A call carries its argument capture plan, and a branch keeps its lazy operand. Argument IDs stay stable. Lowering decodes strings and interns them together with immutable byte arrays and compile-time artifacts in one module pool. It compares the bytes on a hash match. Each `IrNode.Constant` refers to a zero-based `ConstantId`. A nested `@meta` emission has its own pool. Lowering releases the checked expressions, statements and temporary literal data.
+
+For example, `"Hello"` and `[72, 101, 108, 108, 111]` share one five-byte constant. Both text outputs show the declaration once and refer to it from individual values.
+
+```text
+const @s0: [5]u8 = "Hello"
+
+fn f0 main() -> Slice<u8> [exported]
+  values:
+    v1: Slice<u8> = slice @s0 [temporary Slice<u8>]
+  entry s1
+  s1: return v1
+```
+
+Lengths count decoded bytes. A backslash and two hexadecimal digits denote one byte, including `\00` for zero. The slice excludes any terminator added by a target. The versioned backend stream is now `backend-ir 2`.
 
 The [optimiser](../src/compiler/ir_optimize.z) visits operands before their users. One forward pass propagates immutable locals and folds safe scalar expressions. Overflow, division by zero, short-circuit behaviour and evaluation order remain observable. The pass indexes the remaining binding reads even at `-O0`. Backends borrow the resulting body read-only. The [ARM64 allocator](../src/compiler/emit_mac_arm64.z) uses the index to reuse registers after the last read of a top-level binding.
 
@@ -68,7 +85,7 @@ The [optimiser](../src/compiler/ir_optimize.z) visits operands before their user
 
 A backend consumes a validated lowered module. Lowering makes executable behavior explicit, including evaluation order, temporary values, control flow, calls, and traps. The module also supplies types and declarations. Each backend chooses the target representation, ABI, and output format.
 
-All seven built-in outputs implement [`BackendTrait*<B>`](../src/compiler/backend.zh). Each implementation binds `B` to its backend record. The [emission loop](../src/compiler/emission.zh) uses the bound `<B: BackendTrait>`. [`SignatureTable`](../src/compiler/signature_table.z) and [`LoweredBody`](../src/compiler/ir.z) are concrete records that the backend borrows through read-only pointers for the duration of a call. The [bootstrap generator](../src/registry/generate.z) evaluates `@meta(BackendTrait).implementations()` in the scope of the [selected imports](../src/registry/imports.z). The native compiler runs the [same trait lookup](../src/compiler/signature_records.z) on the current imports within the build batch. The [shared writer](../src/compiler/registry_writer.z) generates a `CompileOutput` variant, lookup functions for the CLI and `Output.Name`, a printable inventory, and a single exhaustive dispatch. Run `zen-compiler --list-backends` to inspect a particular build. C is the default regardless of registration order.
+The built-in outputs implement [`BackendTrait*<B>`](../src/compiler/backend.zh). Each implementation binds `B` to its backend record. The [emission loop](../src/compiler/emission.zh) uses the bound `<B: BackendTrait>`. [`SignatureTable`](../src/compiler/signature_table.z) and [`LoweredBody`](../src/compiler/ir.z) are concrete records that the backend borrows through read-only pointers for the duration of a call. The [bootstrap generator](../src/registry/generate.z) evaluates `@meta(BackendTrait).implementations()` in the scope of the [selected imports](../src/registry/imports.z). The native compiler runs the [same trait lookup](../src/compiler/signature_records.z) on the current imports within the build batch. The [shared writer](../src/compiler/registry_writer.z) generates a `CompileOutput` variant, lookup functions for the CLI and `Output.Name`, a printable inventory, and a single exhaustive dispatch. Run `zen-compiler --list-backends` to inspect a particular build. C is the default regardless of registration order.
 
 | CLI | Embedded selector | Implementation | Output |
 | --- | --- | --- | --- |
@@ -79,20 +96,25 @@ All seven built-in outputs implement [`BackendTrait*<B>`](../src/compiler/backen
 | `--emit=mac-arm64` | `Output.MacArm64` | [Mac ARM64](../src/compiler/emit_mac_arm64.z) | Apple assembly |
 | `--emit=mac-object` | `Output.MacObject` | [Mach-O](../src/compiler/emit_macho_object.z) | Relocatable ARM64 object bytes |
 | `--emit=js` | `Output.Js` | [JS](../src/compiler/emit_js.z) | ES module |
+| `--emit=wgsl` | `Output.Wgsl` | [WGSL](../src/compiler/emit_wgsl.z) | WebGPU shader functions and records |
 
-The generated registry dispatches to the [emission loop](../src/compiler/emission.zh) for the requested output. LLVM IR, BEAM and Lisp remain design ideas. Both Apple targets use the same [register allocator and instruction selector](../src/compiler/emit_arm64_select.z). The selector assigns register homes before walking the body and produces a typed sequence of instructions for each function. The [two writers](../src/compiler/emit_arm64_code.z) consume that sequence as assembly for Clang or instruction words for the Mach-O writer. Direct object output skips the assembler. The [Zen linker](../src/compiler/macho_link.z) accepts ARM64 Mach-O objects for macOS. See [native builds](../dev/README.md#native-rebuilds-from-a-previous-zen-compiler) for the supported subset.
+The generated registry dispatches to the [emission loop](../src/compiler/emission.zh) for the requested output. LLVM IR, BEAM and Lisp remain design ideas. The [checked header path](../src/compiler/emit_header.z) uses the same loop to validate reachable definitions before writing declarations. Batch builds can still project private interfaces early to resolve imports.
+
+During [playground inspection](../src/compiler/inspect.z), TextIr and BackendIr share one formatted stream of function bodies. BackendIr adds the version, link symbols and tag counts to its prelude.
+
+Both Apple targets use the same [register allocator and instruction selector](../src/compiler/emit_arm64_select.z). After assigning register homes, the selector calls the [ARM64 instruction builders](../src/compiler/emit_arm64_code.z). Assembly mode writes text immediately. Object mode batches encoded words and records branch fixups, relocations and source positions for the Mach-O writer. Direct object output skips the assembler. The [Zen linker](../src/compiler/macho_link.z) accepts ARM64 Mach-O objects for macOS. See [native builds](../dev/README.md#native-rebuilds-from-a-previous-zen-compiler) for the supported subset.
 
 Each constructor receives an `EmitScope` and a borrowed signature table. Each backend owns its working storage. `emit` mutates that storage for one definition. `finish` consumes the backend and returns an owned [`Artifact`](../src/compiler/artifact.z) or a diagnostic. If traversal fails, the emission loop calls `release` instead.
 
-The [driver](../src/compiler/main.z) loads signatures once per module. For each definition it checks the body, resolves compile-time emission requests, then lowers it. The selected backend checks support before writing that body. It borrows a verified `LoweredBody` and a `SignatureTable`. The driver releases the body after the call. The backend can delay a prelude until `finish`, when all helper requirements and imports are known. The C and Apple emitters share [link names](../src/compiler/link_name.z). The [Apple ABI module](../src/compiler/apple_abi.z) handles scalar and aggregate layout, including float registers, homogeneous floating-point aggregates and stack spills.
+The [driver](../src/compiler/compiler.z) loads signatures once per module. The [compiler input provider](../src/compiler/ir_input.z) checks each requested definition, resolves compile-time requests, then lowers and optimizes the body. The [runtime input provider](../src/runtime/ir_input.z) loads a previously lowered body by function ID. The selected backend checks support before writing that body. It borrows a verified `LoweredBody` and a `SignatureTable`. Each call can read `body.constants.span(id)` and the corresponding range of `body.constants.data`. The driver releases the body after the call. Store IDs across calls and read the final pool through `deps.constants()` in `finish`. The backend can delay a prelude until `finish`, when all helper requirements and imports are known. The C and Apple emitters share [link names](../src/compiler/link_name.z). The [Apple ABI module](../src/compiler/apple_abi.z) handles scalar and aggregate layout, including float registers, homogeneous floating-point aggregates and stack spills.
 
-See [adding a Zen backend](../dev/README.md#add-a-zen-backend) for a runnable extension test. Registration happens at compiler build time. The separate [Node driver](../dev/emit.js) can still run external tools using [versioned backend IR](../src/backends/module.d.ts). That stream includes resolved link names, tag counts, types, signatures, evaluation plans and control-flow steps.
+See [adding a Zen backend](../dev/README.md#add-a-zen-backend) for a runnable extension test. Registration happens at compiler build time. The separate [Node driver](../dev/ir/emit.js) can still run external tools using [versioned backend IR](../dev/ir/reader.d.ts). That stream includes resolved link names, tag counts, types, signatures, evaluation plans and control-flow steps.
 
-With `-g`, the Mach-O writer emits DWARF source lines for Zen functions. Direct linking preserves those lines in the executable. LLDB can set a breakpoint by file and line. Local variables, imported generic bodies and foreign debug sections remain outside this support. [Debug checks](../tests/bootstrap/check-mac-debug.sh)
+With `-g`, the Mach-O writer emits DWARF source lines for Zen functions. Direct linking preserves those lines in the executable. LLDB can set a breakpoint by file and line. Local variables, imported generic bodies and foreign debug sections remain outside this support. [Debug checks](../tests/compiler/check-mac-debug.sh)
 
 ### Target OS and foreign calls
 
-The [build options](../src/compiler/build.z) describe the program being compiled. `--target-os` sets `target.os` and `--emit` selects a backend. The [builder](../src/compiler/main.zh) exposes the same choice through `.target_os(TargetOs.Linux())`, for example.
+The [build options](../src/compiler/build.z) describe the program being compiled. `--target-os` sets `target.os` and `--emit` selects a backend. The [builder](../src/compiler/compiler.zh) exposes the same choice through `.target_os(TargetOs.Linux())`, for example.
 
 | Command-line selection | Zen match arm |
 | --- | --- |
@@ -123,11 +145,11 @@ crypto_provider = () Module {
 
 [Import discovery and AST construction](../src/compiler/ast_target.z) evaluate the same selector. Every arm uses an explicit module path or another selector, including nested matches. Only the chosen module enters the dependency walk. A missing selected interface is an error. `_` matches remaining targets, while `.Posix` matches the portable default only. The compiler rejects unknown or repeated arms, arms after `_`, a missing match for the current target and cycles in the selected calls.
 
-The [module tests](../tests/bootstrap/check-module-imports.sh) exercise all five selections with just one interface available. The [flag tests](../tests/bootstrap/check-build-flags.sh) cover malformed or cyclic unused interfaces and compare a target match with a literal in IR at `-O0`. Generated headers carry the selected constant.
+The [module tests](../tests/compiler/check-module-imports.sh) exercise all five selections with just one interface available. The [flag tests](../tests/compiler/check-build-flags.sh) cover malformed or cyclic unused interfaces and compare a target match with a literal in IR at `-O0`. Generated headers carry the selected constant.
 
 Embedded `@meta(f).emit(...)` uses the containing module's resolved imports. Set `--target-os=macos` when a portable outer output needs macOS imports for an embedded object.
 
-After selection, [signature collection](../src/compiler/signature_entries.z) resolves each `ffi.bind` in the chosen implementation. See [host bindings](language-reference.md#c-and-c-interop) for direct C and JavaScript examples.
+An `ffi(...)` initializer can also be the result of a nested `target.os` match. The AST keeps the selected expression and its source range. [Signature collection](../src/compiler/signature_entries.z) checks the selected adapter against the declaration. See [host bindings](language-reference.md#c-and-c-interop) for C, JavaScript and GPU examples.
 
 ### Apple silicon output
 
@@ -142,11 +164,58 @@ add = (a: usize, b: usize) usize { a + b }
 artifact* = () Slice<u8> { @meta(add).emit(Output.Js) }
 ```
 
-The compiler resolves `@meta(add).emit(...)` while checking the containing function, before lowering it. Text backends can use [`CompilerTextBuffer`](../src/compiler/compiler_text.z), a growable byte vector with an allocation failure flag. The compiler allocator supplies scratch storage and the dependency list. The [driver](../src/compiler/main.z) copies the finished bytes into a literal and releases the artifact. At runtime `artifact()` returns an immutable `Slice<u8>`. Reading it requires no allocator, compiler or backend library.
+Without a runtime allocator, `@meta(f).emit(...)` runs before lowering. This also applies when you pass a fullscreen layout to the WGSL emitter. Text backends can use [`CompilerTextBuffer`](../src/compiler/compiler_text.z), a growable byte vector with an allocation failure flag. The compiler allocator supplies scratch storage and the dependency list. The [emission helper](../src/compiler/meta_emit.z) copies the finished bytes into a literal and releases the artifact. At runtime `artifact()` returns an immutable `Slice<u8>`. Reading it requires no allocator, compiler or backend library.
 
 Use `@meta(add).emit(Output.MacObject)` for the bytes of a linkable ARM64 object. The slice can contain zero bytes. Its contents are produced during compilation. The call does not link or execute the object.
 
-A request selects one named function with a body. An embedded request cannot itself invoke another emission request. The two IR formats describe the selected body plus module metadata, so calls may point to other functions. For C, both Mac outputs, WAT and JS, `include_callees` enables traversal of the selected function's call graph. Each reachable definition is emitted once. `EmitScope.exports` makes the selected root externally callable even when it is private in the source.
+A request selects one named function with a body. An embedded request cannot itself invoke another emission request. The two IR formats describe the selected body plus module metadata, so calls may point to other functions. For C, both Mac outputs, WAT, WGSL and JS, `include_callees` enables traversal of the selected function's call graph. Each reachable definition is emitted once. `EmitScope.exports` makes the selected root externally callable even when it is private in the source.
+
+#### Native runtime emission
+
+The [runtime example](../dev/examples/runtime-meta/main.z) imports `{emit_retained} = @pkg.std.meta`. The [allocator tests](../tests/compiler/runtime-meta/allocators.z) use the same API with an arena and a custom allocator.
+
+```zen
+info = @meta(add);
+info.emit(Output.Js, allocator) ? .Some(module) => {
+    printed = println(module.slice());
+    module.release();
+    printed ? 0
+    1
+}
+2
+```
+
+| Phase | Work | Owner |
+| --- | --- | --- |
+| Build | Resolve packages, headers, target and native libraries. | Build driver |
+| Compilation | Resolve the metadata handle and selector. Check the named function and lower its reachable definitions to IR. | Compiler |
+| Static emission | For `info.emit(Output.Js)`, run the backend and embed the resulting bytes. | Compiler, then immutable program data |
+| Runtime emission | For `info.emit(Output.Js, allocator)`, embed [lowered IR](../src/compiler/retained.z) at build time. At the call, [decode the IR](../src/runtime/ir_input.z) and run the selected backend. | Native library for scratch, caller for output |
+| Execution of the artifact | Load the JS module in a JS engine, submit WGSL to WebGPU or link a native object. | Application or target host |
+
+An immutable `@meta` binding is a compile-time handle. Both forms fix the target function and output selector at compile time. The allocator form defers code generation until the program calls it. It returns `Res<DynVec<A>>` for an allocator `A` implementing `AllocatorTrait`. Use the bytes while the vector is live and call `release()` when finished. The [bridge](../std/meta.zh) copies the final bytes once from the backend's system-allocated scratch and releases that scratch even if the caller's allocation fails.
+
+The internal `ZenIR2` image stores signature and layout metadata, symbol spellings, decoded constants and lowered bodies indexed by function ID. Each body introduces only the new constants it needs. The runtime loads definitions in discovery order and validates constant references before use. Offsets preserve local identities for text IR and WAT. Names and literal values can still be visible in a binary. The image omits source files, comments and syntax trees. Each request uses the same backend registry as the compiler and skips parsing, semantic analysis, lowering and optimization at runtime. The image is private to a matching compiler and library build. It is separate from the public `Output.BackendIr` inspection format.
+
+From the repo root, build the library with the compiler toolchain and run the example. The application links only the emitter archive. Tree-sitter is a build dependency of the compiler.
+
+```sh
+make build/libzen-meta.a
+export ZEN_STD="$PWD/std"
+out=$(./build/zen-relinked build ./dev/examples/runtime-meta -- -- "$PWD/build/libzen-meta.a")
+"$out/targets/demo/demo"
+```
+
+With the matching ARM64 compiler and archive in `build/mac-arm64`, the same example runs directly.
+
+```sh
+export ZEN_STD="$PWD/std"
+tools="$PWD/build/mac-arm64"
+out=$("$tools/zen-native" build ./dev/examples/runtime-meta -- -- "$tools/libzen-meta.a")
+"$out/targets/demo/demo"
+```
+
+Ordinary reflection, static emission and the browser playground require no native emitter library.
 
 Both web targets export starred methods with the record name in snake case followed by the method name. For example, the [receiver example](language-reference.md#traits-and-receivers) exports `counter_read` and `answer`. Two records can implement `read` in the same module. The receiver is the first argument. C and native Mac ARM64 use the same names with a `zen_` prefix.
 
@@ -154,9 +223,11 @@ The [JS emitter](../src/compiler/emit_js.z) writes ES modules. `--emit=js` expos
 
 Call `instantiate(env)` to supply dependencies as functions on the environment object. Use JS export names for Zen imports and C symbol names for native bindings. If names overlap, use `instantiate(host, imports)` to pass the two sets separately. The factory returns the module's exports or, for an embedded artifact, the selected function. Lookups happen on each call, so modules can share an environment during linking. A missing binding throws a `TypeError` naming the dependency. See the [starter](../zen-starter/README.md) for a two-module example.
 
-For `js.import("output", "log")`, supply `instantiate({ output: sink })` where `sink` has its own `log` method. The adapter accepts one `Slice<u8>`, decodes it as UTF-8 and calls the method with a string. The Zen return type is `()`. The [stdout example](../dev/README.md#run-the-stdout-example) uses `js.import("console", "log")`, which defaults to the JavaScript console unless the host supplies its own `console`.
+For `js.import("output", "log")`, pass `instantiate({ output: sink })`. A plain object must supply its own method. Browser instances can use prototype methods and accessors. The JS emitter defaults `console.log` to the platform console. See the [foreign object declarations and host conversions](language-reference.md#choosing-a-module-at-compile-time). Those conversions apply only at the host boundary.
 
-Use `bigint` for integers, `number` for floating-point values, `boolean` for booleans and `Uint8Array` for bytes. JS rounds each `f32` operation with `Math.fround`. Record fields use zero-based slots in declaration order. An optional is its payload or `null`. Results use `{tag, value}` with 0 for success and 1 for error. Integer overflow, integer division by zero and out-of-bounds reads throw `RangeError`.
+Use `bigint` for integers, `number` for floating-point values, `boolean` for booleans and `Uint8Array` for bytes. JS rounds each `f32` operation with `Math.fround`. Record fields use zero-based slots in declaration order. An optional is its payload or `null`. For `Res<void>`, `undefined` means present and `null` means absent. Results use `{tag, value}` with 0 for success and 1 for error. A successful `Res<void, E>` is `{tag: 0}`. Integer overflow, integer division by zero and out-of-bounds reads throw `RangeError`.
+
+JS initializes each distinct literal once per generated module. Zen code reads that private array directly. For a literal exposed to JS, each instance caches a host copy. The boundary refreshes its bytes on reuse so host writes cannot change the original. A transferred buffer requires a replacement. Copy a returned view to keep private edits.
 
 Records, variants and their payloads copy by value. Borrowed records and the storage behind byte slices retain their identity. JS uses the [native layout](../src/compiler/apple_abi.z) for byte-copyable records, including little-endian integers, alignment, padding and nested variants. WAT uses the same layout for byte-copyable scalar records, including nested records with mixed field widths. It emits a conversion function only once per type and direction. Flat `usize` records already use this layout. WAT also converts standalone and nested variants with a 32-bit tag and either no payload or a `u8` or `u16` payload. It traps on invalid tags and ignores inactive payload bytes. Wide variant payloads remain unsupported. The checker disallows raw views of compact tags and Boolean fields.
 
@@ -168,7 +239,9 @@ The CLI and embedded WAT map supported native bindings to imports in the `env` m
 
 WAT packs up to four `u8`, `u16`, or `bool` fields into 16-bit slots in an `i64`. Variants support these same payload types and payload-free cases. The tag occupies the low 32 bits and the payload the upper 32. Wider records, including mixtures of narrow fields, integers, floats and owned addresses, use eight bytes per scalar in linear memory. Nested records are stored inline. A packed child occupies one slot. A result can carry an indirect record with its address in the upper 32 bits. Optional `usize` and `u16` values use a separate cell so zero is a valid payload.
 
-Reserve the first 64 KiB of `zen.memory` for host data and allocations. The emitter reserves the second 64 KiB for temporary records, boxed optionals and literals. Each exported call resets this storage. A call that exhausts it traps. Copy out transient results before another exported call and avoid re-entering an instance from a host import.
+Reserve the first 64 KiB of `zen.memory` for host arguments and allocations. The second page holds transient records and boxed optionals. Exported calls reset that storage. Copy transient results before calling another export. Both generic and web WAT place pooled bytes in a data segment starting at 131072. A literal reference is a packed offset and length and consumes no scratch space. Treat this region as immutable. Wasm linear memory itself permits host writes.
+
+A [web executable](build-design.md#building-a-web-executable) requires an exported zero-argument `main*`. Zen lowers each selected body once. As the [WAT backend](../src/compiler/emit_wat.z) emits imports and exports, it passes their checked signatures directly to the [loader generator](../src/compiler/emit_web.z) when the build requests JavaScript bindings. The assembler consumes the same WAT whether or not the build keeps a copy. The loader translates host calls, record layouts, string slices and opaque object handles. Handle zero represents a missing object. Handles live for one synchronous call. The loader copies results and clears its reference table on return or failure. Queue asynchronous work after the export returns. General variants, tagged results and scalar optionals currently expose the underlying WAT representation through this loader.
 
 Assemble WAT to `.wasm` before loading it in a browser. The browser supplies the same host import object as the runtime tests. Use `bigint` for `i64` exports and imports. For an import-free module, instantiate it with:
 
@@ -179,7 +252,19 @@ const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(),
 
 Use `WAT2WASM=/path/to/wat2wasm make check-zen-ir` to assemble and run the parity fixtures.
 
-Additional formats and runtime emission remain TODO. Runtime emission can follow once modules have a versioned format that can be embedded and handed to a backend.
+### WebGPU shader functions
+
+`@meta(shade).emit(Output.Wgsl)` embeds WGSL for `shade`, the functions it calls and the records they use. `--emit=wgsl shader.z` writes the whole shader library. The [WebGPU example](../zen-playground/examples/webgpu/main.z) supplies the same immutable layout to the [WGSL backend](../src/compiler/emit_wgsl.z) and to the [browser binding](../zen-playground/examples/webgpu/dom.z).
+
+```zen
+layout = Fullscreen(group: 0, binding: 0);
+shader = @meta(shade).emit(Output.Wgsl, layout);
+canvas.getContext("webgpu") ? .Some(context) => preview.start(canvas, context, shader, layout.group, layout.binding)
+```
+
+The backend generates the uniform declaration, fullscreen triangle vertex stage and fragment stage. The root takes two `f32` pixel coordinates followed by a flat uniform record of `f32` fields in groups of four. It returns a three- or four-component float record. The [Zen renderer](../zen-playground/examples/webgpu/gpu.z) uses the same group and binding to create GPU resources.
+
+The emitter supports pure `f32` and Boolean expressions, records passed by value, direct calls, locals, guard returns and loops. The [shader example](../zen-playground/examples/webgpu/shader.z) imports [`@pkg.std.math`](../std/math.zh). WGSL uses builtins, JavaScript uses `Math` with single-precision results, and native packages link the Zen bindings to the C math library. These implementations can differ in rounding and exceptional values. The emitter also checks explicit `gpu.intrinsic` and compatible single-precision `math.h` bindings. Other host calls, pointers and checked integer arithmetic are outside this subset. WebGPU validates the final module and its resource layout when the preview creates the pipeline.
 
 
 ## Frontend contract
@@ -406,23 +491,23 @@ Keep unresolved contract choices explicit. The external v0.7 contract remains th
 #### Bootstrap contract example — `DynVec.slice()`
 
 - **Public behavior.** Lend a read-only view of exactly the initialized bytes for an immediate `.len()` read or a direct Zen call with a non-slice result. An empty vector lends a zero-length view. [Memory interface](../std/mem.zh)
-- **Sema.** The owner must stay live through argument evaluation and the call. The low-level `slice_unchecked(len)` operation requires a `Res<OwnedPtr<u8>>` field reached through a read-only receiver. Its caller supplies a length within the initialized prefix of the live allocation, with zero length for a null address. `DynVec` supplies that length from its private state. [Borrow check](../src/bootstrap/sema_expr.cpp) · [Ownership check](../src/bootstrap/sema_ownership.cpp)
-- **IR and C.** `make_slice` takes a nullable owned byte address and a `usize` length, and produces a borrowed `Slice<u8>`. IR validation checks the operand and result types. C emission initializes the pointer and length directly. The construction leaves the bytes and ownership intact. [IR validation](../src/bootstrap/ir_validate.cpp) · [C emitter](../src/bootstrap/emit_c.cpp)
-- **Verification.** `make check-host-buffer` checks the empty view and the initialized prefix with spare capacity after a failed reserve. `make check-primitives` rejects a call that borrows and transfers the same vector in separate arguments. Inspect `zen_dyn_vec_slice` in the compiled object for the pointer-and-length return. [Runtime check](../tests/bootstrap/mem_client.z) · [Rejected move](../tests/bootstrap/reject_moved_slice.z)
+- **Sema.** The owner must stay live through argument evaluation and the call. The low-level `slice_unchecked(len)` operation requires a `Res<OwnedPtr<u8>>` field reached through a read-only receiver. Its caller supplies a length within the initialized prefix of the live allocation, with zero length for a null address. `DynVec` supplies that length from its private state. [Borrow check](../src/stage0/sema_expr.cpp) · [Ownership check](../src/stage0/sema_ownership.cpp)
+- **IR and C.** `make_slice` takes a nullable owned byte address and a `usize` length, and produces a borrowed `Slice<u8>`. IR validation checks the operand and result types. C emission initializes the pointer and length directly. The construction leaves the bytes and ownership intact. [IR validation](../src/stage0/ir_validate.cpp) · [C emitter](../src/stage0/emit_c.cpp)
+- **Verification.** `make check-host-buffer` checks the empty view and the initialized prefix with spare capacity after a failed reserve. `make check-primitives` rejects a call that borrows and transfers the same vector in separate arguments. Inspect `zen_dyn_vec_slice` in the compiled object for the pointer-and-length return. [Runtime check](../tests/compiler/mem_client.z) · [Rejected move](../tests/compiler/reject_moved_slice.z)
 
 #### Bootstrap contract example — `DynVec.push()`
 
 - **Public behavior.** A successful push appends one byte and returns the updated vector in `Ok`. On allocation failure, `Err` owns the original vector through `GrowFailure`. [Memory interface](../std/mem.zh)
-- **Sema.** `store_byte_unchecked(offset, byte)` consumes a `Res<OwnedPtr<u8>>` and returns the same owner. The offset is `usize` and the byte is `u8`. Its caller must provide a live, non-null allocation and an offset within its capacity. `DynVec` tests the initialized length against capacity before calling its private append helper on either path. [Zen implementation](../std/mem.z) · [Ownership check](../src/bootstrap/sema_ownership.cpp)
-- **IR and C.** The validated `store_byte` operation writes one byte, a memory effect, and yields the original address. C emits an indexed assignment. [IR validation](../src/bootstrap/ir_validate.cpp) · [C emitter](../src/bootstrap/emit_c.cpp)
-- **Verification.** `make check-host-buffer` checks pushes with and without spare capacity and verifies the bytes through a borrow. Inspect `zen_dyn_vec_push` in the compiled object for the byte store. [Runtime check](../tests/bootstrap/mem_client.z)
+- **Sema.** `store_byte_unchecked(offset, byte)` consumes a `Res<OwnedPtr<u8>>` and returns the same owner. The offset is `usize` and the byte is `u8`. Its caller must provide a live, non-null allocation and an offset within its capacity. `DynVec` tests the initialized length against capacity before calling its private append helper on either path. [Zen implementation](../std/mem.z) · [Ownership check](../src/stage0/sema_ownership.cpp)
+- **IR and C.** The validated `store_byte` operation writes one byte, a memory effect, and yields the original address. C emits an indexed assignment. [IR validation](../src/stage0/ir_validate.cpp) · [C emitter](../src/stage0/emit_c.cpp)
+- **Verification.** `make check-host-buffer` checks pushes with and without spare capacity and verifies the bytes through a borrow. Inspect `zen_dyn_vec_push` in the compiled object for the byte store. [Runtime check](../tests/compiler/mem_client.z)
 
 #### Bootstrap contract example — `DynVec.reserve()`
 
 - **Public behavior.** Grow capacity on request and preserve the initialized bytes and length. A request within capacity returns `Ok` with the original vector. On allocation failure, `Err` owns the original vector through `GrowFailure`. [Memory interface](../std/mem.zh)
-- **Sema.** The copy helper consumes the new block and borrows the old vector's initialized prefix for the call. Zen releases the old block after the copy returns. The raw operation `copy_from_unchecked(offset, source, begin, count)` requires live, disjoint ranges within both allocations. Growth uses a fresh block and copies the full initialized prefix at offset zero. Append checks the source range and reserves room before copying at the current length. [Growth and append](../std/mem.z) · [Ownership check](../src/bootstrap/sema_ownership.cpp)
-- **IR and C.** `copy_bytes` takes an owned destination, a destination offset, a read-only byte slice, a source offset, and a byte count. It writes exactly that count and yields the destination owner. C emits `memcpy` for a nonzero count and skips pointer arithmetic and memory access for zero. The release remains a separate operation. [IR validation](../src/bootstrap/ir_validate.cpp) · [C emitter](../src/bootstrap/emit_c.cpp)
-- **Verification.** `make check-host-buffer` checks that growth preserves the bytes, that a failed reserve preserves capacity, and that the resulting vector can be released. [Runtime check](../tests/bootstrap/mem_client.z)
+- **Sema.** The copy helper consumes the new block and borrows the old vector's initialized prefix for the call. Zen releases the old block after the copy returns. The raw operation `copy_from_unchecked(offset, source, begin, count)` requires live, disjoint ranges within both allocations. Growth uses a fresh block and copies the full initialized prefix at offset zero. Append checks the source range and reserves room before copying at the current length. [Growth and append](../std/mem.z) · [Ownership check](../src/stage0/sema_ownership.cpp)
+- **IR and C.** `copy_bytes` takes an owned destination, a destination offset, a read-only byte slice, a source offset, and a byte count. It writes exactly that count and yields the destination owner. C emits `memcpy` for a nonzero count and skips pointer arithmetic and memory access for zero. The release remains a separate operation. [IR validation](../src/stage0/ir_validate.cpp) · [C emitter](../src/stage0/emit_c.cpp)
+- **Verification.** `make check-host-buffer` checks that growth preserves the bytes, that a failed reserve preserves capacity, and that the resulting vector can be released. [Runtime check](../tests/compiler/mem_client.z)
 
 ## 1. `Ir`: what the backend receives
 
@@ -1936,7 +2021,7 @@ The assembly listings are worked examples. Backend acceptance requires running g
 | Direct calls in one source file | Emitted C for a forward-call endian wrapper and a nested-call fixture, then linked and ran both with GCC 14.2.0 on LinuxArm64 at `-O0` and `-O2` with `-fsanitize=undefined`. | Both passed all 65,536 input pairs. Contextual literals and zero-argument calls passed. Invalid calls produced source spans and preserved existing output. The earlier single-function examples produced identical IR and C. |
 | Boolean equality and value matches | Emitted C for a byte-selection fixture and a nested-match fixture, then linked and ran both with GCC 14.2.0 on LinuxArm64 at `-O0` and `-O2` with `-fsanitize=undefined`. | All 65,536 byte selections passed at both levels. Selected arms with invalid shifts aborted, and unselected arms with those shifts or calls returned the other arm's value. Ten invalid expressions reported source spans. The existing byte and function-call examples kept identical IR and C. |
 | Fixed byte vectors | Emitted C for a fixed byte-vector example and temporary fixtures. Linked and ran with GCC 14.2.0 on LinuxArm64 at `-O0` and `-O2` with `-fsanitize=undefined`. | Both levels passed direct and branch-selected loads, all 256 indexes into a 256-element vector, and five bounds traps. Twelve invalid source cases reported source spans. |
-| Borrowed byte slices | Built the C++ sources from `src/bootstrap/`. Emitted C for `dev/examples/zen_slice_bytes.z` and temporary fixtures, then ran it with GCC 14.2.0 on LinuxArm64 at `-O0` and `-O2` with `-fsanitize=undefined`. | Passing slices, returning slices borrowed from parameters, and bounds traps passed at both levels. Sema rejected local escapes through direct returns, aliases, calls, and matches. |
+| Borrowed byte slices | Built the C++ sources from `src/stage0/`. Emitted C for `dev/examples/zen_slice_bytes.z` and temporary fixtures, then ran it with GCC 14.2.0 on LinuxArm64 at `-O0` and `-O2` with `-fsanitize=undefined`. | Passing slices, returning slices borrowed from parameters, and bounds traps passed at both levels. Sema rejected local escapes through direct returns, aliases, calls, and matches. |
 | Handwritten C recipe probes | Compiled temporary `recipes.c` and `probe.c` with GCC 14.2.0 (`aarch64-linux-gnu`), using `-std=c11 -Wall -Wextra -Werror -pedantic -fno-fast-math -ffp-contract=off -fexcess-precision=standard -fno-lto` and linking with `-lm`. Ran the executable at `-O0` and `-O2`. | Both builds passed the U64 offset trap, signed I64 division and remainder cases, F32/F64 non-contraction, subnormal input and result cases, and floating-point environment setup and restoration. |
 
 The probes exercise candidate C recipes. Interpreter, generated-C, and native-backend equivalence remains pending under E.2.

@@ -1,8 +1,7 @@
 
 {RegistrySource, RegistryAscii, RegistryByte, RegistrySection, RegistrySinkTrait, RegistryWriter, registry_writer} = @pkg.local.registry_template
 
-write_slice: (out: usize, text: Slice<u8>) bool
-ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
+write_slice: (out: usize, text: Slice<u8>) bool = ffi(c.symbol("zen_host_file.h", "zen_host_write_slice"))
 
 RegistryFile* = { fd: usize }
 

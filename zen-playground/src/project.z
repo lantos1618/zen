@@ -1,18 +1,5 @@
-same = (data: Slice<u8>, text: Slice<u8>) bool {
-    data.len() != text.len() ? false
-    i :: usize = 0;
-    while(i < text.len(), {
-        data[i] != text[i] ? false
-        i = i + 1;
-    });
-    true
-}
-
-between = (c: u8, low: u8, high: u8) bool { !(c < low || high < c) }
-lower = (c: u8) u8 {
-    between(c, 'A', 'Z') ? c | 0x20
-    c
-}
+{AsciiTrait} = @pkg.std.ascii
+{equal} = @pkg.std.bytes
 
 valid_name = (name: Slice<u8>) bool {
     n = name.len();
@@ -20,23 +7,31 @@ valid_name = (name: Slice<u8>) bool {
     i :: usize = 0;
     while(i < n - 2, {
         c = name[i];
-        !(c == '_' || between(lower(c), 'a', 'z') || (i != 0 && between(c, '0', '9'))) ? false
+        !(c == '_' || c.is_ascii_letter() || (i != 0 && c.is_ascii_digit())) ? false
         i = i + 1;
     });
     true
 }
 
 // Every stored name ends in .z and has no other dot. Compare without folding the actual path.
-available = (names: Slice<u8>, name: Slice<u8>) bool {
-    !valid_name(name) ? false
+unused = (names: Slice<u8>, name: Slice<u8>) bool {
     prior :: usize = 0;
     while(prior < names.len(), {
         n :: usize = 0;
-        while(n < name.len() && prior + n < names.len() && lower(names[prior + n]) == lower(name[n]), { n = n + 1; });
+        while(n < name.len() && prior + n < names.len() &&
+            names[prior + n].to_ascii_lower() == name[n].to_ascii_lower(), { n = n + 1; });
         n == name.len() ? false
         while(prior < names.len() && names[prior] != '.', { prior = prior + 1; });
         !(prior + 1 < names.len()) || names[prior + 1] != 'z' ? false
         prior = prior + 2;
     });
     true
+}
+
+// Package metadata never comes from an editable module. Accept only the
+// canonical spelling of the build manifest, including on case-folding hosts.
+available = (names: Slice<u8>, name: Slice<u8>) bool {
+    !valid_name(name) ? false
+    !equal(name, Project.build) && !equal(name, Project.index) && !unused("build.zindex.zpackage.zpackages.z", name) ? false
+    unused(names, name)
 }

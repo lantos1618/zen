@@ -20,6 +20,12 @@ case $(uname -s) in
 esac
 case "$zen" in /*) ;; *) zen="$PWD/$zen" ;; esac
 [ -x "$zen" ] || { echo "Set ZEN to a native Zen compiler. Missing $zen" >&2; exit 1; }
+if [ -z "${WAT2WASM:-}" ] && ! command -v wat2wasm >/dev/null && [ -x "$root/build/tools/wat2wasm" ]; then
+    WAT2WASM="$root/build/tools/wat2wasm"
+fi
+WAT2WASM=$(command -v "${WAT2WASM:-wat2wasm}" || :)
+case "$WAT2WASM" in /*|'') ;; *) WAT2WASM="$PWD/$WAT2WASM" ;; esac
+export WAT2WASM ZEN_PLAY_WEB="$site/server/web-build"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/zen-play.XXXXXXXX")
 work=$(CDPATH= cd -- "$work" && pwd)
@@ -31,15 +37,65 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 cd "$work"
 export ZEN_STD="$root/std"
+export ZEN_BUILD_CACHE="$work/host"
+mkdir -m 700 "$ZEN_BUILD_CACHE"
 
 # The browser imports the actual output of the web backend.
 for module in project editor app worker; do
     "$zen" -O2 --emit=js --target-os=web --interfaces "$site/src" "$site/src/$module.z" -o "$module.js"
 done
-cp "$site/index.html" "$site/style.css" "$site/browser.js" "$site/runtime.js" .
-cp -R "$site/examples" .
+for module in ascii bytes stdout_web stdout; do
+    "$zen" -O2 --emit=js --target-os=web --interfaces "$root/std" "$root/std/$module.z" -o "$module.js"
+done
+cp "$site/index.html" "$site/style.css" "$site/browser.js" "$site/runtime.js" "$site/mailbox.js" .
+# Host scripts and file inputs live outside the public tree. Only the
+# directory produced by a project's build is visible to the artifact router.
+mkdir examples public public/examples public/previews
+for manifest in "$site"/examples/*/build.z; do
+    [ -f "$manifest" ] || continue
+    dir=${manifest%/*}
+    slug=${dir##*/}
+    case "$slug" in *[!a-z0-9-]*) echo "Invalid project name: $slug" >&2; exit 1 ;; esac
+    project=examples/$slug
+    mkdir "$project"
+    for file in "$dir"/*; do
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
+        cp "$file" "$project/"
+    done
+    (
+        cd "$project"
+        for required in main.z build.z; do
+            [ -s "$required" ] || { echo "$dir needs $required" >&2; exit 1; }
+            printf '%s\n' "$required"
+        done
+        if [ -f index.z ]; then printf '%s\n' index.z; fi
+        for file in *.z; do
+            case "$file" in build.z|index.z|main.z) continue ;; esac
+            [ "$slug/$file" != mini-pi/usage.z ] || continue
+            printf '%s\n' "$file"
+        done
+    ) > "$project/.modules"
+    built=$("$zen" build "$project" --target web_wasm32 -O1 -o "$work" --inspect "$work/.inspect")
+    set -- "$built"/targets/*
+    [ "$#" = 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || { echo "$manifest must produce one file collection" >&2; exit 1; }
+    [ ! -e "$1/project.json" ] || { echo "$manifest conflicts with the editor's project.json" >&2; exit 1; }
+    mv .inspect "$1/.inspect"
+    : >"$1/.inspect/web"
+    mv "$1" "public/$project"
+    printf '%s\n' "$slug" >> catalog
+done
+pi=examples/mini-pi
+if [ -f "$pi/build.z" ]; then
+    # Only the outer page can access credentials. Its policy and metering
+    # modules always come from the trusted snapshot, never an edited build.
+    for reserved in usage.js policy.js; do
+        [ ! -e "public/$pi/$reserved" ] || { echo "$pi/$reserved belongs to the playground host" >&2; exit 1; }
+    done
+    "$zen" -O2 --emit=js --target-os=web "$pi/usage.z" -o "public/$pi/usage.js"
+    "$zen" -O2 --emit=js --target-os=web "$pi/agent.z" -o "public/$pi/policy.js"
+fi
 
-built=$("$zen" build "$site/build.z" -o "$work" -- -O2 -pthread -- -pthread)
+built=$("$zen" build "$site/build.z" -o "$work" -- -O2 -pthread -- -pthread -lcurl)
 ZEN_PLAY_COMPILER="$zen" ZEN_PLAY_PORT="$port" "$built/targets/playground/playground" </dev/null &
 pid=$!
 wait "$pid"

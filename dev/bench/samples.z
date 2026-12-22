@@ -1,8 +1,8 @@
-{print_text, print_number} = @pkg.local.os
+{print_text, print_number} = @pkg.local.runner
 {Index, new_index} = @pkg.local.index
 {system_allocator} = @pkg.local.mem
 
-milliseconds = (ns: usize) () {
+milliseconds = (ns: usize) void {
     rounded = ns / 10000 + (ns % 10000 / 5000);
     print_number(rounded / 100, 0);
     print_text(".");

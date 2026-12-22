@@ -1,0 +1,636 @@
+{memcpy, strndup, access, readdir, closedir} = @pkg.local.posix
+{load_imports} = @pkg.local.catalog_driver
+{target} = @pkg.builtin
+{ImportScope} = @pkg.local.ast_target
+{BuildOptions, Optimization, TargetOs} = @pkg.local.build
+{valid_name} = @pkg.local.build_graph
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+{DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
+{native_stat, NativeStat} = @pkg.local.native_host
+{library_open, library_close, library_select, library_pending, library_includes, library_objects} = @pkg.local.native_library
+{CompileOutput} = @pkg.local.outputs
+{PackageBindings, package_bindings, release_package_bindings, bind_package_file, bind_package_exports,
+ resolve_package_imports, release_package_imports, take_package_dependencies, take_package_expansion} = @pkg.local.package_bindings
+{emit_package_outputs} = @pkg.local.package_cache
+{load_input, release_input} = @pkg.local.file_driver
+{HeaderPath, DriverSource, ModuleInput, init_source, read_source, release_source, snapshot_source, accept_snapshot, module_path, source_buffer_extend} = @pkg.local.package_host
+{message, package_error, package_detail, matches, system_error, stream, close_stream, path_start, finish_path, join_path,
+ output_file, module_input, source_file, package_file_text, package_file_rows, unknown_file} = @pkg.local.package_io
+{Span} = @pkg.local.syntax
+{interface_name} = @pkg.local.zen_host_file
+{directory_name} = @pkg.local.zen_host_git
+{raw_address, raw_alloc, raw_free, raw_slice, raw_string, load_byte, load_word, store_word} = @pkg.local.zen_host_memory
+{SourceImport, import_start, next_source_import} = @pkg.local.zen_host_parse
+{std_root} = @pkg.local.zen_host_std
+{host_errno} = @pkg.local.zen_host_tools
+
+open_dir: (path: usize) usize = ffi(c.symbol("zen_host_posix.h", "opendir"))
+errno_address: () usize = target.os ?
+    | .MacOS => ffi(c.symbol("__error"))
+    | _ => ffi(c.symbol("__errno_location"))
+clear: (address: usize, value: i32, size: usize) usize = ffi(c.symbol("zen_host_posix.h", "memset"))
+
+// A target handle survives recursive interface loading and the compiler's
+// callbacks for standard modules. File IDs are one-based and remain stable
+// when a nested compilation grows the table.
+Slot = {
+    | directory: usize = 0
+    | entry: usize = 1
+    | previous: usize = 2
+    | first_library: usize = 3
+    | last_library: usize = 4
+    | next_library: usize = 5
+    | binding: usize = 6
+    | roots: usize = 7
+    | edges: usize = 8
+    | end: usize = 9
+    | host: usize = 10
+    | files: usize = 11
+    | count: usize = 12
+    | capacity: usize = 13
+    | compiled: usize = 14
+    | inherited: usize = 15
+    | settings: usize = 16
+    | inputs: usize = 18
+}
+
+State = { | available: usize = 0 | loading: usize = 1 | ready: usize = 2 | width: usize = 56 }
+PackageFile = {
+    name: usize, path: usize, scope: usize, state: usize, binding: usize, generated: usize, object: usize,
+    standard = (self: PackageFile) bool { self.scope == ImportScope.standard.as_usize() },
+    remote = (self: PackageFile) bool { self.scope == ImportScope.remote.as_usize() },
+
+    with_outputs = (self: PackageFile, generated: usize, object: usize, state: usize) PackageFile {
+        PackageFile(name: self.name, path: self.path, scope: self.scope, state: state, binding: self.binding,
+                    generated: generated, object: object)
+    },
+}
+
+SourceSet = {
+    handle: usize,
+    get = (self: SourceSet, slot: usize) usize { load_word(self.handle, slot) },
+    set = (self: SourceSet, slot: usize, value: usize) void { store_word(self.handle, slot, value) },
+    count = (self: SourceSet) usize { self.get(Slot.count) },
+
+    file = (self: SourceSet, id: usize) PackageFile {
+        address = self.get(Slot.files);
+        size = self.count() * State.width;
+        index = id - 1;
+        item = record_at<PackageFile>(raw_slice(address, size), index);
+        item
+    },
+
+    save = (self: SourceSet, id: usize, file: PackageFile) void {
+        memcpy(self.get(Slot.files) + (id - 1) * State.width, raw_address(record_bytes<PackageFile>(file)), State.width);
+    },
+
+    grow = (self: SourceSet) bool {
+        self.count() < self.get(Slot.capacity) ? true
+        capacity :: usize = self.count() == 0 ? | true => 16 | false => self.count() * 2;
+        next = raw_alloc(capacity * State.width);
+        next == 0 ? false
+        previous = self.get(Slot.files);
+        previous != 0 && memcpy(next, previous, self.count() * State.width) == 0 ? { raw_free(next); false }
+        raw_free(previous);
+        self.set(Slot.files, next);
+        self.set(Slot.capacity, capacity);
+        true
+    },
+
+    register = (self: SourceSet, name: Slice<u8>, scope: usize, path: usize, binding: usize) bool {
+        i :: usize = 1;
+        while(scope != ImportScope.local.as_usize() && scope != ImportScope.standard.as_usize() && !(self.count() < i), {
+            previous = self.file(i);
+            previous.scope == scope && matches(name, raw_string(previous.name)) ?
+                package_detail(path, DiagnosticCode.DuplicatePackageModule(), name)
+            i = i + 1;
+        });
+        !self.grow() ? false
+        key = strndup(raw_address(name), name.len());
+        source = strndup(path, raw_string(path).len());
+        state = scope == ImportScope.declared.as_usize() ? | true => State.ready | false => State.available;
+        self.set(Slot.count, self.count() + 1);
+        self.save(self.count(), PackageFile(name: key, path: source, binding: binding, scope: scope, state: state, object: 0, generated: 0));
+        key != 0 && source != 0
+    },
+
+    release = (self: SourceSet) void {
+        i :: usize = 1;
+        while(!(self.count() < i), {
+            item = self.file(i);
+            raw_free(item.name); raw_free(item.path); raw_free(item.generated); raw_free(item.object);
+            i = i + 1;
+        });
+        raw_free(self.get(Slot.files));
+        raw_free(self.get(Slot.roots));
+        library_close(self.get(Slot.binding));
+        raw_free(self.handle)
+    },
+}
+
+close_sources = (sources: usize) void {
+    current ::= sources;
+    while(current != 0, {
+        set = SourceSet(handle: current);
+        current = set.get(Slot.previous);
+        set.release();
+    });
+}
+
+same_inode = (a: NativeStat, b: NativeStat) bool { a.ok && b.ok && a.device == b.device && a.inode == b.inode }
+
+scan_item = (set: SourceSet, name: Slice<u8>, path: usize, entry: NativeStat, recursive: bool) bool {
+    file = native_stat(-2, path);
+    !file.ok ? system_error(path)
+    file.directory ? !recursive || scan(set, path, entry, true)
+    (!file.regular || same_inode(file, entry) || name.len() < 3) ? true
+    end = name.len() - 2;
+    !Span(begin: end, end: name.len()).matches(name, ".z") || !valid_name(name, Span(begin: 0, end: end)) ||
+        set.register(raw_slice(raw_address(name), end), ImportScope.local.as_usize(), path, 0)
+}
+
+// readdir distinguishes the end of the listing from a failed read by errno.
+next_entry = (dir: usize) usize {
+    clear(errno_address(), 0, 4);
+    readdir(dir)
+}
+
+scan = (set: SourceSet, root: usize, entry: NativeStat, recursive: bool) bool {
+    !entry.ok ? false
+    dir = open_dir(root);
+    dir == 0 ? system_error(root)
+    ok ::= true;
+    item ::= next_entry(dir);
+    while(ok && item != 0, {
+        name = raw_string(directory_name(item));
+        skip = matches(name, ".") || matches(name, "..");
+        path :: usize = skip ? | true => 0 | false => join_path(root, name);
+        ok = skip || (path != 0 && scan_item(set, name, path, entry, recursive));
+        raw_free(path);
+        item = next_entry(dir);
+    });
+    complete = host_errno() == 0;
+    closedir(dir);
+    ok && complete
+}
+
+open_sources = (current: usize, directory: usize, entry: usize, local: usize, native: usize) bool {
+    n :: usize = 0;
+    while(native != 0 && load_word(native, n) != 0, { n = n + 1; });
+    address = raw_alloc((Slot.inputs + n + 1) * 8);
+    address == 0 ? false
+    set = SourceSet(handle: address);
+    set.set(Slot.directory, directory);
+    set.set(Slot.entry, entry);
+    set.set(Slot.previous, load_word(current, 0));
+    store_word(current, 0, address);
+    n != 0 && memcpy(address + Slot.inputs * 8, native, n * 8) == 0 ? false
+    local == 0 || load_byte(local) == 0 || scan(set, local, native_stat(-1, entry), true)
+}
+
+open_build_sources = (current: usize, directory: usize, entry: usize, root: usize, manifest: usize, host: usize) bool {
+    !open_sources(current, directory, entry, 0, 0) ? false
+    set = SourceSet(handle: load_word(current, 0));
+    set.set(Slot.host, host);
+    set.register("recipe", ImportScope.local.as_usize(), manifest, 0) &&
+        (root == 0 || scan(set, root, native_stat(-1, manifest), false))
+}
+
+open_native_library = (current: usize, args: usize, count: usize) bool {
+    !open_sources(current, load_word(args, 0), load_word(args, 1), 0, 0) ? false
+    lib = library_open(args, count);
+    store_word(load_word(current, 0), Slot.binding, lib);
+    lib != 0
+}
+
+// Keep consumer-first archive order. Only direct dependencies expose names.
+add_dependency = (sources: usize, original: usize, header: usize, direct: bool) bool {
+    set = SourceSet(handle: sources);
+    end ::= raw_string(original).len();
+    while(end != 0 && load_byte(original + end - 1) != '/', { end = end - 1; });
+    end == 0 ? false
+    dir = raw_slice(original, end - 1);
+    lib ::= set.get(Slot.previous);
+    while(lib != 0 && !matches(dir, raw_string(load_word(lib, Slot.directory))), { lib = load_word(lib, Slot.previous); });
+    lib == 0 ? false
+    tail = set.get(Slot.last_library);
+    slot = tail == 0 ? | true => sources + Slot.first_library * 8 | false => tail + Slot.next_library * 8;
+    store_word(slot, 0, lib);
+    set.set(Slot.last_library, lib);
+    store_word(lib, Slot.next_library, 0);
+    !direct ? true
+    name = interface_name(raw_string(header));
+    set.register(raw_slice(header + name.begin, name.end - name.begin), ImportScope.declared.as_usize(), header,
+                 load_word(lib, Slot.binding))
+}
+
+add_package = (sources: usize, name: usize, source: usize) bool {
+    SourceSet(handle: sources).register(raw_string(name), ImportScope.remote.as_usize(), source, 0)
+}
+
+add_resolved_packages = (sources: usize, paths: Slice<u8>, edges: Slice<u8>, roots: usize) bool {
+    set = SourceSet(handle: sources);
+    n :: usize = 0;
+    while(load_byte(load_word(roots, n)) != 0, { n = n + 1; });
+    names = raw_alloc((n + 1) * 8);
+    names == 0 ? false
+    set.set(Slot.roots, names);
+    memcpy(names, roots, n * 8);
+    set.set(Slot.edges, raw_address(edges));
+    set.set(Slot.end, raw_address(edges) + edges.len());
+    i ::= raw_address(paths);
+    while(i < raw_address(paths) + paths.len(), {
+        path = i + raw_string(i).len() + 1;
+        !add_package(sources, i, path) ? false
+        i = path + raw_string(path).len() + 1;
+    });
+    true
+}
+
+visible = (set: SourceSet, owner: usize, name: Slice<u8>) bool {
+    roots = set.get(Slot.roots);
+    roots == 0 ? true
+    (owner == 0 || !set.file(owner).remote()) ? {
+        i :: usize = 0;
+        while(load_word(roots, i) != 0, {
+            matches(name, raw_string(load_word(roots, i))) ? true
+            i = i + 1;
+        });
+        false
+    }
+    from = raw_string(set.file(owner).name);
+    i ::= set.get(Slot.edges);
+    while(i < set.get(Slot.end), {
+        parent = raw_string(i);
+        child = raw_string(i + parent.len() + 1);
+        matches(from, parent) && matches(name, child) ? true
+        i = i + parent.len() + child.len() + 2;
+    });
+    false
+}
+
+package_source = (sources: usize, requester: usize, name: Slice<u8>) usize {
+    set = SourceSet(handle: sources);
+    selected :: usize = 0;
+    owner :: usize = 0;
+    i :: usize = 1;
+    while(!(set.count() < i), {
+        file = set.file(i);
+        owner = file.remote() && matches(raw_string(file.path), raw_string(requester)) ? | true => i | false => owner;
+        selected = file.remote() && matches(name, raw_string(file.name)) ? | true => file.path | false => selected;
+        i = i + 1;
+    });
+    selected != 0 && visible(set, owner, name) ? selected
+    0
+}
+
+next_library_object = (sources: usize) usize {
+    lib ::= load_word(sources, Slot.first_library);
+    while(lib != 0, {
+        object = library_pending(load_word(lib, Slot.binding));
+        object != 0 ? object
+        lib = load_word(lib, Slot.next_library);
+    });
+    0
+}
+
+offset = (out: usize, count: usize) usize { out == 0 ? 0
+    out + count * 8 }
+
+package_includes = (sources: usize, out: usize) usize {
+    set = SourceSet(handle: sources);
+    n :: usize = 0;
+    i :: usize = 1;
+    while(!(set.count() < i), {
+        n = n + library_includes(set.file(i).binding, offset(out, n));
+        i = i + 1;
+    });
+    n
+}
+
+has_math = (sources: usize) bool {
+    set = SourceSet(handle: sources);
+    i :: usize = 1;
+    while(!(set.count() < i), {
+        file = set.file(i);
+        file.standard() && matches(raw_string(file.name), "math") ? true
+        i = i + 1;
+    });
+    false
+}
+
+package_libraries = (sources: usize, out: usize) usize {
+    lib ::= load_word(sources, Slot.first_library);
+    n :: usize = 0;
+    while(lib != 0, {
+        n = n + library_objects(load_word(lib, Slot.binding), offset(out, n));
+        lib = load_word(lib, Slot.next_library);
+    });
+    linux = target.os ? | .Linux => true | _ => false;
+    (!linux || !has_math(sources)) ? n
+    out == 0 ? n + 1
+    store_word(out, n, raw_address("-lm\0"));
+    n + 1
+}
+
+next_package_object = (sources: usize, object: MutPtr<PackageObject>) bool {
+    set = SourceSet(handle: sources);
+    while(set.get(Slot.compiled) < set.count(), {
+        id = set.get(Slot.compiled) + 1;
+        set.set(Slot.compiled, id);
+        file = set.file(id);
+        file.generated != 0 ? {
+            object.replace(PackageObject(source: file.generated, object: file.object, standard: file.standard()));
+            true
+        }
+    });
+    false
+}
+
+package_objects = (sources: usize, out: usize) usize {
+    sources == 0 ? 0
+    set = SourceSet(handle: sources);
+    n :: usize = 0;
+    i :: usize = 1;
+    while(!(set.count() < i), {
+        object = set.file(i).object;
+        append_object(out, n, object);
+        n = n + (object != 0).as_usize();
+        i = i + 1;
+    });
+    n
+}
+
+append_object = (out: usize, index: usize, value: usize) void {
+    (out == 0 || value == 0) ? void
+    store_word(out, index, value)
+}
+
+Settings = { output: CompileOutput, os: TargetOs, level: Optimization, debug: u32 }
+settings = (set: SourceSet) Settings { record_at<Settings>(raw_slice(set.handle + Slot.settings * 8, 16), 0) }
+build_options = (cfg: Settings) BuildOptions {
+    BuildOptions(optimization: cfg.level, target_os: cfg.os, debug: cfg.debug == 1)
+}
+
+Indexed = { done: bool }
+FileIndex = { bindings:: PackageBindings, exports:: Indexed }
+Edge = { id: usize, first: usize }
+
+index_files = (set: SourceSet, index: MutPtr<FileIndex>) bool {
+    id :: usize = 1;
+    while(!(set.count() < id), {
+        file = set.file(id);
+        !file.standard() && !bind_package_file(index.bindings, id, file.scope, raw_string(file.name)) ? false
+        id = id + 1;
+    });
+    true
+}
+
+exports_file = (path: usize) usize {
+    header = finish_path(compiler_text_buffer(system_allocator()).append_text(raw_string(path)).append_text("h"));
+    header == 0 ? 0
+    file = stream(header, "rb\0");
+    missing = file == 0 && host_errno() == 2;
+    raw_free(header);
+    missing ? stream(path, "rb\0")
+    file
+}
+
+bind_exports = (index: MutPtr<FileIndex>, id: usize, path: usize) bool {
+    input = exports_file(path);
+    input == 0 ? system_error(path)
+    src ::= source_file(unknown_file());
+    loaded = init_source(src) && read_source(input, src.buffer);
+    close_stream(input);
+    !loaded ? { release_source(src); false }
+    snapshot = snapshot_source(src);
+    // Broken, unreferenced files are not export providers.
+    ok = snapshot.status == 2 || (accept_snapshot(src, path, snapshot) && bind_package_exports(index.bindings,
+                                id, package_file_text(src), package_file_rows(src), import_start()));
+    release_source(src);
+    ok
+}
+
+index_exports = (set: SourceSet, index: MutPtr<FileIndex>) bool {
+    id :: usize = 1;
+    while(!(set.count() < id), {
+        file = set.file(id);
+        file.scope == ImportScope.local.as_usize() && !bind_exports(index, id, file.path) ? false
+        id = id + 1;
+    });
+    index.exports.replace(Indexed(done: true));
+    true
+}
+
+advance_import = (set: SourceSet, index: MutPtr<FileIndex>, external: bool, remote: bool, path: usize,
+                  request: SourceImport) usize {
+    external && request.scope != ImportScope.standard.as_usize() &&
+        !(remote && set.get(Slot.roots) != 0 && request.scope == ImportScope.remote.as_usize()) ? {
+            package_error(path, diagnostic_message(DiagnosticCode.ExternalPackageNotStandalone())); 0
+        }
+    request.scope == ImportScope.root.as_usize() && !index_exports(set, index) ? 0
+    request.next
+}
+
+check_scope = (set: SourceSet, index: MutPtr<FileIndex>, owner: usize, text: Slice<u8>, rows: Slice<u8>,
+               path: usize, os: TargetOs) bool {
+    remote = owner != 0 && set.file(owner).remote();
+    external = remote || (owner != 0 && set.file(owner).standard());
+    at ::= import_start();
+    while(at != 0 && at < rows.len() && (external || !index.exports.done), {
+        request = next_source_import(text, rows, at, os);
+        at = request ? | .Some(item) => advance_import(set, index, external, remote, path, item) | .None => rows.len();
+    });
+    at != 0
+}
+
+bad_binding = (path: usize, begin: usize, end: usize, name: Slice<u8>) bool {
+    out = compiler_text_buffer(system_allocator()).append_text(raw_string(path)).append_number(":", begin)
+        .append_number("-", end).colon_space().append_text(diagnostic_message(DiagnosticCode.InvalidPackageBinding()))
+        .append_text(" '").append_text(name).append_text("'\n").into_bytes();
+    message(out.slice());
+    out.release();
+    false
+}
+
+follow = (set: SourceSet, index: MutPtr<FileIndex>, owner: usize, text: Slice<u8>, rows: Slice<u8>,
+          path: usize, dependencies: Slice<u8>, build: BuildOptions) bool {
+    dependencies.len() % 16 != 0 ? false
+    i :: usize = 0;
+    while(i < dependencies.len() / 16, {
+        dep = record_at<Edge>(dependencies, i);
+        (dep.id == 0 || set.count() < dep.id) ? false
+        file = set.file(dep.id);
+        file.remote() && !visible(set, owner, raw_string(file.name)) ?
+            bad_binding(path, dep.first, dep.first, raw_string(file.name))
+        ok = file.binding == 0 ? | true => require_module(set, index, dep.id)
+                                 | false => library_select(file.binding, dep.first, text, rows, build);
+        !ok ? false
+        i = i + 1;
+    });
+    true
+}
+
+expand = (src: MutPtr<DriverSource>, path: usize, expanded: Slice<u8>) bool {
+    expanded.len() == 0 ? true
+    replacement ::= source_file(src.identity);
+    (!init_source(replacement) || !source_buffer_extend(replacement.buffer, expanded)) ?
+        { release_source(replacement); false }
+    snapshot = snapshot_source(replacement);
+    !accept_snapshot(replacement, path, snapshot) ? { release_source(replacement); false }
+    release_source(src.replace(replacement));
+    true
+}
+
+bind_source = (set: SourceSet, index: MutPtr<FileIndex>, owner: usize, src: MutPtr<DriverSource>, path: usize,
+               build: BuildOptions) bool {
+    src.length == 0 ? true
+    text = raw_slice(src.buffer.bytes, src.buffer.length);
+    rows = raw_slice(src.snapshot, src.length);
+    !check_scope(set, index, owner, text, rows, path, build.target_os) ? false
+    imports ::= resolve_package_imports(index.bindings, owner, text, rows, import_start(), build.target_os);
+    error = imports.error;
+    dependencies = take_package_dependencies(imports);
+    expanded = take_package_expansion(imports);
+    release_package_imports(imports);
+    ok = error.end == 0 ?
+        | true => follow(set, index, owner, text, rows, path, dependencies.slice(), build) && expand(src, path, expanded.slice())
+        | false => bad_binding(path, error.begin, error.end, raw_slice(raw_address(text) + error.begin, error.end - error.begin));
+    dependencies.release();
+    expanded.release();
+    ok
+}
+
+emit_module = (set: SourceSet, index: MutPtr<FileIndex>, id: usize, request: CompilerOptions, header: usize) bool {
+    options ::= CompilerOptions(output: request.output, build: request.build, extract_header: request.extract_header,
+        web_executable: false, bindings: 0, inspect: 0, package: set.handle, preamble: request.preamble,
+        destination: request.destination, input: request.input, header: request.header, directory: request.directory,
+        source_root: 0, cache: set.get(Slot.host));
+    input ::= module_input();
+    name :: usize = id == 0 ? | true => 0 | false => set.file(id).name;
+    ok = load_input(options, input, request.input, 0) &&
+        bind_source(set, index, id, input.source, options.input, options.build) &&
+        bind_source(set, index, id, input.header, options.header.address, options.build) &&
+        load_imports(options, input, 0) && emit_package_outputs(set.get(Slot.host), name, options, input, header);
+    release_input(input);
+    ok
+}
+
+module_file = (set: SourceSet, id: usize, object: bool) usize {
+    finish_path(path_start(set.get(Slot.directory)).append_number(".module-", id).append_choice(object, ".o", ".c"))
+}
+
+is_native = (mode: CompileOutput) bool { mode ? | .MacObject => true | _ => false }
+require_module = (set: SourceSet, index: MutPtr<FileIndex>, id: usize) bool {
+    file = set.file(id);
+    file.state == State.ready ? true
+    file.state == State.loading ? package_error(file.path, diagnostic_message(DiagnosticCode.PackageDependencyCycle()))
+    cfg = settings(set);
+    mode = cfg.output;
+    native = is_native(mode);
+    generated = module_file(set, id, native);
+    object = module_file(set, id, true);
+    set.save(id, file.with_outputs(generated, object, State.loading));
+    (generated == 0 || object == 0) ? false
+    dir = set.get(Slot.directory);
+    header :: usize = file.standard() ? | true => 0 | false => module_path(dir, raw_string(file.name));
+    options = CompilerOptions(output: cfg.output, build: build_options(cfg), extract_header: false, web_executable: false,
+        bindings: 0, inspect: 0, package: set.handle, preamble: "", destination: output_file(generated),
+        input: file.path, header: HeaderPath(address: 0), directory: dir, source_root: 0, cache: set.get(Slot.host));
+    ok = (file.standard() || header != 0) && emit_module(set, index, id, options, header);
+    raw_free(header);
+    !ok ? false
+    // Recursive imports may have grown and relocated the file table.
+    set.save(id, file.with_outputs(generated, object, State.ready));
+    true
+}
+
+supplied = (set: SourceSet, path: usize) bool {
+    id :: usize = 1;
+    while(!(set.count() < id), {
+        file = set.file(id);
+        file.standard() && matches(raw_string(file.path), raw_string(path)) ? true
+        id = id + 1;
+    });
+    info = native_stat(-1, path);
+    !info.ok ? false
+    item ::= set.handle;
+    while(item != 0, {
+        same_inode(info, native_stat(-1, load_word(item, Slot.entry))) ? true
+        slot ::= Slot.inputs;
+        while(load_word(item, slot) != 0, {
+            same_inode(info, native_stat(-1, load_word(item, slot))) ? true
+            slot = slot + 1;
+        });
+        item = item == set.handle ? | true => set.get(Slot.first_library) | false => load_word(item, Slot.next_library);
+    });
+    false
+}
+
+add_object = (set: SourceSet, item: PackageFile) bool {
+    !set.register(raw_string(item.name), ImportScope.standard.as_usize(), item.path, 0) ? false
+    object = strndup(item.object, raw_string(item.object).len());
+    set.save(set.count(), set.file(set.count()).with_outputs(0, object, State.ready));
+    object != 0
+}
+
+inherit_objects = (set: SourceSet) bool {
+    set.get(Slot.inherited) != 0 ? true
+    set.set(Slot.inherited, 1);
+    lib ::= set.get(Slot.first_library);
+    while(lib != 0, {
+        provider = SourceSet(handle: lib);
+        id :: usize = 1;
+        while(!(provider.count() < id), {
+            item = provider.file(id);
+            item.standard() && !supplied(set, item.path) && !add_object(set, item) ? false
+            id = id + 1;
+        });
+        lib = provider.get(Slot.next_library);
+    });
+    true
+}
+
+compile_package_module = (sources: usize, options: CompilerOptions) bool {
+    set = SourceSet(handle: sources);
+    debug: u32 = options.build.debug ? | true => 1 | false => 0;
+    cfg = Settings(output: options.output, os: options.build.target_os, level: options.build.optimization, debug: debug);
+    memcpy(sources + Slot.settings * 8, raw_address(record_bytes<Settings>(cfg)), 16);
+    !inherit_objects(set) ? false
+    index ::= FileIndex(bindings: package_bindings(), exports: Indexed(done: false));
+    ok = index_files(set, index) && emit_module(set, index, 0, options, 0);
+    release_package_bindings(index.bindings);
+    ok
+}
+
+standard_source = (set: SourceSet, name: Slice<u8>, path: usize, native: bool) bool {
+    access(path, 0) != 0 ? host_errno() == 2
+    supplied(set, path) ? true
+    !set.register(name, ImportScope.standard.as_usize(), path, 0) ? false
+    id = set.count();
+    native ? {
+        generated = strndup(path, raw_string(path).len());
+        object = module_file(set, id, true);
+        set.save(id, set.file(id).with_outputs(generated, object, State.ready));
+        generated != 0 && object != 0
+    }
+    // Standard modules can only import other standard modules, never local bindings.
+    index ::= FileIndex(bindings: package_bindings(), exports: Indexed(done: true));
+    ok = require_module(set, index, id);
+    release_package_bindings(index.bindings);
+    ok
+}
+
+add_standard = (set: SourceSet, name: Slice<u8>, suffix: Slice<u8>, native: bool) bool {
+    path = finish_path(path_start(std_root()).append_if("native/", native).append_text(name).append_text(suffix));
+    path == 0 ? false
+    ok = standard_source(set, name, path, native);
+    raw_free(path);
+    ok
+}
+
+require_standard = (sources: usize, name: Slice<u8>) bool {
+    set = SourceSet(handle: sources);
+    add_standard(set, name, ".z", false) && add_standard(set, name, ".c", true) && add_standard(set, name, ".S", true)
+}

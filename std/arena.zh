@@ -20,10 +20,10 @@ Arena.impl(ArenaTrait, {
 
 Arena.impl(ReleasableTrait, {
     // Invalidate all allocator copies. Existing blocks stay valid until released.
-    release*: (self: Arena) ()
+    release*: (self: Arena) void
 })
 
 ArenaAllocator.impl(AllocatorTrait, {
     allocate*: (self: MutPtr<ArenaAllocator>, layout: Layout) Res<Allocation>,
-    free*: (self: MutPtr<ArenaAllocator>, allocation: Allocation) ()
+    free*: (self: MutPtr<ArenaAllocator>, allocation: Allocation) void
 })

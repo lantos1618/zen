@@ -1,0 +1,557 @@
+{fileno} = @pkg.local.posix
+{no_cache} = @pkg.local.package_cache
+{ObjectSlot, object_stats, cached_snapshot, object_slot, release_slot, load_object, save_object} = @pkg.local.object_cache
+{load_imports} = @pkg.local.catalog_driver
+{Artifact} = @pkg.local.artifact
+{valid_module_inputs, imported_text_length} = @pkg.local.ast_module
+{JobFlags, BatchJob, JobStatus, JobError, JobIssue, open_batch_cache, close_batch_cache, cli_phase, batch_new, batch_free,
+ batch_read, batch_write, batch_set_cache, batch_cache, batch_prefetch,
+ batch_store_object, batch_take_object, batch_store_tree, batch_take_tree,
+ batch_adopt, batch_parallel, batch_next, batch_imports} = @pkg.local.batch_host
+{PreparedModule, RegistryFiles, prepare_module, release_prepared, render_prepared, render_header, render_registry,
+ take_registry_types, take_registry_dispatch} = @pkg.local.compiler
+{CompileError} = @pkg.local.diagnostic
+{stage_mac} = @pkg.local.mac_link_driver
+{system_allocator} = @pkg.local.mem
+{finish_host_jobs} = @pkg.local.native_driver
+{native_stat, ObjectCache} = @pkg.local.native_host
+{OutputFile, FileIdentity, prepare_output, publish_output, discard_output, open_output, close_output} = @pkg.local.output_file
+{load_input, release_input, compile_one, report_issue, write_artifact} = @pkg.local.file_driver
+{ModuleInput, DriverSource, Snapshot, init_source, read_source, release_source, snapshot_source, accept_snapshot, module_path} = @pkg.local.package_host
+{message, matches, stream, close_stream, descriptor, source_file, unknown_file, module_input, output_file,
+ package_file_text, package_file_rows} = @pkg.local.package_io
+{raw_free, raw_string, raw_slice, load_word} = @pkg.local.zen_host_memory
+{interface_name, source_stem} = @pkg.local.zen_host_file
+
+Batch = {
+    | module: i32 = 0 | deferred: i32 = 1 | standalone: i32 = 2 | generated: i32 = 3
+    | copied: u32 = 1
+    | registry_header = "zen-compiler: the generated registry requires its authored interface\n"
+    | missing_registry = "zen-compiler: include the generated registry as a batch input\n"
+    | allocation = "zen-compiler: could not allocate module batch\n"
+    | queue = "zen-compiler: could not allocate batch queue\n"
+}
+
+failure = (prefix: Slice<u8>, path: usize, suffix: Slice<u8>) bool {
+    message(prefix);
+    message(raw_string(path));
+    message(suffix)
+}
+
+source_view = (file: DriverSource, length: usize, identity: FileIdentity, borrowed: bool) DriverSource {
+    DriverSource(alignment: file.alignment, buffer: file.buffer, snapshot: file.snapshot, length: length,
+               identity: identity, borrowed: borrowed, interfaces: file.interfaces)
+}
+
+options_for = (base: CompilerOptions, path: usize, destination: usize, cache: usize) CompilerOptions {
+    CompilerOptions(output: base.output, build: base.build, extract_header: base.extract_header,
+        web_executable: base.web_executable, bindings: base.bindings, inspect: base.inspect,
+        package: base.package, preamble: base.preamble, destination: output_file(destination), input: path,
+        header: base.header, directory: base.directory, source_root: base.source_root, cache: cache)
+}
+
+job_for = (options: CompilerOptions, flags: JobFlags, header: usize, path: usize, work: usize) BatchJob {
+    BatchJob(options: options, input: module_input(), header: output_file(header), projected: source_file(unknown_file()),
+        path: path, flags: flags, status: JobStatus(work: work, ok: false, reused: false),
+        snapshot: Snapshot(status: 0, bytes: 0, begin: 0, end: 0), error: JobError(issue: JobIssue.None()))
+}
+
+save_error = (job: MutPtr<BatchJob>, error: CompileError) bool {
+    job.error.replace(JobError(issue: JobIssue.Compile(error)));
+    false
+}
+
+report = (job: MutPtr<BatchJob>) bool {
+    report_issue(job.options, job.input.catalog, job.error.issue)
+}
+
+stage = (output: MutPtr<OutputFile>, artifact: Artifact, error: MutPtr<JobError>) bool {
+    fd = open_output(output);
+    fd < 0 ? { artifact.release(); false }
+    issue = write_artifact(descriptor(fd), output.path, artifact);
+    closed = close_output(output, fd);
+    error.replace(JobError(issue: issue));
+    issue ? | .None => closed | _ => false
+}
+
+stage_job = (job: MutPtr<BatchJob>, artifact: Artifact, header: bool) bool {
+    error ::= job.error;
+    ok = header ?
+        | true => stage(job.header, artifact, error)
+        | false => stage(job.options.destination, artifact, error);
+    job.error.replace(error);
+    ok
+}
+
+parse_artifact = (source: MutPtr<DriverSource>, path: usize, artifact: Artifact) bool {
+    !init_source(source) ? {
+        artifact.release();
+        failure("zen-compiler: could not allocate snapshot for ", path, "\n")
+    }
+    batch_adopt(source, artifact);
+    snapshot_copy = source_view_copy(source);
+    accept_snapshot(source, path, snapshot_source(snapshot_copy))
+}
+
+source_view_copy = (file: MutPtr<DriverSource>) DriverSource {
+    DriverSource(alignment: file.alignment, buffer: file.buffer, snapshot: file.snapshot, length: file.length,
+        identity: file.identity, borrowed: file.borrowed, interfaces: file.interfaces)
+}
+
+// Speculative parsing is optional. A failure is diagnosed only if the
+// ordinary loader actually requests this interface.
+prefetch = (job: MutPtr<BatchJob>) bool {
+    file = stream(job.header.temporary_path, "rb\0");
+    file == 0 ? true
+    info = native_stat(fileno(file), 0);
+    source ::= source_file(FileIdentity(device: info.device, inode: info.inode, known: info.regular, memory: 0));
+    loaded = source.identity.known && init_source(source) && read_source(file, source.buffer);
+    close_stream(file);
+    !loaded ? { release_source(source); true }
+    snapshot = snapshot_source(source);
+    snapshot.status != Batch.copied ? { release_source(source); true }
+    job.projected.replace(source_view(source, snapshot.bytes, source.identity, false));
+    true
+}
+
+prepare = (job: MutPtr<BatchJob>) Res<PreparedModule> {
+    source = job.input.source;
+    header = job.input.header;
+    !valid_module_inputs(package_file_rows(source), package_file_rows(header), "") ? {
+        failure("", job.options.input, ": invalid module input\n");
+        Res.None()
+    }
+    Res.Some(prepare_module(system_allocator(), job.options.build.target_os, package_file_text(source),
+        package_file_rows(source), package_file_text(header), package_file_rows(header), "", ""))
+}
+
+// Workers load independent snapshots. Authored headers borrow from the
+// input, while generated ones own the bytes returned by the compiler.
+memory_input = (job: MutPtr<BatchJob>) bool {
+    cache = job.options.cache;
+    mode = job.flags.generated ? | true => Batch.generated | false => Batch.deferred;
+    path = job.options.input;
+    batch_set_cache(job.options, 0);
+    loaded = load_job(job, path, mode);
+    batch_set_cache(job.options, cache);
+    !loaded ? false
+    job.options.header.address == 0 ? !job.flags.generated || message(Batch.registry_header)
+    header = job.input.header;
+    job.projected.replace(source_view(header, header.length, header.identity, true));
+    true
+}
+
+save_header = (job: MutPtr<BatchJob>, header: Artifact) bool {
+    !job.flags.memory ? stage_job(job, header, true) && (!job.flags.prefetch || prefetch(job))
+    !parse_artifact(job.projected, job.path, header) ? false
+    file = job.input.header;
+    job.input.header.replace(source_view(file, file.length, job.projected.identity, file.borrowed));
+    true
+}
+
+project_tree = (job: MutPtr<BatchJob>, batch: usize, index: usize, tree: PreparedModule) bool {
+    result = render_header(system_allocator(), tree, package_file_text(job.input.source), package_file_text(job.input.header));
+    batch_store_tree(batch, index, tree);
+    result ?
+        | .Ok(header) => save_header(job, header)
+        | .Err(error) => save_error(job, error)
+}
+
+project = (job: MutPtr<BatchJob>, batch: usize, index: usize) bool {
+    job.flags.memory && !memory_input(job) ? false
+    job.flags.generated ? true
+    snapshot = cached_snapshot(job.flags.cache, job.options.input, job.input.source);
+    job.snapshot.replace(snapshot);
+    snapshot.status != Batch.copied ? false
+    source = job.input.source;
+    job.input.source.replace(source_view(source, snapshot.bytes, source.identity, source.borrowed));
+    (job.flags.memory && job.options.header.address != 0) || (!job.flags.memory && job.header.path == 0) ? true
+    prepare(job) ? .Some(tree) => project_tree(job, batch, index, tree)
+    false
+}
+
+save_module = (job: MutPtr<BatchJob>, batch: usize, index: usize, output: Artifact) bool {
+    job.flags.native ? { batch_store_object(batch, index, output); true }
+    stage_job(job, output, false)
+}
+
+emit_tree = (job: MutPtr<BatchJob>, batch: usize, index: usize, tree: PreparedModule, slot: ObjectSlot) bool {
+    options = job.options;
+    catalog = job.input.catalog;
+    result = render_prepared(system_allocator(), options.output, options.build, options.extract_header,
+        raw_string(options.input), tree, package_file_text(job.input.source), package_file_text(job.input.header),
+        batch_imports(options.cache, catalog));
+    release_prepared(tree);
+    result ?
+        | .Ok(output) => save_module(job, batch, index, save_object(slot, output))
+        | .Err(error) => save_error(job, error)
+}
+
+emit_module = (job: MutPtr<BatchJob>, batch: usize, index: usize) bool {
+    slot = object_slot(job.flags.cache, job.options, job.input);
+    ok = compile_or_reuse(job, batch, index, slot);
+    release_slot(slot);
+    ok
+}
+
+compile_or_reuse = (job: MutPtr<BatchJob>, batch: usize, index: usize, slot: ObjectSlot) bool {
+    load_object(slot) ? .Some(object) => {
+        free_tree(batch, index);
+        job.status.replace(JobStatus(work: job.status.work, ok: true, reused: true));
+        save_module(job, batch, index, object)
+    }
+    batch_take_tree(batch, index) ? .Some(tree) => emit_tree(job, batch, index, tree, slot)
+    prepare(job) ? .Some(tree) => emit_tree(job, batch, index, tree, slot)
+    false
+}
+
+// Once emission succeeds no diagnostic can refer back to this input.
+// Replace the released view so every cleanup path can drain all slots.
+release_emitted = (job: MutPtr<BatchJob>) bool {
+    // An authored header is a borrowed view of input.header. Drop that
+    // view before freeing its owner.
+    clear_borrow(job.projected);
+    release_input(job.input.replace(module_input()));
+    true
+}
+
+clear_borrow = (source: MutPtr<DriverSource>) void {
+    !source.borrowed ? void
+    source.replace(source_file(unknown_file()));
+}
+
+batch_worker = (queue: usize, batch: usize, emit: bool) void {
+    next ::= batch_next(queue);
+    while(next != 0, {
+        index = next - 1;
+        job ::= batch_read(batch, index);
+        ok = emit ? | true => emit_module(job, batch, index) | false => project(job, batch, index);
+        emit && ok && release_emitted(job);
+        job.status.replace(JobStatus(work: job.status.work, ok: ok, reused: job.status.reused));
+        batch_write(batch, index, job);
+        next = batch_next(queue);
+    });
+}
+
+diagnose = (job: MutPtr<BatchJob>) bool {
+    !job.flags.generated && job.input.source.snapshot != 0 && job.snapshot.status != Batch.copied &&
+        accept_snapshot(job.input.source, job.options.input, job.snapshot);
+    report(job);
+    false
+}
+
+run_pass = (batch: usize, count: usize, workers: usize, emit: bool) bool {
+    (workers == 0 || 64 < workers) ? false
+    !batch_parallel(batch, count, workers, emit) ? message(Batch.queue)
+    reused :: usize = 0;
+    i :: usize = 0;
+    while(i < count, {
+        job ::= batch_read(batch, i);
+        !job.status.ok ? diagnose(job)
+        reused = reused + job.status.reused.as_usize();
+        i = i + 1;
+    });
+    emit ? { object_stats(count - reused, reused); true }
+    true
+}
+
+load_job = (job: MutPtr<BatchJob>, path: usize, mode: i32) bool {
+    input ::= job.input;
+    ok = load_input(job.options, input, path, mode);
+    job.input.replace(input);
+    ok
+}
+
+catalog = (job: MutPtr<BatchJob>) bool {
+    input ::= job.input;
+    ok = load_imports(job.options, input, 0);
+    job.input.replace(input);
+    ok
+}
+
+// A generated module needs both registry files before it can discover imports.
+registry_artifacts = (job: MutPtr<BatchJob>, batch: usize, generated: usize, files: RegistryFiles) bool {
+    remaining ::= files;
+    types = take_registry_types(remaining);
+    dispatch = take_registry_dispatch(remaining);
+    ok = job.flags.memory ?
+        | true => parse_artifact(job.projected, job.path, types)
+        | false => stage_job(job, types, true);
+    !ok ? { dispatch.release(); false }
+    !job.flags.memory ? stage_job(job, dispatch, false)
+    target ::= batch_read(batch, generated);
+    path = target.options.input;
+    done = parse_artifact(target.input.source, path, dispatch);
+    batch_write(batch, generated, target);
+    done
+}
+
+stage_registry = (job: MutPtr<BatchJob>, batch: usize, generated: usize) bool {
+    path = job.options.input;
+    (!load_job(job, path, Batch.standalone) || !catalog(job)) ? false
+    source = job.input.source;
+    render_registry(job.options.build.target_os, package_file_text(source), package_file_rows(source),
+        batch_imports(job.options.cache, job.input.catalog)) ?
+        | .Ok(files) => registry_artifacts(job, batch, generated, files)
+        | .Err(error) => save_error(job, error)
+}
+
+interface_path = (path: usize, directory: usize, header: bool) usize {
+    text = raw_string(path);
+    header ? {
+        name = interface_name(text);
+        name.begin == name.end ? 0
+        module_path(directory, raw_slice(path + name.begin, name.end - name.begin))
+    }
+    start ::= text.len();
+    while(start != 0 && text[start - 1] != '/', { start = start - 1; });
+    name = raw_string(path + start);
+    stem = source_stem(name);
+    (stem == 0 || stem == name.len()) ? 0
+    module_path(directory, raw_slice(path + start, stem))
+}
+
+bind = (batch: usize, index: usize, path: usize, directory: usize, header: bool) usize {
+    module = interface_path(path, directory, header);
+    module == 0 ? { failure("zen-compiler: expected a module name in ", path, "\n"); 0 }
+    i :: usize = 0;
+    while(i < index, {
+        previous = batch_read(batch, i);
+        matches(raw_string(previous.path), raw_string(module)) ? {
+            failure("zen-compiler: duplicate module: ", path, "\n");
+            raw_free(module);
+            0
+        }
+        i = i + 1;
+    });
+    module
+}
+
+initialize = (job: MutPtr<BatchJob>) bool {
+    job.flags.memory ? job.path != 0
+    job.flags.generated ? job.header.path == 0 || message(Batch.registry_header)
+    path = job.options.input;
+    (!prepare_output(job.header, true) || !load_job(job, path, Batch.deferred)) ? false
+    work = job.input.source.buffer.length;
+    job.status.replace(JobStatus(work: work, ok: false, reused: false));
+    true
+}
+
+BatchPlan = {
+    cache: ObjectCache, batch: usize, modules: usize, count: usize, registry: usize, workers: usize, memory: bool, native: bool,
+
+    inputs = (self: BatchPlan, options: CompilerOptions, paths: usize) Res<usize> {
+        width :: usize = self.memory ? | true => 1 | false => 2 + (!self.native).as_usize();
+        generated ::= self.modules;
+        i :: usize = 0;
+        while(i < self.modules, {
+            path = load_word(paths, i * width);
+            special = self.registry != 0 && matches(raw_string(path), raw_string(load_word(self.registry, 2)));
+            generated = special ? | true => i | false => generated;
+            destination :: usize = self.native ? | true => 0 | false => load_word(paths, i * width + 1);
+            header = load_word(paths, (i + 1) * width - 1);
+            file :: usize = self.memory || matches(raw_string(header), "-") ? | true => 0 | false => header;
+            name :: usize = self.memory ? | true => bind(self.batch, i, path, options.directory, false) | false => 0;
+            flags = JobFlags(cache: self.cache, native: self.native, memory: self.memory, generated: special,
+                             prefetch: self.registry != 0 && 1 < self.workers);
+            work :: usize = self.memory && 1 < self.workers && !special ?
+                | true => native_stat(-1, path).size | false => 0;
+            job ::= job_for(options_for(options, path, destination, options.cache), flags, file, name, work);
+            ok = initialize(job);
+            batch_write(self.batch, i, job);
+            !ok ? Res.None()
+            i = i + 1;
+        });
+        self.registry != 0 && generated == self.modules ? { message(Batch.missing_registry); Res.None() }
+        Res.Some(generated)
+    },
+
+    registry_files = (self: BatchPlan, options: CompilerOptions, generated: usize) bool {
+        self.registry == 0 ? true
+        path = load_word(self.registry, 0);
+        header = load_word(self.registry, 1);
+        destination :: usize = self.memory ? | true => 0 | false => load_word(self.registry, 2);
+        name :: usize = self.memory ? | true => bind(self.batch, self.modules, header, options.directory, true) | false => 0;
+        file :: usize = self.memory ? | true => 0 | false => header;
+        flags = JobFlags(cache: no_cache(), native: false, memory: self.memory, generated: false, prefetch: false);
+        job ::= job_for(options_for(options, path, destination, options.cache), flags, file, name, 0);
+        ready = self.memory ? | true => name != 0 | false => prepare_output(job.header, true);
+        // Publish the pending name before discovering registry imports.
+        // A reference to its own output must see an unready interface.
+        batch_write(self.batch, self.modules, job);
+        ok = ready && stage_registry(job, self.batch, generated);
+        !ok && report(job);
+        batch_write(self.batch, self.modules, job);
+        ok
+    },
+
+    discover = (self: BatchPlan) bool {
+        i :: usize = 0;
+        while(i < self.modules, {
+            job ::= batch_read(self.batch, i);
+            ok = (!job.flags.generated || self.memory ||
+                load_job(job, batch_read(self.batch, self.modules).options.destination.temporary_path, Batch.module)) &&
+                catalog(job);
+            work :: usize = ok && 1 < self.workers ? | true => module_work(job.input) | false => 0;
+            job.status.replace(JobStatus(work: work, ok: false, reused: false));
+            batch_write(self.batch, i, job);
+            !ok ? false
+            i = i + 1;
+        });
+        true
+    },
+
+    run = (self: BatchPlan, options: CompilerOptions, paths: usize) bool {
+        index = self.inputs(options, paths);
+        generated = index ? | .Some(i) => i | .None => self.count + 1;
+        cli_phase("inputs");
+        projected = generated < self.count + 1 && run_pass(self.batch, self.modules, self.workers, false);
+        !self.memory && transfer_prefetch(self.batch, self.modules, options.cache);
+        cli_phase("projection");
+        batch_cache(self.batch, options.cache, self.count, 0);
+        registered = projected && self.registry_files(options, generated);
+        parsed :: usize = self.memory && registered ? | true => self.count | false => 0;
+        batch_cache(self.batch, options.cache, self.count, parsed);
+        cli_phase("registry");
+        loaded = registered && self.discover();
+        // Discovery has finished. Only the immutable AST pool is shared with emitters.
+        batch_cache(self.batch, options.cache, 0, 0);
+        cli_phase("discovery");
+        emitted = loaded && run_pass(self.batch, self.modules, self.workers, true);
+        cli_phase("compile");
+        emitted
+    },
+}
+
+// Local source needs semantic checks and code generation. Imports only
+// contribute the declaration checks assigned to the job.
+module_work = (input: ModuleInput) usize {
+    2 * input.source.buffer.length + imported_text_length(package_file_text(input.catalog))
+}
+
+transfer_prefetch = (batch: usize, count: usize, cache: usize) bool {
+    i :: usize = 0;
+    while(i < count, {
+        job ::= batch_read(batch, i);
+        hand_off(cache, job.projected.replace(source_file(unknown_file())));
+        batch_write(batch, i, job);
+        i = i + 1;
+    });
+    true
+}
+
+hand_off = (cache: usize, source: DriverSource) void {
+    (source.snapshot == 0 || batch_prefetch(cache, source)) ? {}
+    release_source(source)
+}
+
+free_tree = (batch: usize, index: usize) void {
+    batch_take_tree(batch, index) ? .Some(tree) => release_prepared(tree)
+    void
+}
+
+free_object = (batch: usize, index: usize) void {
+    batch_take_object(batch, index) ? .Some(object) => object.release()
+    void
+}
+
+release_projection = (memory: bool, source: DriverSource, path: usize) void {
+    !memory ? {}
+    release_source(source);
+    raw_free(path)
+}
+
+publish = (plan: BatchPlan) bool {
+    i :: usize = 0;
+    while(i < plan.count, {
+        job ::= batch_read(plan.batch, i);
+        ok = publish_output(job.options.destination) && publish_output(job.header);
+        batch_write(plan.batch, i, job);
+        !ok ? false
+        i = i + 1;
+    });
+    true
+}
+
+discard = (plan: BatchPlan, rollback: bool) void {
+    i :: usize = 0;
+    while(i < plan.count, {
+        job = batch_read(plan.batch, i);
+        discard_output(job.options.destination, rollback);
+        discard_output(job.header, rollback);
+        free_tree(plan.batch, i);
+        release_projection(plan.memory, job.projected, job.path);
+        release_input(job.input);
+        i = i + 1;
+    });
+    batch_free(plan.batch)
+}
+
+finish = (plan: BatchPlan, image: MutPtr<BatchImage>, ok: bool) bool {
+    staged = ok && (!plan.native || (finish_host_jobs(image.pending) &&
+        stage_mac(image.output, image.objects, image.count, image.wait, plan.batch, plan.modules)));
+    // A failed compile or link may leave some modules unpacked.
+    i :: usize = 0;
+    while(plan.native && i < plan.modules, { free_object(plan.batch, i); i = i + 1; });
+    published = staged && publish(plan) && (!plan.native || publish_output(image.output));
+    discard_output(image.output, !published);
+    discard(plan, !published);
+    published
+}
+
+compile_batch = (options: CompilerOptions, paths: usize, modules: usize, workers: usize,
+                 registry: usize, build: MutPtr<BatchImage>) i32 {
+    native = build.output.path != 0;
+    count = modules + (registry != 0).as_usize();
+    objects :: usize = native ? | true => modules | false => 0;
+    batch = batch_new(count, objects, build.memory);
+    batch == 0 ? { message(Batch.allocation); 1 }
+    plan = BatchPlan(cache: build.cache, batch: batch, modules: modules, count: count, registry: registry,
+        workers: workers, memory: build.memory, native: native);
+    ok = plan.run(options, paths);
+    finish(plan, build, ok) ? 0
+    1
+}
+
+// Ordinary --batch publishes each result before loading the next module.
+compile_cached = (options: CompilerOptions) i32 {
+    batch = batch_new(1, 0, false);
+    batch == 0 ? { message(Batch.allocation); 1 }
+    flags = JobFlags(cache: no_cache(), native: false, memory: false, generated: false, prefetch: false);
+    job ::= job_for(options, flags, 0, 0, 0);
+    ok = load_job(job, options.input, Batch.module) && catalog(job) &&
+        emit_module(job, batch, 0) && publish_output(job.options.destination);
+    report(job);
+    discard_output(job.options.destination, !ok);
+    release_input(job.input);
+    batch_free(batch);
+    ok ? 0
+    1
+}
+
+compile_sequential = (base: CompilerOptions, paths: usize, count: usize) i32 {
+    i :: usize = 0;
+    while(i < count, {
+        options = options_for(base, load_word(paths, i * 2), load_word(paths, i * 2 + 1), base.cache);
+        status = base.directory == 0 ? | true => compile_one(options) | false => compile_cached(options);
+        status != 0 ? status
+        i = i + 1;
+    });
+    0
+}
+
+// One cache owns the immutable snapshots and shared interface ASTs for this run.
+run_batch = (options: CompilerOptions, paths: usize, count: usize, workers: usize, registry: usize,
+             image: MutPtr<BatchImage>, paired: bool) i32 {
+    image.output.path != 0 && !prepare_output(image.output, true) ? 1
+    cache = open_batch_cache(options);
+    cache == 0 ? { message(Batch.allocation); 1 }
+    plan ::= options;
+    batch_set_cache(plan, cache);
+    status = paired ?
+        | true => compile_batch(plan, paths, count, workers, registry, image)
+        | false => compile_sequential(plan, paths, count);
+    close_batch_cache(cache, status == 0);
+    cli_phase("publish");
+    status
+}

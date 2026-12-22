@@ -20,6 +20,7 @@ Scope = {
     | imported: usize = 0x01
 }
 MachChain* = { head: usize }
+MachLiteral* = { offset: usize, symbol: usize }
 // The hash chains are dead after interning. Reuse their one-based links
 // for the three symbol lists, in original insertion order.
 SymbolList = {
@@ -36,7 +37,7 @@ MachRelocation* = { offset: usize, flags: usize, target: usize }
 // Bucket links are one-based so symbol zero is usable as a relocation target.
 MachObject* = {
     mem: SystemAllocator, text:: MachBytes, constants:: MachBytes, strings:: MachBytes,
-    heads:: Records<MachChain>, functions:: Records<MachChain>,
+    heads:: Records<MachChain>, functions:: Records<MachChain>, literals:: Records<MachLiteral>,
     symbols:: Records<MachSymbol>, relocations:: Records<MachRelocation>,
 
     debug:: DebugUnit,
@@ -53,6 +54,10 @@ MachObject* = {
     },
 
     word* = (self: MutPtr<MachObject>, bits: usize) bool { self.text.u32(bits) },
+
+    words* = (self: MutPtr<MachObject>, bytes: Slice<u8>, count: usize) bool {
+        self.text.range(bytes, 0, count * 4)
+    },
 
     lookup = (self: MutPtr<MachObject>, name: Slice<u8>) Res<usize> {
         (name.len() == 0) ? Res.None()
@@ -110,6 +115,13 @@ MachObject* = {
             self.symbols.set_mut(id, MachSymbol(name: symbol.name, next: symbol.next, scope: scope, value: value, rank: 0))
     },
 
+    // A forwarding definition has its own Zen link name. The function cache
+    // for its signature ID still points to the external call target.
+    bind_export* = (self: MutPtr<MachObject>, name: Slice<u8>) bool {
+        self.lookup(name) ? .Some(id) => self.bind(id, true)
+        false
+    },
+
     relocate = (self: MutPtr<MachObject>, address: usize, flags: usize, id: usize) bool {
         address < Mach.relocation_limit &&
             self.relocations.push_mut(MachRelocation(offset: address, flags: flags, target: id))
@@ -120,21 +132,33 @@ MachObject* = {
         false
     },
 
-    // Each literal has a local symbol. The PAGE relocations need no addends,
-    // even when the module's read-only data grows beyond the signed 24-bit limit.
-    begin_literal* = (self: MutPtr<MachObject>) bool {
-        at = self.text.len();
-        id = self.symbols.len();
-        first = self.strings.len() + 1;
-        !self.strings.write(ObjectText.literal_prefix) || !self.strings.decimal(id) ? false
-        label = Span(begin: first, end: self.strings.len());
-        symbol = MachSymbol(name: label, next: 0, scope: Scope.literal, value: self.constants.len(), rank: 0);
-        self.symbols.push_mut(symbol) && self.constants.byte(0) &&
-            self.relocate(at, Reloc.page21, id) && self.relocate(at + 4, Reloc.pageoff12, id)
+    literal_count* = (self: MutPtr<MachObject>) usize { self.literals.len() },
+
+    append_literal* = (self: MutPtr<MachObject>, data: Slice<u8>, span: Span) bool {
+        offset = self.constants.len();
+        !self.literals.push_mut(MachLiteral(offset: offset, symbol: 0)) ? false
+        // Even an empty slice needs an address inside the section.
+        span.begin == span.end ? self.constants.byte(0)
+        self.constants.range(data, span.begin, span.end - span.begin)
     },
 
-    literal_byte* = (self: MutPtr<MachObject>, value: usize) bool {
-        self.constants.byte(value)
+    // Bind each constant on first use. Reusing its local symbol keeps PAGE
+    // relocations free of addends even for very large read-only sections.
+    literal* = (self: MutPtr<MachObject>, index: usize) bool {
+        entry = self.literals.at(index);
+        entry.symbol != 0 ? self.literal_address(entry.symbol - 1)
+        id = self.symbols.len();
+        first = self.strings.len() + 1;
+        !self.strings.write(ObjectText.literal_prefix) || !self.strings.decimal(index) ? false
+        label = Span(begin: first, end: self.strings.len());
+        symbol = MachSymbol(name: label, next: 0, scope: Scope.literal, value: entry.offset, rank: 0);
+        self.symbols.push_mut(symbol) && self.literals.set_mut(index, MachLiteral(offset: entry.offset, symbol: id + 1)) &&
+            self.literal_address(id)
+    },
+
+    literal_address = (self: MutPtr<MachObject>, id: usize) bool {
+        at = self.text.len();
+        self.relocate(at, Reloc.page21, id) && self.relocate(at + 4, Reloc.pageoff12, id)
     },
 
     // LC_DYSYMTAB groups locals (including literals), exports and imports.
@@ -170,13 +194,14 @@ MachObject* = {
         Res.Err(error_at(DiagnosticCode.WriteFailed(), empty_span()))
     },
 
-    release* = (self: MachObject) () {
+    release* = (self: MachObject) void {
         self.debug.release();
         self.text.release();
         self.constants.release();
         self.strings.release();
         self.heads.release();
         self.functions.release();
+        self.literals.release();
         self.symbols.release();
         self.relocations.release()
     },
@@ -184,7 +209,7 @@ MachObject* = {
 
 mach_object* = (mem: SystemAllocator, path_length: usize) MachObject {
     MachObject(mem: mem, debug: debug_unit(mem, path_length), text: mach_bytes(mem), constants: mach_bytes(mem), strings: mach_bytes(mem),
-               heads: records<MachChain>(mem), functions: records<MachChain>(mem),
+               heads: records<MachChain>(mem), functions: records<MachChain>(mem), literals: records<MachLiteral>(mem),
                symbols: records<MachSymbol>(mem), relocations: records<MachRelocation>(mem))
 }
 

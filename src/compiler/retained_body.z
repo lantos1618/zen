@@ -1,0 +1,505 @@
+{IrReader, ir_reader} = @pkg.local.ir_wire
+{Span, BindingOrigin} = @pkg.local.syntax
+{TypeId, TypeCode, BinaryOp} = @pkg.local.primitives
+{SourceFile, FunctionId, definition_source} = @pkg.local.signature_table
+{ExprId, TaggedFamily, Tagged, Assignment, PayloadBinding, Argument, Arguments, MemoryOp,
+ CallLinkage, ResolvedFunction, Shift, Decimal, FieldRef, Binary, LocalRef, SliceIndex, BindingKey, operand_data} = @pkg.local.operands
+{IrNode, IrValue, ConstantId, Constants, IrFlowNode, IrFlowStep, IrFlowId, IrCaseTag, IrMatchArm, IrMatch, IrArm, IrGuard,
+ IrTest, IrTestKind, IrLoop, IrSelection, IrOperand, IrBranch, IrTry, IrCapture, IrReplace, IrCallPlan,
+ IrCallTarget, IrMemoryTarget, BranchWhen, verified_body, verified_control,
+ indexed_body, binding_key} = @pkg.local.ir
+{Records, records} = @pkg.local.storage
+{Index, new_index} = @pkg.local.index
+
+// Stable wire tags. Only the payload of the selected case is written.
+// Value and step IDs follow arena order. Child lists travel with their parent.
+Op = {
+    | parameter: u8 = 1 | integer: u8 = 2 | decimal: u8 = 3 | negate: u8 = 4
+    | tagged: u8 = 5 | constant: u8 = 6 | consume: u8 = 7 | local: u8 = 8
+    | call: u8 = 9 | replace: u8 = 10 | widen: u8 = 11 | shift: u8 = 12
+    | record: u8 = 13 | field: u8 = 14 | slice_length: u8 = 15 | slice_index: u8 = 16
+    | record_at: u8 = 17 | record_bytes: u8 = 18 | attempt: u8 = 19 | select: u8 = 20
+    | unit: u8 = 21 | borrow: u8 = 22 | and_then: u8 = 23 | or_else: u8 = 24 | logical_not: u8 = 25
+    | equal: u8 = 26 | not_equal: u8 = 27 | less_than: u8 = 28 | bit_and: u8 = 29 | bit_or: u8 = 30
+    | add: u8 = 31 | subtract: u8 = 32 | multiply: u8 = 33 | remainder: u8 = 34 | divide: u8 = 35
+}
+
+Step = {
+    | declare: u8 = 1 | set: u8 = 2 | evaluate: u8 = 3 | result: u8 = 4
+    | guard: u8 = 5 | loop: u8 = 6 | match: u8 = 7
+}
+Call = {
+    | local: u8 = 1 | imported: u8 = 2 | foreign: u8 = 3
+    | view: u8 = 4 | copy: u8 = 5 | store_byte: u8 = 6
+}
+Kind = {
+    | optional: u8 = 1 | result: u8 = 2 | variant: u8 = 3 | boolean: u8 = 4 | address: u8 = 5
+}
+
+keep = (pool: MutPtr<Spellings>, name: Span) bool {
+    name.end == 0 || pool.add(SourceFile.Body(), name)
+}
+
+value_names = (pool: MutPtr<Spellings>, node: IrNode) bool {
+    node ?
+        | .Local(ref) => keep(pool, ref.name)
+        | .Decimal(value) => keep(pool, value.span)
+        | .Select(choice) => keep(pool, choice.test.binding.name) && keep(pool, choice.error.name)
+        | _ => true
+}
+
+arm_names = (pool: MutPtr<Spellings>, body: Ptr<LoweredBody>, arms: Arguments) bool {
+    i :: usize = 0;
+    while(i < arms.count, {
+        !keep(pool, body.match_arm(arms, i).exit.binding.name) ? false
+        i = i + 1;
+    });
+    true
+}
+
+step_names = (pool: MutPtr<Spellings>, body: Ptr<LoweredBody>, node: IrFlowNode) bool {
+    node ?
+        | .Let(local) => keep(pool, local.name)
+        | .Set(local) => keep(pool, local.name)
+        | .Guard(guard) => keep(pool, guard.test.binding.name)
+        | .Match(match) => arm_names(pool, body, match.arms)
+        | _ => true
+}
+
+body_spellings = (pool: MutPtr<Spellings>, body: Ptr<LoweredBody>) bool {
+    i :: usize = 0;
+    while(i < body.expression_count(), {
+        i = i + 1;
+        !value_names(pool, body.expr(ExprId(index: i)).node) ? false
+    });
+    step :: usize = 0;
+    while(step < body.entry().index, {
+        step = step + 1;
+        !step_names(pool, body, body.flow_step(IrFlowId(index: step)).node) ? false
+    });
+    true
+}
+
+binary_tag = (op: BinaryOp) u8 {
+    op ?
+        | .Equal => Op.equal
+        | .NotEqual => Op.not_equal
+        | .LessThan => Op.less_than
+        | .BitAnd => Op.bit_and
+        | .BitOr => Op.bit_or
+        | .Add => Op.add
+        | .Subtract => Op.subtract
+        | .Multiply => Op.multiply
+        | .Remainder => Op.remainder
+        | .Divide => Op.divide
+}
+
+family = (tag: TaggedFamily) u8 {
+    tag ? | .Optional => Kind.optional | .Result => Kind.result | .Variant => Kind.variant
+}
+
+test_tag = (kind: IrTestKind) u8 {
+    kind ? | .Optional => Kind.optional | .Result => Kind.result | .Boolean => Kind.boolean | .Address => Kind.address
+}
+
+branch_tag = (when: BranchWhen) u8 { when ? | .True => Op.and_then | .False => Op.or_else }
+
+linkage = (kind: CallLinkage) u8 {
+    kind ? | .Local => Call.local | .Imported => Call.imported | .Foreign => Call.foreign
+}
+
+memory_tag = (op: MemoryOp) u8 {
+    op ? | .View => Call.view | .Copy => Call.copy | .StoreByte => Call.store_byte
+}
+
+write_target = (out: MutPtr<IrWriter>, target: IrCallTarget) bool {
+    target ?
+        | .Function(fn) => out.byte(linkage(fn.linkage)) && out.word(fn.id.index)
+        | .Memory(op) => out.byte(memory_tag(op.op))
+}
+
+write_args = (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, args: Arguments) bool {
+    !out.word(args.count) ? false
+    i :: usize = 0;
+    while(i < args.count, {
+        arg = body.argument(args, i);
+        !(out.word(arg.slot) && out.word(arg.value.index) && out.span(arg.binding)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Retained backends traverse the same worklist. Prefix each definition with
+// only the constants first encountered here, so a root-only emit stays small.
+write_constants = (out: MutPtr<IrWriter>, pool: Ptr<Constants>, first: usize) bool {
+    !out.word(first) || !out.word(pool.len() - first) ? false
+    index ::= first;
+    while(index < pool.len(), {
+        !out.text(pool.data, pool.span(ConstantId(index: index))) ? false
+        index = index + 1;
+    });
+    true
+}
+
+read_constants = (r: MutPtr<IrReader>, pool: MutPtr<ConstantPool>) bool {
+    r.word() != pool.len() ? false
+    count = r.count();
+    i :: usize = 0;
+    while(i < count, {
+        width = r.count();
+        bytes = r.take(width);
+        start = pool.start();
+        before = pool.len();
+        !r.ok() || !pool.append(r.data, bytes.begin, width) ? false
+        matched = pool.intern(start) ? | .Some(id) => id.index == before | .None => false;
+        !matched ? false
+        i = i + 1;
+    });
+    r.ok()
+}
+
+write_binding = (out: MutPtr<IrWriter>, binding: PayloadBinding) bool {
+    out.span(binding.name) && out.word(binding.type_id.index)
+}
+
+write_capture = (out: MutPtr<IrWriter>, capture: IrCapture) bool {
+    out.word(capture.value.index) && out.word(capture.type_id.index)
+}
+
+write_test = (out: MutPtr<IrWriter>, test: IrTest) bool {
+    out.byte(test_tag(test.kind)) && write_capture(out, test.subject) && write_binding(out, test.binding)
+}
+
+write_operand = (out: MutPtr<IrWriter>, operand: IrOperand) bool {
+    out.word(operand.value.index) && out.word(operand.temporary_type.index)
+}
+
+write_value = (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, node: IrNode) bool {
+    node ?
+        | .Parameter(n) => out.byte(Op.parameter) && out.word(n)
+        | .Integer(n) => out.byte(Op.integer) && out.word(n)
+        | .Decimal(value) => out.byte(Op.decimal) && out.span(value.span) && out.word(value.bits)
+        | .Negate(id) => out.byte(Op.negate) && out.word(id.index)
+        | .Tagged(tag) => out.byte(Op.tagged) && out.byte(family(tag.family)) && out.word(tag.tag) && out.word(tag.payload.index)
+        | .Constant(id) => out.byte(Op.constant) && out.word(id.index)
+        | .Consume(id) => out.byte(Op.consume) && out.word(id.index)
+        | .Local(ref) => out.byte(Op.local) && out.span(ref.name) && out.byte(ref.writable) && out.word(ref.initializer.index)
+        | .Call(plan) => out.byte(Op.call) && write_target(out, plan.target) && write_args(out, body, plan.arguments) &&
+            out.word(plan.capture_before) && out.byte(plan.propagates)
+        | .Replace(op) => out.byte(Op.replace) && write_operand(out, op.replacement) && out.word(op.place.index)
+        | .Widen(id) => out.byte(Op.widen) && out.word(id.index)
+        | .Shift(op) => out.byte(Op.shift) && out.word(op.value.index) && out.word(op.count)
+        | .Record(args) => out.byte(Op.record) && write_args(out, body, args)
+        | .Field(ref) => out.byte(Op.field) && out.word(ref.receiver.index) && out.word(ref.receiver_type.index) &&
+            out.byte(ref.writable) && out.byte(ref.consumes) && out.word(ref.slot)
+        | .Binary(op) => out.byte(binary_tag(op.op)) && out.word(op.left.index) && out.word(op.right.index)
+        | .SliceLength(id) => out.byte(Op.slice_length) && out.word(id.index)
+        | .SliceIndex(op) => out.byte(Op.slice_index) && out.word(op.slice.index) && out.word(op.offset.index)
+        | .RecordAt(op) => out.byte(Op.record_at) && out.word(op.slice.index) && out.word(op.offset.index)
+        | .RecordBytes(id) => out.byte(Op.record_bytes) && out.word(id.index)
+        | .Try(op) => out.byte(Op.attempt) && write_capture(out, op.operand) && out.word(op.return_type.index)
+        | .Select(op) => out.byte(Op.select) && write_test(out, op.test) && write_binding(out, op.error) &&
+            out.word(op.when_true.index) && out.word(op.when_false.index) && out.word(op.result_type.index)
+        | .Unit => out.byte(Op.unit)
+        | .Borrow(id) => out.byte(Op.borrow) && out.word(id.index)
+        | .Branch(op) => out.byte(branch_tag(op.when)) && write_operand(out, op.condition) && out.word(op.right.index)
+        | .Not(id) => out.byte(Op.logical_not) && out.word(id.index)
+}
+
+write_match = (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, match: IrMatch) bool {
+    !(out.byte(Step.match) && write_capture(out, match.subject) && out.word(match.is_result) && out.word(match.arms.count)) ? false
+    i :: usize = 0;
+    while(i < match.arms.count, {
+        arm = body.match_arm(match.arms, i);
+        !(out.word(arm.exit.result.index) && write_binding(out, arm.exit.binding) && out.word(arm.tags.count)) ? false
+        j :: usize = 0;
+        while(j < arm.tags.count, {
+            !out.word(body.variant_tag(arm.tags, j)) ? false
+            j = j + 1;
+        });
+        i = i + 1;
+    });
+    true
+}
+
+write_assignment = (out: MutPtr<IrWriter>, op: Assignment) bool {
+    out.word(op.type_id.index) && out.span(op.name) && out.word(op.value.index) && out.byte(op.writable)
+}
+
+write_step = (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, node: IrFlowNode) bool {
+    node ?
+        | .Let(op) => out.byte(Step.declare) && write_assignment(out, op)
+        | .Set(op) => out.byte(Step.set) && write_assignment(out, op)
+        | .Evaluate(id) => out.byte(Step.evaluate) && out.word(id.index)
+        | .Return(id) => out.byte(Step.result) && out.word(id.index)
+        | .Guard(op) => out.byte(Step.guard) && write_test(out, op.test) && out.word(op.result.index) && out.word(op.block.index)
+        | .Loop(op) => out.byte(Step.loop) && out.word(op.condition.index) && out.word(op.body.index)
+        | .Match(op) => write_match(out, body, op)
+}
+
+write_body = (out: MutPtr<IrWriter>, body: Ptr<LoweredBody>, first: usize) bool {
+    !write_constants(out, body.constants, first) ? false
+    origin = body.binding_origin();
+    count = body.expression_count();
+    !(out.word(origin.shared) && out.word(origin.local) && out.word(count)) ? false
+    i :: usize = 0;
+    while(i < count, {
+        i = i + 1;
+        value = body.expr(ExprId(index: i));
+        !(out.span(value.span) && out.word(value.type_id.index) && out.word(value.temporary_type.index) &&
+          out.byte(value.propagates) && write_value(out, body, value.node)) ? false
+    });
+    // Verified control is stored in reverse topological order. Entry is the
+    // final row, and every other row has exactly one incoming edge.
+    steps = body.entry().index;
+    !out.word(steps) ? false
+    j :: usize = 0;
+    while(j < steps, {
+        j = j + 1;
+        step = body.flow_step(IrFlowId(index: j));
+        !(out.word(step.next.index) && write_step(out, body, step.node)) ? false
+    });
+    true
+}
+
+// Values can only reference an earlier value. Flow steps can use any value,
+// but each next/block edge must point backwards in the step arena.
+bounded = (r: MutPtr<IrReader>, last: usize) usize {
+    n = r.word();
+    last < n ? { r.fail(); 0 }
+    n
+}
+
+Limits = {
+    values: usize, types: usize, functions: usize, text: usize, constants: usize,
+
+    id = (self: Limits, r: MutPtr<IrReader>) ExprId {
+        index = bounded(r, self.values);
+        (index == 0) ? { r.fail(); ExprId(index: 0) }
+        ExprId(index: index)
+    },
+    ty = (self: Limits, r: MutPtr<IrReader>) TypeId { TypeId(index: bounded(r, self.types)) },
+    constant = (self: Limits, r: MutPtr<IrReader>) IrNode {
+        index = r.word();
+        !(index < self.constants) ? { r.fail(); IrNode.Unit() }
+        IrNode.Constant(ConstantId(index: index))
+    },
+    spelling = (self: Limits, r: MutPtr<IrReader>) Span {
+        span = r.span();
+        (span.end < span.begin || self.text < span.end) ? { r.fail(); span }
+        span
+    },
+    binding = (self: Limits, r: MutPtr<IrReader>) PayloadBinding {
+        PayloadBinding(name: self.spelling(r), type_id: self.ty(r))
+    },
+    capture = (self: Limits, r: MutPtr<IrReader>) IrCapture { IrCapture(value: self.id(r), type_id: self.ty(r)) },
+    operand = (self: Limits, r: MutPtr<IrReader>) IrOperand { IrOperand(value: self.id(r), temporary_type: self.ty(r)) },
+    test = (self: Limits, r: MutPtr<IrReader>) IrTest {
+        kind = read_test_tag(r);
+        IrTest(subject: self.capture(r), binding: self.binding(r), kind: kind)
+    },
+    assignment = (self: Limits, r: MutPtr<IrReader>) Assignment {
+        Assignment(type_id: self.ty(r), name: self.spelling(r), value: self.id(r), writable: r.byte())
+    },
+    target = (self: Limits, r: MutPtr<IrReader>) IrCallTarget {
+        tag = r.byte();
+        tag == Call.view ? IrCallTarget.Memory(IrMemoryTarget(op: MemoryOp.View()))
+        tag == Call.copy ? IrCallTarget.Memory(IrMemoryTarget(op: MemoryOp.Copy()))
+        tag == Call.store_byte ? IrCallTarget.Memory(IrMemoryTarget(op: MemoryOp.StoreByte()))
+        id = FunctionId(index: r.word());
+        (!(id.index < self.functions) || tag < Call.local || Call.foreign < tag) ? {
+            r.fail();
+            IrCallTarget.Memory(IrMemoryTarget(op: MemoryOp.View()))
+        }
+        IrCallTarget.Function(ResolvedFunction(id: id, linkage: read_linkage(tag)))
+    },
+}
+
+read_linkage = (tag: u8) CallLinkage {
+    tag == Call.local ? CallLinkage.Local()
+    tag == Call.imported ? CallLinkage.Imported()
+    CallLinkage.Foreign()
+}
+
+read_family = (r: MutPtr<IrReader>) TaggedFamily {
+    tag = r.byte();
+    tag == Kind.optional ? TaggedFamily.Optional()
+    tag == Kind.result ? TaggedFamily.Result()
+    tag == Kind.variant ? TaggedFamily.Variant()
+    r.fail();
+    TaggedFamily.Optional()
+}
+
+read_test_tag = (r: MutPtr<IrReader>) IrTestKind {
+    tag = r.byte();
+    tag == Kind.boolean ? IrTestKind.Boolean()
+    tag == Kind.optional ? IrTestKind.Optional()
+    tag == Kind.result ? IrTestKind.Result()
+    tag == Kind.address ? IrTestKind.Address()
+    r.fail();
+    IrTestKind.Boolean()
+}
+
+read_binary = (r: MutPtr<IrReader>, tag: u8) BinaryOp {
+    tag == Op.equal ? BinaryOp.Equal()
+    tag == Op.not_equal ? BinaryOp.NotEqual()
+    tag == Op.less_than ? BinaryOp.LessThan()
+    tag == Op.bit_and ? BinaryOp.BitAnd()
+    tag == Op.bit_or ? BinaryOp.BitOr()
+    tag == Op.add ? BinaryOp.Add()
+    tag == Op.subtract ? BinaryOp.Subtract()
+    tag == Op.multiply ? BinaryOp.Multiply()
+    tag == Op.remainder ? BinaryOp.Remainder()
+    tag == Op.divide ? BinaryOp.Divide()
+    r.fail();
+    BinaryOp.Equal()
+}
+
+DecodedBody = {
+    values:: Records<IrValue>, arguments:: Records<Argument>,
+    steps:: Records<IrFlowStep>, arms:: Records<IrMatchArm>, tags:: Records<IrCaseTag>,
+    uses:: Index,
+
+    read_args = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits) Arguments {
+        start = self.arguments.len();
+        count = r.count();
+        i :: usize = 0;
+        while(i < count, {
+            arg = Argument(slot: r.word(), value: limit.id(r), binding: r.span());
+            (!(arg.slot < count) || !r.ok() || !self.arguments.push_mut(arg)) ? {
+                r.fail();
+                Arguments(start: start, count: 0)
+            }
+            i = i + 1;
+        });
+        Arguments(start: start, count: count)
+    },
+
+    read_call = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits) IrCallPlan {
+        target = limit.target(r);
+        args = self.read_args(r, limit);
+        IrCallPlan(target: target, arguments: args, capture_before: bounded(r, args.count), propagates: r.byte())
+    },
+
+    read_value = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits) IrNode {
+        tag = r.byte();
+        tag == Op.parameter ? IrNode.Parameter(r.word())
+        tag == Op.integer ? IrNode.Integer(r.word())
+        tag == Op.decimal ? IrNode.Decimal(Decimal(span: limit.spelling(r), bits: r.word()))
+        tag == Op.negate ? IrNode.Negate(limit.id(r))
+        tag == Op.tagged ? IrNode.Tagged(Tagged(family: read_family(r), tag: r.word(), payload: ExprId(index: bounded(r, limit.values))))
+        tag == Op.constant ? limit.constant(r)
+        tag == Op.consume ? IrNode.Consume(limit.id(r))
+        tag == Op.local ? IrNode.Local(LocalRef(name: limit.spelling(r), writable: r.byte(), initializer: ExprId(index: bounded(r, limit.values))))
+        tag == Op.call ? IrNode.Call(self.read_call(r, limit))
+        tag == Op.replace ? IrNode.Replace(IrReplace(replacement: limit.operand(r), place: limit.id(r)))
+        tag == Op.widen ? IrNode.Widen(limit.id(r))
+        tag == Op.shift ? IrNode.Shift(Shift(value: limit.id(r), count: r.word()))
+        tag == Op.record ? IrNode.Record(self.read_args(r, limit))
+        tag == Op.field ? IrNode.Field(FieldRef(receiver: limit.id(r), receiver_type: limit.ty(r),
+            writable: r.byte(), consumes: r.byte(), slot: r.word()))
+        tag == Op.slice_length ? IrNode.SliceLength(limit.id(r))
+        tag == Op.slice_index ? IrNode.SliceIndex(SliceIndex(slice: limit.id(r), offset: limit.id(r)))
+        tag == Op.record_at ? IrNode.RecordAt(SliceIndex(slice: limit.id(r), offset: limit.id(r)))
+        tag == Op.record_bytes ? IrNode.RecordBytes(limit.id(r))
+        tag == Op.attempt ? IrNode.Try(IrTry(operand: limit.capture(r), return_type: limit.ty(r)))
+        tag == Op.select ? IrNode.Select(IrSelection(test: limit.test(r), error: limit.binding(r),
+            when_true: limit.id(r), when_false: limit.id(r), result_type: limit.ty(r)))
+        tag == Op.unit ? IrNode.Unit()
+        tag == Op.borrow ? IrNode.Borrow(limit.id(r))
+        tag == Op.and_then || tag == Op.or_else ? {
+            when = tag == Op.and_then ? | true => BranchWhen.True() | false => BranchWhen.False();
+            IrNode.Branch(IrBranch(condition: limit.operand(r), right: limit.id(r), when: when))
+        }
+        tag == Op.logical_not ? IrNode.Not(limit.id(r))
+        IrNode.Binary(Binary(op: read_binary(r, tag), left: limit.id(r), right: limit.id(r)))
+    },
+
+    read_arms = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits) Arguments {
+        first = self.arms.len();
+        count = r.count();
+        i :: usize = 0;
+        while(i < count, {
+            !self.read_arm(r, limit) ? { r.fail(); Arguments(start: first, count: 0) }
+            i = i + 1;
+        });
+        Arguments(start: first, count: count)
+    },
+
+    read_arm = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits) bool {
+        exit = IrArm(result: limit.id(r), binding: limit.binding(r));
+        tags = Arguments(start: self.tags.len(), count: r.count());
+        i :: usize = 0;
+        while(i < tags.count, {
+            tag = IrCaseTag(number: r.word());
+            !r.ok() || !self.tags.push_mut(tag) ? false
+            i = i + 1;
+        });
+        r.ok() && self.arms.push_mut(IrMatchArm(tags: tags, exit: exit))
+    },
+
+    read_step = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, limit: Limits, prior: usize) IrFlowNode {
+        tag = r.byte();
+        tag == Step.declare ? IrFlowNode.Let(limit.assignment(r))
+        tag == Step.set ? IrFlowNode.Set(limit.assignment(r))
+        tag == Step.evaluate ? IrFlowNode.Evaluate(limit.id(r))
+        tag == Step.result ? IrFlowNode.Return(limit.id(r))
+        tag == Step.guard ? IrFlowNode.Guard(IrGuard(test: limit.test(r), result: ExprId(index: bounded(r, limit.values)),
+            block: IrFlowId(index: bounded(r, prior))))
+        tag == Step.loop ? IrFlowNode.Loop(IrLoop(condition: limit.id(r), body: IrFlowId(index: bounded(r, prior))))
+        tag == Step.match ? IrFlowNode.Match(IrMatch(subject: limit.capture(r), is_result: bounded(r, 1), arms: self.read_arms(r, limit)))
+        r.fail();
+        IrFlowNode.Return(ExprId(index: 0))
+    },
+
+    read = (self: MutPtr<DecodedBody>, r: MutPtr<IrReader>, table: Ptr<SignatureTable>, size: usize, constants: usize) bool {
+        count = r.count();
+        types = TypeCode.first_arena_type - 1 + table.type_slot_count();
+        functions = table.len();
+        i :: usize = 0;
+        while(i < count, {
+            prefix = Limits(values: i, types: types, functions: functions, text: size, constants: constants);
+            value = IrValue(span: r.span(), type_id: prefix.ty(r), temporary_type: prefix.ty(r),
+                propagates: r.byte(), node: self.read_value(r, prefix));
+            !r.ok() || !self.values.push_mut(value) ? false
+            key = binding_key(value.node);
+            key != BindingKey.missing && !self.uses.add(key, i + 1) ? false
+            i = i + 1;
+        });
+        limit = Limits(values: count, types: types, functions: functions, text: size, constants: constants);
+        steps = r.count();
+        j :: usize = 0;
+        while(j < steps, {
+            next = IrFlowId(index: bounded(r, j));
+            claimed :: u8 = j + 1 == steps ? | true => 0 | false => 1;
+            node = self.read_step(r, limit, j);
+            !r.ok() || !self.steps.push_mut(IrFlowStep(next: next, node: node, claimed: claimed)) ? false
+            j = j + 1;
+        });
+        steps != 0 && r.ok() && self.uses.sort()
+    },
+
+    finish = (self: DecodedBody, origin: BindingOrigin, ok: bool) Res<IndexedBody> {
+        entry = IrFlowId(index: self.steps.len());
+        control = verified_control(entry, self.steps, self.arms, self.tags);
+        ir = verified_body(origin, control, operand_data(self.arguments), self.values);
+        ok ? Res.Some(indexed_body(ir, self.uses))
+        ir.release();
+        self.uses.release();
+        Res.None()
+    },
+}
+
+read_body = (table: Ptr<SignatureTable>, index: usize, offset: usize, pool: MutPtr<ConstantPool>) Res<IndexedBody> {
+    sources = table.sources();
+    source = definition_source(sources, table.at(index));
+    reader ::= ir_reader(sources.retained.data, offset);
+    mem = table.mem();
+    !read_constants(reader, pool) ? Res.None()
+    state ::= DecodedBody(values: records<IrValue>(mem), arguments: records<Argument>(mem),
+        steps: records<IrFlowStep>(mem), arms: records<IrMatchArm>(mem),
+        tags: records<IrCaseTag>(mem), uses: new_index(mem));
+    origin = BindingOrigin(shared: reader.word(), local: reader.word());
+    ok = state.read(reader, table, source.text.len(), pool.len());
+    state.finish(origin, ok)
+}

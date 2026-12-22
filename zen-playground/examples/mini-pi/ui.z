@@ -1,0 +1,16 @@
+title* = () Slice<u8> { "Agent chat" }
+hint* = () Slice<u8> { "Message" }
+spawn_label* = () Slice<u8> { "Spawn agent" }
+
+lane* = (stage: usize) Slice<u8> {
+    stage == 0 ? "To do"
+    stage == 1 ? "In progress"
+    stage == 2 ? "In review"
+    "Done"
+}
+
+priority* = (level: usize) Slice<u8> {
+    level == 0 ? "Low"
+    level == 1 ? "Medium"
+    "High"
+}

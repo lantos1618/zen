@@ -1,5 +1,5 @@
 {Binary, LocalRef, Shift, ExprId, BindingKey} = @pkg.local.operands
-{TypeCode, TypeId, BinaryOp} = @pkg.local.primitives
+{TypeCode, negative_bits, negative_magnitude} = @pkg.local.primitives
 {IrValue, IrBranch, IrSelection, IrTest, binding_key, indexed_body} = @pkg.local.ir
 {DiagnosticCode, error_at} = @pkg.local.diagnostic
 {empty_span} = @pkg.local.syntax
@@ -49,7 +49,7 @@ quotient = (left: usize, right: usize, remainder: bool) Res<usize> {
     Res.Some(left / right)
 }
 
-evaluate = (op: BinaryOp, left: usize, right: usize, limit: usize) Res<usize> {
+unsigned_integer = (op: BinaryOp, left: usize, right: usize, limit: usize) Res<usize> {
     op ?
         | .Equal => Res.Some((left == right).as_usize())
         | .NotEqual => Res.Some((left != right).as_usize())
@@ -63,25 +63,73 @@ evaluate = (op: BinaryOp, left: usize, right: usize, limit: usize) Res<usize> {
         | .Remainder => quotient(left, right, true)
 }
 
+// Negative operands use the same sign-extended word as integer literals.
+// Work with magnitudes to avoid overflowing the host on min / -1 or min + min.
+Signed = { magnitude: usize, negative: bool }
+
+signed = (bits: usize) Signed {
+    magnitude = negative_magnitude(bits);
+    magnitude != 0 ? Signed(magnitude: magnitude, negative: true)
+    Signed(magnitude: bits, negative: false)
+}
+
+fit = (raw: Res<usize>, negative: bool, limit: usize) Res<usize> {
+    raw ? .Some(n) => fit_word(n, negative, limit)
+    Res.None()
+}
+
+fit_word = (n: usize, negative: bool, limit: usize) Res<usize> {
+    limit + negative.as_usize() < n ? Res.None()
+    negative ? Res.Some(negative_bits(n))
+    Res.Some(n)
+}
+
+signed_sum = (a: Signed, b: Signed, subtract: bool, limit: usize) Res<usize> {
+    (a.negative == b.negative) != subtract ?
+        fit(sum(a.magnitude, b.magnitude, limit + 1), a.negative, limit)
+    a.magnitude < b.magnitude ? fit_word(b.magnitude - a.magnitude, !a.negative, limit)
+    fit_word(a.magnitude - b.magnitude, a.negative, limit)
+}
+
+evaluate_integer = (op: BinaryOp, left: usize, right: usize, ty: TypeId) Res<usize> {
+    limit = ty.integer_limit();
+    !ty.is_signed() ? unsigned_integer(op, left, right, limit)
+    a = signed(left);
+    b = signed(right);
+    different = a.negative != b.negative;
+    op ?
+        | .LessThan => Res.Some(((different && a.negative) || (!different && left < right)).as_usize())
+        | .Add => signed_sum(a, b, false, limit)
+        | .Subtract => signed_sum(a, b, true, limit)
+        | .Multiply => fit(product(a.magnitude, b.magnitude, limit + 1), different, limit)
+        | .Divide => fit(quotient(a.magnitude, b.magnitude, false), different, limit)
+        | .Remainder => fit(quotient(a.magnitude, b.magnitude, true), a.negative, limit)
+        | _ => unsigned_integer(op, left, right, limit)
+}
+
 binary = (body: Ptr<VerifiedBody>, op: Binary) Res<usize> {
     left = constant(body, op.left);
     !left.known ? Res.None()
     right = constant(body, op.right);
     !right.known ? Res.None()
     body.type_of(op.left).is_signed() ? Res.None()
-    evaluate(op.op, left.value, right.value, body.type_of(op.left).integer_limit())
+    evaluate_integer(op.op, left.value, right.value, body.type_of(op.left))
 }
 
 shifted = (body: Ptr<VerifiedBody>, op: Shift, result: TypeId) Res<usize> {
     input = constant(body, op.value);
     !input.known ? Res.None()
-    value ::= input.value;
-    count ::= op.count;
-    while(count != 0, {
+    Res.Some(shift_word(input.value, op.count, result))
+}
+
+shift_word = (operand: usize, count: usize, ty: TypeId) usize {
+    value ::= operand;
+    remaining ::= count;
+    while(remaining != 0, {
         value = value << 1;
-        count = count - 1;
+        remaining = remaining - 1;
     });
-    Res.Some(value & result.integer_limit())
+    value & ty.integer_limit()
 }
 
 negated = (body: Ptr<VerifiedBody>, operand: ExprId) Res<usize> {
@@ -157,15 +205,15 @@ Optimizer = {
         key == BindingKey.missing || self.uses.add(key, index + 1)
     },
 
-    reject = (self: Optimizer, error: CompileError) Res<LoweredBody, CompileError> {
+    reject = (self: Optimizer, error: CompileError) Res<IndexedBody, CompileError> {
         self.body.release();
         self.uses.release();
         Res.Err(error)
     },
 }
 
-optimize_body = (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>, source: Slice<u8>) Res<LoweredBody, CompileError> {
+optimize_body = (body: VerifiedBody, options: IrOptions, table: Ptr<SignatureTable>) Res<IndexedBody, CompileError> {
     optimizer ::= Optimizer(body: body, uses: new_index(table.mem()), options: options);
     optimizer.run() ? .Some(error) => optimizer.reject(error)
-    Res.Ok(indexed_body(optimizer.body, optimizer.uses, source, table))
+    Res.Ok(indexed_body(optimizer.body, optimizer.uses))
 }

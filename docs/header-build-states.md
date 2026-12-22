@@ -1,7 +1,7 @@
 # Compiler headers and build states
 
 A Zen `.zh` describes a module's public declarations. The [Makefile](../Makefile)
-uses the [C++ bootstrap](../src/bootstrap/driver.cpp) to start a clean build.
+uses the [C++ bootstrap](../src/stage0/driver.cpp) to start a clean build.
 On Apple silicon, [`./dev/zen-native -o NEW_PROGRAM`](../dev/README.md#native-rebuilds-from-a-previous-zen-compiler)
 uses a previous Zen compiler to rebuild from the repository root without Make.
 The launcher and `make zen-native` both use [`--build-mac`](../dev/README.md#compile-and-link-in-one-zen-process).
@@ -38,9 +38,9 @@ flowchart TD
     B -.-> T
 ```
 
-[Interface discovery tests](../tests/bootstrap/check-interface-discovery.sh)
+[Interface discovery tests](../tests/compiler/check-interface-discovery.sh)
 run the same fixtures against all three compilers. `make check-zen-self-build`
-also regenerates the [headers](../tests/bootstrap/check-zen-interfaces.sh) and
+also regenerates the [headers](../tests/compiler/check-zen-interfaces.sh) and
 compares the C emitted by the two Zen compilers.
 
 The fallback `make zen-native-files` uses `--batch-with-headers` to write
@@ -51,8 +51,8 @@ against that executable and compares the headers from the file-staging form.
 
 ## When a staged header can be used
 
-[Standalone header emission](../src/compiler/main.z) checks definitions first.
-The [native batch](../src/compiler/batch_driver.c) needs declarations before it
+[Standalone header emission](../src/compiler/compiler.z) checks definitions first.
+The [native batch](../src/compiler/batch_driver.z) needs declarations before it
 can check their callers. It projects them early and keeps them private to the
 batch. Each projected module keeps its local AST for the later body check.
 The bootstrap and native compiler share a [registry renderer](../src/compiler/registry_template.zh).
@@ -78,7 +78,7 @@ add just the selected SHA-256 implementation to the shared source list.
 
 `--batch --interfaces DIR`, `--batch-with-headers` and `--build-mac` share
 imported interface ASTs for the lifetime of one invocation. The
-[driver](../src/compiler/main.c) reports two counts on successful builds.
+[driver](../src/compiler/driver.c) reports two counts on successful builds.
 
 | Counter | What a cache hit means |
 | --- | --- |
@@ -157,7 +157,7 @@ The [Zen signer](../src/compiler/macho_sign.z) builds the code directory and
 embeds the ad hoc signature. It calls the [SHA-256 provider](../src/compiler/sha256.z)
 selected when the compiler itself was built. On macOS this is a
 [direct CommonCrypto binding](../src/compiler/sha256_macos.z).
-[Linker tests](../tests/bootstrap/check-mac-link.sh) run
+[Linker tests](../tests/compiler/check-mac-link.sh) run
 `codesign --verify --strict` on Zen's output and compare it byte for byte
 with a copy re-signed by macOS.
 
@@ -193,7 +193,7 @@ flowchart TD
 | A matching hash identifies an export. | Check the spelling, node kind and declaring module. A module path alone grants no access to its members. |
 | A repeated visit implies a cycle. | Only an active ancestor indicates an import cycle. For sibling walks, the cursor must advance. The [type scan](../src/compiler/signature_records.z) can discover more work, so it reads the current count on each iteration. |
 
-The [index buffers](../src/compiler/main.z) outlive the signature table and
+The [index buffers](../src/compiler/compiler.z) outlive the signature table and
 body checks that borrow them. They are released when that module finishes,
 including on failure. An AST position is meaningful only in its owning tree.
 
@@ -201,7 +201,7 @@ including on failure. An AST position is meaningful only in its owning tree.
 
 [Signature collection](../src/compiler/signatures.z) used one recursive call
 per sibling. Even 4,000 independent functions could exhaust the native stack
-without a single import. [Wide declaration tests](../tests/bootstrap/check-wide-declarations.sh)
+without a single import. [Wide declaration tests](../tests/compiler/check-wide-declarations.sh)
 exercise these walks. Repeated AST reads had another cause. The parse cache
 shared syntax, but each name lookup could scan the same import selections
 again. The same issue affected matching each header signature to a body.

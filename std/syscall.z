@@ -12,18 +12,15 @@ Kernel = {
     | anonymous: i32 = 0x20
 }
 
-raw_read: (fd: i32, address: usize, length: usize) usize
-raw_write: (fd: i32, bytes: Slice<u8>, start: usize) usize
-raw_openat: (directory: i32, path: Slice<u8>, flags: i32, mode: i32) i32
-raw_close: (fd: i32) i32
-raw_mmap: (hint: usize, length: usize, protection: i32, flags: i32, fd: i32, offset: usize) usize
-raw_munmap: (address: usize, length: usize) i32
-ffi.bind(raw_read, c.symbol("linux_syscall.h", "zen_linux_read"))
-ffi.bind(raw_write, c.symbol("linux_syscall.h", "zen_linux_write"))
-ffi.bind(raw_openat, c.symbol("linux_syscall.h", "zen_linux_openat"))
-ffi.bind(raw_close, c.symbol("linux_syscall.h", "zen_linux_close"))
-ffi.bind(raw_mmap, c.symbol("linux_syscall.h", "zen_linux_mmap"))
-ffi.bind(raw_munmap, c.symbol("linux_syscall.h", "zen_linux_munmap"))
+raw_read: (fd: i32, address: usize, length: usize) usize = ffi(c.symbol("linux_syscall.h", "zen_linux_read"))
+raw_write: (fd: i32, bytes: Slice<u8>, start: usize, length: usize) usize =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_write"))
+raw_openat: (directory: i32, path: Slice<u8>, flags: i32, mode: i32) i32 =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_openat"))
+raw_close: (fd: i32) i32 = ffi(c.symbol("linux_syscall.h", "zen_linux_close"))
+raw_mmap: (hint: usize, length: usize, protection: i32, flags: i32, fd: i32, offset: usize) usize =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_mmap"))
+raw_munmap: (address: usize, length: usize) i32 = ffi(c.symbol("linux_syscall.h", "zen_linux_munmap"))
 
 result = (raw: usize) Res<usize> {
     raw < Kernel.first_error ? Res.Some(raw)
@@ -38,8 +35,18 @@ read = (fd: i32, address: usize, length: usize) Res<usize> {
 
 write = (fd: i32, bytes: Slice<u8>, start: usize) Res<usize> {
     bytes.len() < start ? Res.None()
-    count ::= raw_write(fd, bytes, start);
-    while(count == Kernel.interrupted, { count = raw_write(fd, bytes, start); });
+    write_checked(fd, bytes, start, bytes.len() - start)
+}
+
+write_range = (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize> {
+    (bytes.len() < start || bytes.len() - start < length) ? Res.None()
+    length == 0 ? Res.Some(0)
+    write_checked(fd, bytes, start, length)
+}
+
+write_checked = (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize> {
+    count ::= raw_write(fd, bytes, start, length);
+    while(count == Kernel.interrupted, { count = raw_write(fd, bytes, start, length); });
     result(count)
 }
 

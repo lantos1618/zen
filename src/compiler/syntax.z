@@ -142,7 +142,7 @@ StringByte* = { value*: usize, width*: usize }
 
 empty_span* = () Span { Span(begin: 0, end: 0) }
 
-StringSpelling = {
+StringSpelling* = {
     | apostrophe: u8 = 0x27
     | quote: u8 = 0x22
     | slash: u8 = 0x5c

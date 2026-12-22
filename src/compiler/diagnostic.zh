@@ -35,12 +35,18 @@ DiagnosticCode* =
     | DuplicateFFIBinding
     | UnsupportedFFISignature
     | UnsupportedFFIAdapter
+    | InvalidFullscreenSignature
+    | InvalidFullscreenBinding
+    | InvalidEmitOptions
+    | MissingRuntimeEmitter
     | InvalidFFIHeader
     | InvalidFFISymbol
     | ExpectedUsize
     | ExpectedSlice
     | InvalidUsizeLiteral
     | UnsupportedRecordFieldType
+    | InvalidResourceField
+    | PublicOwner
     | RecursiveRecordLayout
     | UnsupportedRecordShape
     | DuplicateRecordField
@@ -55,6 +61,8 @@ DiagnosticCode* =
     | InterfaceParameterMismatch
     | InterfaceResultMismatch
     | ExpectedUnsignedIndex
+    | ExpectedOptional
+    | ExpectedOptionalUnit
     | ExpectedOptionalWord
     | ExpectedOptionalRecord
     | ExpectedResult
@@ -87,6 +95,7 @@ DiagnosticCode* =
     | UnsatisfiedTraitBound
     | MissingSpecialization
     | InvalidImplReceiver
+    | PrimitiveImplScope
     | DuplicateImplMethod
     | GeneratedSymbolCollision
     | ExpectedConstantLiteral
@@ -119,6 +128,98 @@ DiagnosticCode* =
     | MissingHeaderImport
     | HeaderDataMismatch
     | IncompatibleTarget
+    | ComptimeUnsupported
+    | ComptimeTrap
+    | ComptimeLimit
+    | InvalidCollection
+    | MissingWebEntry
+
+    | ExpectedImmutableParameter
+    | UnsupportedParameterType
+    | DuplicateParameter
+    | UnsupportedGenericFunction
+    | ExpectedPlainVariant
+    | InvalidConstantDeclaration
+    | ExpectedScalarOperand
+    | ExpectedNumericOperand
+    | InvalidWidening
+    | MissingTailExpression
+    | ExpectedOptionalGuard
+    | UnknownMethod
+    | InvalidMethodReceiver
+    | NotCallable
+    | InvalidCallTypeArguments
+    | FunctionAsValue
+    | UnknownResCase
+    | UnsupportedOperator
+    | ExpectedUnsignedInteger
+
+    | PackageImportRequiresTarget
+    | StandardLibraryUnavailable
+    | InterfaceNameCollision
+    | InvalidDependencyImport
+    | SelfImport
+    | CyclicInterfaceImport
+    | InterfaceNotReady
+    | InterfaceOpenFailed
+    | InvalidModuleSelection
+    | SiblingSourceOpenFailed
+    | PairedSiblingRequiresInterfaces
+    | InvalidSiblingImport
+    | UnsupportedImportReexport
+    | ExpectedRegistryImport
+
+    | MetadataAnnotation
+    | MetadataAsValue
+    | UnknownMetadataQuery
+    | ExpectedEmitOutput
+    | UnknownEmitOutput
+    | InvalidEmitTarget
+    | NestedEmission
+    | UnsupportedOutputBody
+    | ReservedExportName
+
+    | ExpectedPackageTarget
+    | InvalidPackageArgument
+    | MissingPackageArgument
+    | InvalidPackagePath
+    | InvalidPackageNativeSource
+    | InvalidPackagePathList
+    | InvalidPackageDependencyList
+    | DuplicatePackageTarget
+    | UnknownPackageDependency
+    | DuplicatePackageDependency
+    | PackageDependencyCycle
+    | UnsupportedPackageDependency
+    | InvalidPackageFetch
+    | InvalidExternalPackage
+    | PackagePlanAllocationFailed
+    | InvalidNativeLibrary
+    | InvalidPackageProducts
+    | InvalidWebPackage
+
+    | InvalidPackageDeclaration
+    | InvalidPackageMetadata
+    | InvalidPackageLock
+    | PackageLockWriteFailed
+    | PackageTagsFailed
+    | PackageFetchFailed
+    | PackageVersionConflict
+    | PackageGraphAllocationFailed
+    | PackageResolverLimit
+    | InvalidPackageInput
+    | DuplicatePackageNativeSource
+    | DuplicatePackageModule
+    | ExternalPackageNotStandalone
+    | InvalidPackageBinding
+
+    | InvalidWebBuildOptions
+    | InvalidNativeExecutableFlags
+    | InvalidNativeSourceList
+    | UnsupportedNativeExecutableTarget
+    | MissingBuildStandardLibrary
+    | BuildStepConfigurationFailed
+    | PinnedPackageFetchFailed
 
 DiagnosticSource* = | Input | Header | Interface
 CompileError* = { code*: DiagnosticCode, source*: DiagnosticSource, begin*: usize, end*: usize }

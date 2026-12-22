@@ -67,4 +67,4 @@ Zen reads the selected function declarations from `SDL.h`. Inspect the generated
 interface with `cat "$out/targets/sdl/sdl.zh"`. The example needs no separate
 `zen import-c` step, compiler flags or pkg-config metadata. See
 [Native libraries](../../../docs/build-design.md#native-libraries) for the lookup rules
-and [supported C signatures](../../import-c.md#supported-prototypes) for limitations.
+and [supported C signatures](../../../docs/import-c.md#supported-prototypes) for limitations.

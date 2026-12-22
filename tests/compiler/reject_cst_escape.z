@@ -1,0 +1,18 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+Cst = { rows: Slice<u8> }
+
+free_aligned: (address: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
+
+release_block = (block: Block) void {
+    block.address ? .Some(address) => free_aligned(address)
+}
+
+block_rows = (block: Ptr<Block>) Slice<u8> {
+    block.address.slice_unchecked(block.size)
+}
+
+escape_cst* = (owner: Block) Cst {
+    tree = Cst(rows: block_rows(owner));
+    release_block(owner);
+    tree
+}

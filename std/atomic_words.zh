@@ -1,7 +1,7 @@
 // The address and index must identify a live, initially zero atomic word.
 // Only the thread that acquired the word may release it.
-lock_word_unchecked*: (array: usize, index: usize) ()
-unlock_word_unchecked*: (array: usize, index: usize) ()
+lock_word_unchecked*: (array: usize, index: usize) void
+unlock_word_unchecked*: (array: usize, index: usize) void
 
 // Transfer exclusive ownership across an ABI that takes pointers as words.
 // Restore a live address exactly once and only with its original allocator.

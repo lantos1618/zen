@@ -1,6 +1,8 @@
 #ifndef __APPLE__
 #define _XOPEN_SOURCE 700
 #endif
+// The C++ bootstrap only fetches a single pinned source. The self-hosted
+// compiler resolves and caches packages in zen_host_git.z.
 #include "zen_host_git.h"
 
 #include <errno.h>
@@ -26,13 +28,17 @@ static char *const environment[] = {
     "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ALLOW_PROTOCOL=https:file", NULL
 };
 
-static bool valid_package(const char *url, const char *commit, const char *source) {
-    if (!url || !commit || !source || strlen(commit) != commit_length ||
-        strspn(commit, hex) != commit_length) return false;
+static bool valid_url(const char *url) {
+    if (!url) return false;
     const bool remote = !strncmp(url, https, sizeof https - 1) &&
         strcspn(url + sizeof https - 1, "/?#") != 0;
     const bool local = !strncmp(url, file, sizeof file - 1) && url[sizeof file - 1];
-    if ((!remote && !local) || strpbrk(url, "\r\n")) return false;
+    return (remote || local) && !strpbrk(url, "\r\n\t");
+}
+
+static bool valid_package(const char *url, const char *commit, const char *source) {
+    if (!valid_url(url) || !commit || !source || strlen(commit) != commit_length ||
+        strspn(commit, hex) != commit_length) return false;
     const size_t size = strlen(source);
     if (size < 3 || strcmp(source + size - 2, ".z") || strpbrk(source, ":\\\r\n")) return false;
     for (const char *part = source; part; ) {
@@ -61,25 +67,32 @@ static int discard(const char *path, const struct stat *st, int type, struct FTW
     return remove(path);
 }
 
-bool zen_fetch_package(const char *destination, const char *url, const char *commit, const char *source) {
-    if (!destination || !*destination || !valid_package(url, commit, source)) return false;
-    char repo[PATH_MAX], blob[PATH_MAX];
-    if ((size_t)snprintf(repo, sizeof repo, temporary, destination) >= sizeof repo ||
-        (size_t)snprintf(blob, sizeof blob, revision, commit, source) >= sizeof blob || !mkdtemp(repo)) return false;
+static bool blob(const char *repo, const char *commit, const char *source, int fd) {
+    char reference[PATH_MAX];
+    if ((size_t)snprintf(reference, sizeof reference, revision, commit, source) >= sizeof reference)
+        return false;
+    const char *read[] = {git, directory, repo, "cat-file", "blob", reference, NULL};
+    return run_git(read, fd);
+}
 
+static bool fetch_blob(const char *destination, const char *url, const char *commit, const char *source,
+                       int out) {
+    char repo[PATH_MAX];
+    if ((size_t)snprintf(repo, sizeof repo, temporary, destination) >= sizeof repo || !mkdtemp(repo)) return false;
     const char *init[] = {git, directory, repo, "init", "-q", "--bare", "--template=", NULL};
     const char *fetch[] = {git, directory, repo, "fetch", "-q", "--depth=1", "--no-tags",
                            "--no-recurse-submodules", "--", url, commit, NULL};
-    const char *read[] = {git, directory, repo, "cat-file", "blob", blob, NULL};
-    bool ok = false;
-    if (run_git(init, -1) && run_git(fetch, -1)) {
-        int fd = open(destination, O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (fd >= 0) {
-            ok = run_git(read, fd);
-            if (close(fd)) ok = false;
-            if (!ok) unlink(destination);
-        }
-    }
+    bool ok = run_git(init, -1) && run_git(fetch, -1) && blob(repo, commit, source, out);
     nftw(repo, discard, 8, FTW_DEPTH | FTW_PHYS);
+    return ok;
+}
+
+bool zen_fetch_package(const char *destination, const char *url, const char *commit, const char *source) {
+    if (!destination || !*destination || !valid_package(url, commit, source)) return false;
+    int fd = open(destination, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    bool ok = fetch_blob(destination, url, commit, source, fd);
+    if (close(fd)) ok = false;
+    if (!ok) unlink(destination);
     return ok;
 }

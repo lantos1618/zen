@@ -1,0 +1,116 @@
+// The shader and the browser use the same uniform location.
+Fullscreen* = { group*: usize, binding*: usize }
+
+// Only the browser awaits a promise. Zen works with the resolved objects.
+Promise*: {} = ffi(.Object, js.import("Promise"))
+Adapter*: { requestDevice: () Promise } = ffi(.Object, js.import("GPUAdapter"))
+Gpu: {
+    requestAdapter: () Promise,
+    getPreferredCanvasFormat: () Slice<u8>
+} = ffi(.Object, js.import("GPU"))
+navigator: { gpu: Gpu } = ffi(js.import("navigator"))
+
+requestAdapter* = () Promise { navigator.gpu.requestAdapter() }
+requestDevice* = (adapter: Adapter) Promise { adapter.requestDevice() }
+
+Device*: {
+    queue: Queue,
+    createShaderModule: (descriptor: ShaderDescriptor) Shader,
+    createRenderPipelineAsync: (descriptor: PipelineDescriptor) Promise,
+    createBuffer: (descriptor: BufferDescriptor) Buffer,
+    createBindGroup: (descriptor: GroupDescriptor) Group,
+    createCommandEncoder: () Encoder
+} = ffi(.Object, js.import("GPUDevice"))
+
+CanvasConfig* = { device*: Device, format*: Slice<u8> }
+Context*: {
+    configure: (config: CanvasConfig) void,
+    getCurrentTexture: () Texture
+} = ffi(.Object, js.import("GPUCanvasContext"))
+
+// WebGPU takes dictionaries and sequences. Each Array.of call makes a
+// one-element sequence with the entry type expected by the next GPU call.
+JsArray*: {} = ffi(.Object, js.import("Array"))
+Shader*: {} = ffi(.Object, js.import("GPUShaderModule"))
+ShaderDescriptor* = { code*: Slice<u8> }
+Target = { format: Slice<u8> }
+targets: { of: (target: Target) JsArray } = ffi(js.import("Array"))
+Vertex* = { module*: Shader }
+Fragment* = { module*: Shader, targets*: JsArray }
+PipelineDescriptor* = { layout*: Slice<u8>, vertex*: Vertex, fragment*: Fragment }
+
+prepare* = (device: Device, context: Context, source: Slice<u8>) Shader {
+    context.configure(CanvasConfig(device: device, format: navigator.gpu.getPreferredCanvasFormat()));
+    device.createShaderModule(ShaderDescriptor(code: source))
+}
+
+pipeline* = (device: Device, shader: Shader) Promise {
+    target = Target(format: navigator.gpu.getPreferredCanvasFormat());
+    device.createRenderPipelineAsync(PipelineDescriptor(
+        layout: "auto",
+        vertex: Vertex(module: shader),
+        fragment: Fragment(module: shader, targets: targets.of(target))
+    ))
+}
+
+Pipeline*: {
+    getBindGroupLayout: (index: u32) GroupLayout
+} = ffi(.Object, js.import("GPURenderPipeline"))
+GroupLayout*: {} = ffi(.Object, js.import("GPUBindGroupLayout"))
+Group*: {} = ffi(.Object, js.import("GPUBindGroup"))
+Buffer*: {} = ffi(.Object, js.import("GPUBuffer"))
+GPUBufferUsage: { UNIFORM: u32, COPY_DST: u32 } = ffi(js.import("GPUBufferUsage"))
+BufferDescriptor* = { size*: u32, usage*: u32 }
+Resource = { buffer: Buffer }
+Entry = { binding: u32, resource: Resource }
+entries: { of: (entry: Entry) JsArray } = ffi(js.import("Array"))
+GroupDescriptor* = { layout*: GroupLayout, entries*: JsArray }
+Renderer* = { pipeline: Pipeline, buffer: Buffer, group: Group, index: u32 }
+
+bind* = (device: Device, pipeline: Pipeline, index: u32, binding: u32, size: u32) Renderer {
+    usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    buffer = device.createBuffer(BufferDescriptor(size: size, usage: usage));
+    entry = Entry(binding: binding, resource: Resource(buffer: buffer));
+    layout = pipeline.getBindGroupLayout(index);
+    group = device.createBindGroup(GroupDescriptor(layout: layout, entries: entries.of(entry)));
+    Renderer(pipeline: pipeline, buffer: buffer, group: group, index: index)
+}
+
+Uniforms*: {} = ffi(.Object, js.import("Float32Array"))
+Command*: {} = ffi(.Object, js.import("GPUCommandBuffer"))
+commands: { of: (command: Command) JsArray } = ffi(js.import("Array"))
+Queue*: {
+    writeBuffer: (buffer: Buffer, offset: u32, data: Uniforms) void,
+    submit: (commands: JsArray) void,
+    onSubmittedWorkDone: () Promise
+} = ffi(.Object, js.import("GPUQueue"))
+Texture*: { createView: () TextureView } = ffi(.Object, js.import("GPUTexture"))
+TextureView*: {} = ffi(.Object, js.import("GPUTextureView"))
+Attachment = { view: TextureView, loadOp: Slice<u8>, storeOp: Slice<u8> }
+attachments: { of: (attachment: Attachment) JsArray } = ffi(js.import("Array"))
+PassDescriptor* = { colorAttachments*: JsArray }
+Encoder*: {
+    beginRenderPass: (descriptor: PassDescriptor) Pass,
+    finish: () Command
+} = ffi(.Object, js.import("GPUCommandEncoder"))
+Pass*: {
+    setPipeline: (pipeline: Pipeline) void,
+    setBindGroup: (index: u32, group: Group) void,
+    draw: (vertices: u32) void,
+    end: () void
+} = ffi(.Object, js.import("GPURenderPassEncoder"))
+
+draw* = (device: Device, context: Context, renderer: Renderer, uniforms: Uniforms) Promise {
+    queue = device.queue;
+    queue.writeBuffer(renderer.buffer, 0, uniforms);
+    encoder = device.createCommandEncoder();
+    view = context.getCurrentTexture().createView();
+    color = Attachment(view: view, loadOp: "clear", storeOp: "store");
+    pass = encoder.beginRenderPass(PassDescriptor(colorAttachments: attachments.of(color)));
+    pass.setPipeline(renderer.pipeline);
+    pass.setBindGroup(renderer.index, renderer.group);
+    pass.draw(3); // One triangle covers the canvas.
+    pass.end();
+    queue.submit(commands.of(encoder.finish()));
+    queue.onSubmittedWorkDone()
+}

@@ -8,31 +8,39 @@ Start with the [starter program](../zen-starter/README.md). With the Linux VM ru
 ./dev/vm shell make -j2 check-package-link
 ```
 
-For a native build see [Apple silicon](#run-zen-directly-on-an-apple-silicon-mac). The [build diagrams](../docs/header-build-states.md) show when headers become visible. See [tested outputs](target-coverage.md) for supported examples and [compiler review](../docs/bootstrap-review.md) for gaps between the two compilers.
+For a native build see [Apple silicon](#run-zen-directly-on-an-apple-silicon-mac). The [build diagrams](../docs/header-build-states.md) show when headers become visible. See [tested outputs](../docs/target-coverage.md) for supported examples and [compiler review](../docs/bootstrap-review.md) for gaps between the two compilers.
 
 The [text statistics example](examples/zen_example/README.md) selects public names from `@pkg.local`, a specific module from `@pkg.local.ascii`, and a vendored library from `@pkg.remote.chart`. See [how imports resolve](../docs/build-design.md#named-local-imports) in each build mode. Run `make check-package-fetch` with Git installed to test a pinned dependency offline.
 
 [Afterglow](examples/sdl2/README.md) draws an interactive landscape using SDL2. Its `NativeLibrary` target loads headers and a prebuilt library from a sibling directory. Run `make check-native-library` with Clang available to test this path without installing SDL2.
 
-The [compiler cleanup checklist](compiler-cleanup.md) records the files reviewed, what changed and how the changes were checked.
+The [compiler cleanup checklist](../docs/reviews/compiler-cleanup.md) records the files reviewed, what changed and how the changes were checked.
 
-The [compiler architecture audit](compiler-architecture-audit.md) maps source tokens and repeated work to specific compiler functions, with proposed changes and checks for preserving behavior.
+The [compiler architecture audit](../docs/reviews/compiler-architecture-audit.md) maps source tokens and repeated work to specific compiler functions, with proposed changes and checks for preserving behavior.
 
 ## Project layout
 
-| Directory | What lives there |
+| Path | What lives there |
 | --- | --- |
-| [`src/compiler/`](../src/compiler/) | Zen compiler and C command-line drivers. |
+| [`build.z`](../build.z) | Compiler package manifest. Run `zen build . --target macos_arm64` from the repository root. |
+| [`src/compiler/`](../src/compiler/) | Zen compiler, CLI and host drivers. |
 | [`std/`](../std/) | Memory, OS, socket, actor and utility modules. [System allocation](../std/mem.z) binds directly to C11. |
 | [`src/host/`](../src/host/) | Tree-sitter cursor, file I/O, Git fetching, external tools and the Linux SHA-256 adapter. |
-| [`src/bootstrap/`](../src/bootstrap/) | The C++ bootstrap compiler. |
-| [`tests/bootstrap/`](../tests/bootstrap/) | The maintained compiler checks and their Zen fixtures. |
+| [`src/stage0/`](../src/stage0/) | The C++ bootstrap compiler. |
+| [`tests/compiler/`](../tests/compiler/) | The maintained compiler checks and their Zen fixtures. |
 | [`dev/examples/`](examples/) | Examples for the bootstrap and the custom backend test. |
-| [`experiments/`](../experiments/) | Research code, language comparisons, and design prototypes with their own commands. |
+| [`dev/bench/`](bench/) | Self-build benchmarks and [C and Zen comparisons](bench/hello/). |
+| [`dev/ir/`](ir/) | Standalone IR decoder, interpreter and external backend driver. |
+| [`dev/linux/`](linux/) | Lima configuration and provisioning for [`./dev/vm`](vm). |
+| [`dev/experiments/`](experiments/) | Video render scripts and local media. |
 
 ### From source to a Mac executable
 
-The [C entry point](../src/compiler/main.c) uses [batch_driver.c](../src/compiler/batch_driver.c) to share imports and [mac_link_driver.c](../src/compiler/mac_link_driver.c) to stage objects. For local packages the [Zen planner](../src/compiler/package.z) orders dependencies and constructs command arguments. The [POSIX driver](../src/compiler/package_driver.c) manages the workspace and starts the requested tools. Their headers contain declarations. [main.h](../src/compiler/main.h) describes the C ABI of the Zen compiler. Make and the direct builder append the selected SHA-256 provider to the [shared module list](../src/compiler/modules).
+The [Zen entry point](../src/compiler/main.z) selects a command. The [file driver](../src/compiler/file_driver.z) loads a source and its header. The [catalog driver](../src/compiler/catalog_driver.z) follows target-specific imports and checks aliases and cycles. The [batch driver](../src/compiler/batch_driver.z) prepares modules, stages interfaces and passes compiled objects to the [Mac link driver](../src/compiler/mac_link_driver.z). Zen callers can use the [compiler API](../src/compiler/compiler.zh) directly.
+
+For `zen build` and `zen test`, the [package driver](../src/compiler/package_command.z) creates the workspace and runs the [package plan](../src/compiler/package.z). Zen handles [standard library discovery](../src/host/zen_host_std.z), [Git dependencies](../src/host/zen_host_git.z) and [external tools](../src/host/zen_host_tools.z) through the FFI. Native code calls libc directly. Generated C uses [POSIX bindings](../src/host/zen_host_posix.h). The C++ seed uses the corresponding C helpers in `src/host/`.
+
+The [shared module list](../src/compiler/modules) names the Zen sources. Each build adds its SHA-256 provider. The [root manifest](../build.z) also lists the C sources for the parser, [interface cache](../src/compiler/driver.c), [worker threads](../src/compiler/batch_driver.c) and [platform-specific stat layouts](../src/compiler/native_driver.c). [main.h](../src/compiler/main.h) describes the compiler's C ABI.
 
 | Stage | Source |
 | --- | --- |
@@ -42,7 +50,7 @@ The [C entry point](../src/compiler/main.c) uses [batch_driver.c](../src/compile
 | Emit | [Mac backend](../src/compiler/emit_mac_arm64.z) → [instruction selection](../src/compiler/emit_arm64_select.z) → [assembly or instruction words](../src/compiler/emit_arm64_code.z) |
 | Link | [Mach-O object](../src/compiler/emit_macho_object.z) → [link](../src/compiler/macho_link.z) → [sign](../src/compiler/macho_sign.z) |
 
-The compiler calls `zen_host_snapshot_cst_checked` for source files and interfaces. The [parser fixture](../tests/bootstrap/zen_parse_file.z) uses the smaller `zen_host_parse_bytes` status API. [Zen catalog helpers](../src/host/zen_host_parse.z) handle module boundaries and map error spans back to the source.
+The compiler calls `zen_host_snapshot_cst_checked` for source files and interfaces. The [parser fixture](../tests/compiler/zen_parse_file.z) uses the smaller `zen_host_parse_bytes` status API. [Zen catalog helpers](../src/host/zen_host_parse.z) handle module boundaries and map error spans back to the source.
 
 ## Where the VM mounts the project
 
@@ -65,14 +73,14 @@ From the project root on the Mac:
 ./dev/vm shell findmnt --mountpoint /workspace/zen
 ```
 
-[`vm`](vm) passes the current project root to [`vm.yaml`](vm.yaml) when creating a new instance. [`provision.sh`](provision.sh) installs the base toolchain in the guest. An existing instance reuses its saved Lima config (`~/.lima/zen-v3/lima.yaml` by default), so moving this directory does not automatically update the source of the mount. If the launcher cannot find Lima, set `ZEN_LIMACTL` to the path of your `limactl` executable.
+[`vm`](vm) passes the current project root to [`vm.yaml`](linux/vm.yaml) when creating a new instance. [`provision.sh`](linux/provision.sh) installs the base toolchain in the guest. An existing instance reuses its saved Lima config (`~/.lima/zen-v3/lima.yaml` by default), so moving this directory does not automatically update the source of the mount. If the launcher cannot find Lima, set `ZEN_LIMACTL` to the path of your `limactl` executable.
 
 ## Build the bootstrap compiler
 
 From the Mac checkout, build and run the compiler inside the shared LinuxArm64 VM.
 To regenerate parser sources or editor metadata, run `tree-sitter generate grammar.js` with Tree-sitter 0.27.2. Keep `src/parser.c`, `src/tree_sitter/parser.h` and `src/grammar.json` in the source tree. The editor schema and scanner-only headers can be generated on demand.
 
-A first build needs Make, a C11 compiler, a C++17 compiler and the Tree-sitter development library. GCC and G++ work. The [bootstrap compiler](../src/bootstrap/) uses the [checked-in C parser](../src/parser.c), so no installed Zen compiler or parser generator is needed. `make build/zen` builds the seed. `make build/zen-relinked` uses it to build the Zen compiler and then runs that compiler on its own sources.
+A first build needs Make, a C11 compiler, a C++17 compiler and the Tree-sitter development library. GCC and G++ work. The [bootstrap compiler](../src/stage0/) uses the [checked-in C parser](../src/parser.c), so no installed Zen compiler or parser generator is needed. `make build/zen` builds the seed. `make build/zen-relinked` uses it to build the Zen compiler and then runs that compiler on its own sources.
 
 ```sh
 ./dev/vm shell make -j2
@@ -93,38 +101,42 @@ The Zen-built compiler can print the verified IR it uses for C emission.
 
 ```sh
 ./dev/vm shell make -j2 build/zen-compiler
-./dev/vm shell ./build/zen-compiler --emit=ir tests/bootstrap/zen_control_flow.z
+./dev/vm shell ./build/zen-compiler --emit=ir tests/compiler/zen_control_flow.z
 ```
 
 Start at `entry` and follow the `s` labels for control flow. The `values` section defines typed operands with `v` labels. Each step evaluates the operands it uses, so a loop reevaluates its condition at each visit and a match evaluates the selected arm. The C++ bootstrap prints its own IR format.
 
-The [reference interpreter](ir-interpreter.js) executes the verified dump with 64-bit integers, checked arithmetic, borrows, and byte storage. Run `./dev/vm shell make check-zen-runtime check-zen-control-flow` to compare JS and interpreted results, writes and traps with generated C at `-O0` and `-O2`. The native C harness uses the real host bindings. JS and interpreted runs use test bindings for allocation, file descriptors, and the seed-built mask import.
+The [reference interpreter](ir/interpreter.js) executes the verified dump with 64-bit integers, checked arithmetic, borrows, and byte storage. Run `./dev/vm shell make check-zen-runtime check-zen-control-flow` to compare JS and interpreted results, writes and traps with generated C at `-O0` and `-O2`. The native C harness uses the real host bindings. JS and interpreted runs use test bindings for allocation, file descriptors, and the seed-built mask import.
 
 Run `./dev/vm shell make check-zen-coverage` for GCC line and function counts on the generated fixture C at `-O0`. The target lists missed lines and checks that every reported fixture function ran. It also checks the expression and statement choices in `grammar.js` against parse trees from runtime fixtures. A hit shows an example of that syntax family. It does not guarantee every form or combination works.
 
 ## Run the stdout example
 
-[One caller](examples/stdout/main.z) imports `println` through a [compile-time selector](../docs/language-reference.md#choosing-a-module-at-compile-time). Linux, macOS and Windows share [stdio](examples/stdout/stdout_stdio.z). Web uses [console.log](examples/stdout/stdout_web.z). From the project root, run the [comparison](../tests/bootstrap/check-stdout.sh) with a current Zen-built compiler, a C compiler and Node.
+[One caller](examples/stdout/main.z) imports `println` from [std.stdout](../std/stdout.z). Its compile-time selector chooses [native descriptor output](../std/stdout_native.z), [Windows stdio](../std/stdout_stdio.z), or the [web console](../std/stdout_web.z). From the project root, run the [comparison](../tests/compiler/check-stdout.sh) with a current Zen-built compiler, a C compiler and Node.
 
 ```sh
-CC=cc sh tests/bootstrap/check-stdout.sh ./build/zen-relinked
+CC=cc sh tests/compiler/check-stdout.sh ./build/zen-relinked
 ```
 
-The check compares each run with `Hello, Zen!` followed by a newline. It compiles the three native selections through the local C compiler and runs the web version in Node. A deliberately malformed interface for the unused provider checks that Zen loads only the selected one. This tests import selection on one machine. It does not cross-compile or run three native operating systems.
+The check runs the native package and web modules, compiles the Windows selection through C, verifies the emitted JS binding, and rejects incompatible host signatures. The native output is `Hello, Zen!` followed by a newline. The web output is one console message.
 
-To try the web output separately, generate the selected interface and two ES modules in an empty directory.
+To try the web output separately, emit the standard-library modules and the caller into an empty directory.
 
 ```sh
 out=$(mktemp -d)
 src=dev/examples/stdout
 zen=./build/zen-relinked
-"$zen" --target-os=web --emit=zh "$src/stdout_web.z" -o "$out/stdout_web.zh"
-"$zen" --target-os=web --emit=js "$src/stdout_web.z" -o "$out/stdout_web.mjs"
+export ZEN_STD="$PWD/std"
+"$zen" --target-os=web --emit=js --interfaces "$out" std/stdout_web.z -o "$out/stdout_web.mjs"
+"$zen" --target-os=web --emit=js --interfaces "$out" std/stdout.z -o "$out/stdout.mjs"
 "$zen" --target-os=web --emit=js --interfaces "$out" "$src/main.z" -o "$out/main.mjs"
 (cd "$out" && node --input-type=module -e '
-  import { instantiate } from "./main.mjs";
-  import * as web from "./stdout_web.mjs";
-  instantiate({}, web).greet();
+  import { instantiate as main } from "./main.mjs";
+  import { instantiate as stdout } from "./stdout.mjs";
+  import { instantiate as web } from "./stdout_web.mjs";
+  const env = { console: { log: console.log } };
+  Object.assign(env, web(env), stdout(env, env));
+  main(env, env).greet();
 ')
 ```
 
@@ -154,18 +166,18 @@ The Zen compiler can rebuild itself on macOS through C, ARM64 assembly or direct
         mv "$dest.$$" "$dest"
     done
 )
-./build/mac-arm64/zen --emit=ir tests/bootstrap/zen_usize_arithmetic.z
+./build/mac-arm64/zen --emit=ir tests/compiler/zen_usize_arithmetic.z
 ```
 
 ## Native rebuilds from a previous Zen compiler
 
-After bootstrapping, run the [compiler package](../zen/build.z) from the repository root. The command writes a fresh executable and prints its directory.
+After bootstrapping, run the [compiler package](../build.z) from the repository root. The command writes a fresh executable and prints its directory.
 
 ~~~sh
 export PATH="$PWD/build/mac-arm64:$PATH"
-out=$(zen build ./zen --target macos_arm64)
+out=$(zen build . --target macos_arm64)
 "$out/zen" --list-backends
-next=$("$out/zen" build ./zen --target macos_arm64)
+next=$("$out/zen" build . --target macos_arm64)
 cmp "$out/zen" "$next/zen"
 ~~~
 
@@ -184,7 +196,7 @@ The launcher reads the [module list](../src/compiler/modules) and starts one Zen
 
 Set [the optimization level](../docs/build-design.md#compiler-optimization-levels) with `./dev/zen-native -O2 -o /tmp/zen-optimized` or `ZEN_OPT=-O2 ./dev/benchmark-mac --direct --runs=12`. The default is `-O1`. Use a seed built with flag support. Building an optimized compiler changes how the compiler itself runs. Its default for the programs it compiles still comes from [build.z](../src/compiler/build.z).
 
-`ZEN` defaults to `build/mac-arm64/zen-native`. Use `TREE_SITTER_OBJECT` to override `build/mac-arm64/tree-sitter.o`. The launcher caches the C driver, host and parser objects under `build/mac-arm64/obj`. It rebuilds missing or stale objects alongside Zen compilation. Use `--rebuild-host` to force that step, for example after changing `CC`. Older host generations stay in the cache so concurrent builds can finish. You can clear the cache when no builds are running.
+`ZEN` defaults to `build/mac-arm64/zen-native`. Use `TREE_SITTER_OBJECT` to override `build/mac-arm64/tree-sitter.o`. The launcher caches the native support and parser objects under `build/mac-arm64/obj`. It rebuilds missing or stale objects alongside Zen compilation. Use `--rebuild-host` to force that step, for example after changing `CC`. Older host generations stay in the cache so concurrent builds can finish. You can clear the cache when no builds are running.
 
 ### Rebuild with Make
 
@@ -192,7 +204,7 @@ In a separate Mac build directory, `make zen-native ZEN_STAGE0=path/to/zen` also
 
 Use a current seed with `--build-mac`, the SHA-256 binding and support for `aligned_alloc`. The seed also generates the registry, which imports the [emission loop](../src/compiler/emission.zh). If the generated registry requests an obsolete interface or the linker cannot resolve `_CC_SHA256` or `_aligned_alloc`, run the [Mac bootstrap](#run-zen-directly-on-an-apple-silicon-mac) above with the current C++ seed. The resulting `build/mac-arm64/zen-native` can build the next generation directly.
 
-`make zen-native-files ZEN_STAGE0=path/to/zen` writes Zen objects to disk and starts Zen again to link them. Both targets install `build/zen-native`. Supply a relocatable Tree-sitter object as `tree-sitter.o` or set `TREE_SITTER_OBJECT`. `check-zen-mac-link` compares two generations of file-based outputs, checks both forms of `--build-mac` against the reference executable and uses a C compiler for the FFI regression fixtures. The C++ package driver still handles `Package.z`.
+`make zen-native-files ZEN_STAGE0=path/to/zen` writes Zen objects to disk and starts Zen again to link them. Both targets install `build/zen-native`. Supply a relocatable Tree-sitter object as `tree-sitter.o` or set `TREE_SITTER_OBJECT`. `check-zen-mac-link` compares two generations of file-based outputs, checks both forms of `--build-mac` against the reference executable and uses a C compiler for the FFI regression fixtures.
 
 Both Make targets rebuild and sign every time. They keep the installed executable when the complete signed bytes and executable mode match. A changed executable replaces it atomically. Run `make zen-native ZEN_STAGE0=build/zen-native` after the first successful build to reuse the installed compiler across unchanged rebuilds. The direct launcher and fresh-parent benchmark still produce a new file on each run.
 
@@ -240,19 +252,27 @@ Pass `-g` to `--emit=mac-object` or `--build-mac`. Zen embeds DWARF v4 function 
 lldb -o 'breakpoint set -f main.z -l 1' "$out/debug"
 ```
 
-The [debugging test](../tests/bootstrap/check-mac-debug.sh) checks line lookups across two modules. Local variable locations, imported template bodies and debug information from C objects remain unsupported. Ordinary builds omit the debug sections and source paths.
+The [debugging test](../tests/compiler/check-mac-debug.sh) checks line lookups across two modules. Local variable locations, imported template bodies and debug information from C objects remain unsupported. Ordinary builds omit the debug sections and source paths.
 
-The [Zen signer](../src/compiler/macho_sign.z) writes the load command, CodeDirectory, page hashes and empty requirements for the ad hoc identity `zen`. [Provider selection](../src/compiler/sha256.z) happens when building the compiler. [macOS](../src/compiler/sha256_macos.z) binds directly to CommonCrypto's `CC_SHA256`. [Linux](../src/compiler/sha256_linux.z) opens the hash operation, allocates the digest, exchanges bytes and closes the descriptors in Zen. It binds directly to `malloc`, `free` and `close`. The [AF_ALG bindings](../src/host/zen_host_sha256_linux.c) handle Linux constants, socket addresses, raw pointers and freeing the buffer after a failed receive. The [portable provider](../src/compiler/sha256_posix.z) expects `zen_host_sha256` from the embedding host, as in the [JS self-build](../tests/bootstrap/check-js-compiler.mjs). Apple’s `codesign` verifies test images. Distribution identities and notarization are outside the scope of the local signer.
+The [Zen signer](../src/compiler/macho_sign.z) writes the load command, CodeDirectory, page hashes and empty requirements for the ad hoc identity `zen`. [Provider selection](../src/compiler/sha256.z) happens when building the compiler. [macOS](../src/compiler/sha256_macos.z) binds directly to CommonCrypto's `CC_SHA256`. [Linux](../src/compiler/sha256_linux.z) opens the hash operation, allocates the digest, exchanges bytes and closes the descriptors in Zen. It binds directly to `malloc`, `free` and `close`. The [AF_ALG bindings](../src/host/zen_host_sha256_linux.c) handle Linux constants, socket addresses, raw pointers and freeing the buffer after a failed receive. The [portable provider](../src/compiler/sha256_posix.z) expects `zen_host_sha256` from the embedding host, as in the [JS self-build](../tests/compiler/check-js-compiler.mjs). Apple’s `codesign` verifies test images. Distribution identities and notarization are outside the scope of the local signer.
 
 ## Shared interface parsing and ARM64 emission
+
+For a single module, write generated headers to a separate directory so you can repeat the command. When compiling `spans.z`, Zen reads an adjacent `spans.zh` as input unless you select another header with `--header`. Writing the first output beside the source therefore makes it an input on the next run. Zen refuses to overwrite either an automatically discovered header or an explicit one. Changing `-o` leaves the adjacent header active. If its declarations are stale, update them or pass a matching header with `--header`.
+
+```sh
+out=$(mktemp -d)
+./build/mac-arm64/zen --emit=zh tests/compiler/modules/spans.z -o "$out/spans.zh"
+cmp "$out/spans.zh" tests/compiler/modules/spans.expected.zh
+```
 
 For one batch the compiler caches parsed headers by file identity. It builds each imported AST once per snapshot and module name, including imports used to generate the registry. Each caller still gets its own import order, visibility checks and diagnostics. See [what the batch shares](../docs/header-build-states.md#what-the-batch-shares) for the two reuse counters. Use stable input files for the duration of the batch. Outputs must be new paths. With `--batch`, files completed before a later failure remain available.
 
 ```sh
 out=$(mktemp -d)
-./build/mac-arm64/zen --batch --emit=ir --interfaces tests/bootstrap/modules/discovery -- \
-    tests/bootstrap/modules/discovery/client.z "$out/one.ir" \
-    tests/bootstrap/modules/discovery/client.z "$out/two.ir"
+./build/mac-arm64/zen --batch --emit=ir --interfaces tests/compiler/modules/discovery -- \
+    tests/compiler/modules/discovery/client.z "$out/one.ir" \
+    tests/compiler/modules/discovery/client.z "$out/two.ir"
 cmp "$out/one.ir" "$out/two.ir"
 ```
 
@@ -261,9 +281,9 @@ For a set of modules built together, `--batch-with-headers` accepts triples of s
 ```sh
 out=$(mktemp -d)
 ./build/mac-arm64/zen-native --batch-with-headers --jobs=2 --emit=c --interfaces "$out" -- \
-    tests/bootstrap/modules/span_caller.z "$out/caller.c" - \
-    tests/bootstrap/modules/spans.z "$out/spans.c" "$out/spans.zh"
-cmp "$out/spans.zh" tests/bootstrap/modules/spans.expected.zh
+    tests/compiler/modules/span_caller.z "$out/caller.c" - \
+    tests/compiler/modules/spans.z "$out/spans.c" "$out/spans.zh"
+cmp "$out/spans.zh" tests/compiler/modules/spans.expected.zh
 ```
 
 Workers parse the sources and stage declarations privately. The driver shares parsed interfaces across modules. Zen reuses each source AST for body checks and emission. A failed check discards the batch's staged outputs. Standalone `--emit=zh` still checks bodies. The native Make target requests ten workers by default. Larger sources and import catalogs get scheduled first. Diagnostics and publication follow argument order. Set `ZEN_JOBS=1` to run the same passes serially.
@@ -274,26 +294,29 @@ Use `--emit=mac-object` for a relocatable ARM64 object or `--emit=mac-arm64` to 
 
 ```sh
 out=$(mktemp -d)
-./build/mac-arm64/zen-object --emit=mac-object tests/bootstrap/zen_usize_arithmetic.z -o "$out/add.o"
+./build/mac-arm64/zen-object --emit=mac-object tests/compiler/zen_usize_arithmetic.z -o "$out/add.o"
 file "$out/add.o"
 otool -tv "$out/add.o"
-./build/mac-arm64/zen-object --emit=mac-arm64 tests/bootstrap/zen_usize_arithmetic.z -o "$out/add.s"
+./build/mac-arm64/zen-object --emit=mac-arm64 tests/compiler/zen_usize_arithmetic.z -o "$out/add.s"
 ```
 
 In a Mac build directory, `make check-zen-mac-object` builds `build/zen-object` and verifies that it reproduces every object. The equivalent assembly target is `make check-zen-mac-arm64`. Running `make check-zen-mac` compares the two system-linked executables, replays acceptance programs against C and runs the separate Zen linker checks. These checks run without Node.
 
-For small programs, [compare C and Zen](hello/README.md) with `./dev/hello/run 9`. It measures compile time, executable size, warm launch through exit and repeated calls inside a running process. The [end-to-end review](e2e-review.md) covers self-build timings and the import, ARM64 and generic regressions.
+For small programs, [compare C and Zen](bench/hello/README.md) with `./dev/bench/hello/run 9`. It measures compile time, executable size, warm launch through exit and repeated calls inside a running process. The [end-to-end review](../docs/reviews/e2e-review.md) covers self-build timings and the import, ARM64 and generic regressions.
 
 Run the [Mac benchmark](benchmark-mac) from the repository root after bootstrapping. The launcher compiles the [Zen runner](bench/main.z) to Mach-O in a temporary directory. Zen selects the builds, measures each run, verifies the outputs and [reports the timings](bench/samples.z). A [native bridge](bench/os.zh) supplies process launch, the monotonic clock and console I/O. Set `ZEN` or `ZEN_TREE_SITTER` to override the compiler or Tree-sitter library under `build/mac-arm64`.
 
 ```sh
 ./dev/benchmark-mac --package --runs=7
+ZEN_REBUILD=1 ./dev/benchmark-mac --package --runs=7
 ./dev/benchmark-mac --direct --runs=12 --profile
 ./dev/benchmark-mac --native
 ./dev/benchmark-mac --install --profile
 ```
 
-The package path times a fresh process running `zen build ./zen --target macos_arm64` through signed executable publication. The seed and Tree-sitter SDK are staged before timing. Package directory collection and byte comparison happen after each timed build. Profile mode is available on the direct and Make paths.
+The package path times a fresh process running `zen build . --target macos_arm64` through signed executable publication. The seed and Tree-sitter SDK are staged before timing. Package directory collection and byte comparison happen after each timed build. Profile mode is available on the direct and Make paths.
+
+The package benchmark's same-parent series can reuse Zen parse snapshots and objects after its first build. Promoting a new compiler changes its cache identity. Use `ZEN_REBUILD=1` to force every Zen batch module through parsing, checking, lowering and emission. The direct path always recompiles those modules. For a single build, `ZEN_BUILD_STATS=1 zen build . --target macos_arm64` reports build program and object reuse separately.
 
 For the Make paths use `--native` for `zen-native` or `--native --files` for `zen-native-files`. All four native benchmarks compile Tree-sitter once before timing, regenerate the interfaces and registry on every build and compare each timed executable with its parent. Set `--runs=N` to change the default of three builds per case.
 
@@ -308,11 +331,11 @@ Adding `--profile` runs five full builds by phase (including linking and signing
 
 The default [comparison](bench/compare.z) rotates C, ARM64 assembly and Mach-O builds. This path includes Make startup for the [emission and link recipes](bench/compare.mk). The direct path launches `dev/zen-native` without Make. Use `--install` with the comparison to keep the verified assembly and object builds alongside the C-built compiler. The optional `--profile` times all three compiler binaries producing the same C, assembly and Mach-O files. It checks every output against the reference. These extra timings exclude assembly and linking. Full and cached self-builds include the linker and any required compilation or assembly.
 
-See [measured self-builds](self-build.md#zen-linked-mac-self-builds) and [execution coverage by target](target-coverage.md).
+See [measured self-builds](bench/README.md#zen-linked-mac-self-builds) and [execution coverage by target](../docs/target-coverage.md).
 
 ### Check the JS compiler
 
-Run `./dev/vm shell make -j2 check-zen-js` to exercise the [starter](../zen-starter/README.md), module linking, record layouts, runtime cases and JS self-build. The [Node test](../tests/bootstrap/check-js-compiler.mjs) links the generated modules, recompiles each compiler input and compares the bytes. The [native driver](../tests/bootstrap/check-js-inputs.c) supplies source, interfaces, headers and Tree-sitter snapshots. Use `check-zen-js-modules` for the quick module tests.
+Run `./dev/vm shell make -j2 check-zen-js` to exercise the [starter](../zen-starter/README.md), module linking, record layouts, runtime cases and JS self-build. The [Node test](../tests/compiler/check-js-compiler.mjs) links the generated modules, recompiles each compiler input and compares the bytes. The [native driver](../tests/compiler/check_js_inputs.z) supplies source, interfaces, headers and Tree-sitter snapshots. Use `check-zen-js-modules` for the quick module tests.
 
 ### Add a Zen backend
 
@@ -326,9 +349,9 @@ printf 'add* = (x: usize, y: usize) usize { x + y }\n' | ./build/mac-arm64/zen -
 1. In `src/compiler/my_format.z`, export a concrete `MyFormat*` record, a constructor `new_MyFormat* = (scope: EmitScope, table: Ptr<SignatureTable>) MyFormat { ... }` and the starred [`BackendTrait*<B>` methods](../src/compiler/backend.zh) in `MyFormat.impl(BackendTrait, { ... })`. The record owns any working storage. Borrow the lowered body during `emit`. Consume the record in `finish` to return an [`Artifact`](../src/compiler/artifact.z) or in `release` to discard it on failure. The [BodyList example](examples/body_list.z) uses a compiler text buffer to format function names and expression counts.
 2. For a new source file, add its path to [the module list](../src/compiler/modules) and its module name to `ZEN_GENERATED_EMITTERS` in the [Makefile](../Makefile). This links the module and generates its `.zh` interface. An emitter can also live in an existing module.
 3. Select `{MyFormat, new_MyFormat} = @pkg.local.my_format` in [imports.z](../src/registry/imports.z) and rebuild. The generator uses `@meta(BackendTrait).implementations()` to discover the visible implementations and registers `--emit=my-format` and `Output.MyFormat`. Use PascalCase receiver names. `TextIr` retains the historical flag `--emit=ir`.
-4. Run `make check-zen-registry` to [verify generation](../tests/bootstrap/check-registry.sh) through both compilers and execute the example in a temporary build. Run `make check-zen-targets` for the [coverage matrix](target-coverage.md). A new target shows — until the harness has an execution adapter for it.
+4. Run `make check-zen-registry` to [verify generation](../tests/compiler/check-registry.sh) through both compilers and execute the example in a temporary build. Run `make check-zen-targets` for the [coverage matrix](../docs/target-coverage.md). A new target shows — until the harness has an execution adapter for it.
 
-When updating a custom backend, import IDs and argument records from [operands](../src/compiler/operands.z) and operations from [ir](../src/compiler/ir.z). Read `body.expr(id).node` in place of the old checked expression and region pair. Calls carry their plan directly. Use `body.order(node)` for operand evaluation and the constructor's `scope.build` for target options. The [boundary test](../tests/bootstrap/check-ir-boundary.sh) compiles the emitters and a [builder client](../tests/bootstrap/compiler-builder.z) without the semantic body or lowering headers.
+When updating a custom backend, import IDs and argument records from [operands](../src/compiler/operands.z) and operations from [ir](../src/compiler/ir.z). Read `body.expr(id).node` in place of the old checked expression and region pair. Calls carry their plan directly. Use `body.order(node)` for operand evaluation and the constructor's `scope.build` for target options. The [boundary test](../tests/compiler/check-ir-boundary.sh) compiles the emitters and a [builder client](../tests/compiler/compiler-builder.z) without the semantic body or lowering headers.
 
 The registry test builds a temporary compiler with the extra backend and compiles this program.
 
@@ -347,13 +370,13 @@ add 3
 
 ### Write a standalone emitter
 
-The [Backend interface](../src/backends/module.d.ts) describes the version, target name, accepted operations and `emit(module)` method. The [decoder](../src/backends/module.js) provides maps keyed by function, type, value and step IDs. Each operation has its opcode, operand text and any evaluation annotations. Preserve source order, short-circuit branches, ownership and checked traps. Reject unsupported types and layouts inside the emitter. The driver rejects unknown versions and undeclared operations before calling it.
+The [Backend interface](ir/reader.d.ts) describes the version, target name, accepted operations and `emit(module)` method. The [decoder](ir/reader.js) provides maps keyed by constant, function, type, value and step IDs. Version 2 represents a static byte slice as `slice @s0`. Look up its read-only bytes with `module.constants.get("@s0")`. Each operation has its opcode, operand text and any evaluation annotations. Preserve source order, short-circuit branches, ownership and checked traps. Reject unsupported types and layouts inside the emitter. The driver rejects unknown versions and undeclared operations before calling it.
 
 For example, save this CommonJS module as `exports.cjs` to list exported symbols for a checked addition.
 
 ```js
 module.exports = {
-    version: 1,
+    version: 2,
     target: "list-exports",
     operations: new Set(["parameter", "integer", "checked_add", "return"]),
     emit(module) {
@@ -367,7 +390,7 @@ module.exports = {
 ```sh
 out=$(mktemp -d)
 echo 'probe* = (x: usize) usize { x + 2 }' > "$out/probe.z"
-node dev/emit.js --backend=./exports.cjs "$out/probe.z"
+node dev/ir/emit.js --backend=./exports.cjs "$out/probe.z"
 ```
 
 The output is `zen_probe`. Only load trusted modules. The external driver runs them as ordinary Node code. Compiler-registered selectors stay separate from this extension API.
@@ -375,10 +398,10 @@ The output is `zen_probe`. Only load trusted modules. The external driver runs t
 
 ## Time compiler builds and measure C coverage
 
-Run [the benchmark](benchmark-build.sh) from the Mac checkout. It copies the sources to a fresh directory on the VM disk and leaves the checkout's `build/` alone. The optional argument selects the number of Make jobs and defaults to two.
+Run [the benchmark](bench/bootstrap.sh) from the Mac checkout. It copies the sources to a fresh directory on the VM disk and leaves the checkout's `build/` alone. The optional argument selects the number of Make jobs and defaults to two.
 
 ```sh
-./dev/vm shell sh dev/benchmark-build.sh 2
+./dev/vm shell sh dev/bench/bootstrap.sh 2
 ```
 
 Compare the median of three runs on the same VM with the same tools. The clean build includes the C++ bootstrap. The next stages start with the bootstrap-built Zen compiler and existing host objects. The script times generating C (`make zen-self-c`) separately from compiling and linking it (`make build/zen-relinked`). The fixed-point check asks the new compiler to regenerate the compiler modules in one shared batch and compares the output byte for byte.
@@ -401,13 +424,13 @@ For Wasm execution, put `wat2wasm` on the guest PATH or pass `env WAT2WASM=/abso
 
 ## Benchmark consecutive self-builds
 
-See [Self-build measurements](self-build.md) for the baseline, profiles and source comparison.
+See [Self-build measurements](bench/README.md) for the baseline, profiles and source comparison.
 
-Run [the self-build benchmark](benchmark-self.sh) for the time from source to a linked compiler. Set `BATCH=1` to also compare two-worker batch emission.
+Run [the self-build benchmark](bench/self.sh) for the time from source to a linked compiler. Set `BATCH=1` to also compare two-worker batch emission.
 
 ```sh
-./dev/vm shell sh dev/benchmark-self.sh
-./dev/vm shell env BATCH=1 sh dev/benchmark-self.sh
+./dev/vm shell sh dev/bench/self.sh
+./dev/vm shell env BATCH=1 sh dev/bench/self.sh
 ```
 
 The script prepares a reference compiler once, then measures three generations per row with two jobs. In each same-toolchain row, the new executable builds the next generation. Every run starts without generated compiler C or its object files. The timer stops after linking. The script compares every generated module against the reference and checks that same-toolchain executables match their parents byte for byte.
@@ -417,22 +440,18 @@ The script prepares a reference compiler once, then measures three generations p
 
 ## Bootstrap primitives
 
-[`src/bootstrap/primitives.cpp`](../src/bootstrap/primitives.cpp) declares the names built into the C++ bootstrap. Its typed tables feed name lookup and scalar C spellings. Add a Zen smoke test and a relevant boundary case when introducing a primitive.
+[`src/stage0/primitives.cpp`](../src/stage0/primitives.cpp) declares the names built into the C++ bootstrap. Its typed tables feed name lookup and scalar C spellings. Add a Zen smoke test and a relevant boundary case when introducing a primitive.
 
 ```sh
 ./dev/vm shell make check-primitives
 ```
 
-The check compiles [`zen_primitives.z`](../tests/bootstrap/zen_primitives.z) through the normal CLI, links the emitted C with the [smoke-test driver](../tests/bootstrap/check-primitives.c), and runs the result. The [rejection fixtures](../tests/bootstrap/) are Zen files that exercise incorrect receivers, escaping local slices, and integer limits. The [test runner](../tests/bootstrap/check-primitives.sh) checks their diagnostics. A passing smoke test establishes the demonstrated bootstrap behavior. To record a feature as implemented in Zen, exercise its actual Zen definition through a caller.
+The check compiles [`zen_primitives.z`](../tests/compiler/zen_primitives.z) through the normal CLI, links the emitted C with the [smoke-test driver](../tests/compiler/check-primitives.c), and runs the result. The [rejection fixtures](../tests/compiler/) are Zen files that exercise incorrect receivers, escaping local slices, and integer limits. The [test runner](../tests/compiler/check-primitives.sh) checks their diagnostics. A passing smoke test establishes the demonstrated bootstrap behavior. To record a feature as implemented in Zen, exercise its actual Zen definition through a caller.
 
 ## Comments
 
 Use comments for constraints a reader or future maintainer needs to preserve. State who owns or frees a value, why an order matters, or which other file shares an ABI or data format. Put the contract beside the declaration and the reason for a workaround beside the workaround.
 
 For a cleanup, use `rg` to inventory comments across the source you are reviewing. Read each match in context. Delete paraphrases of the code and use a clearer name when it can carry the same information. Keep tool directives and any comment that explains a concrete obligation, invariant, or workaround.
-
-## Experiments
-
-- The `zen-v3-archive` folder beside the checkout contains the concurrency report (`concurrency/entropy.md`), its listings and runner, the video render sources, and the tensor graph sketch.
 
 For Zen syntax and compiler design, start in [the reference docs](../docs/README.md).

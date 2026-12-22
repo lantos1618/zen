@@ -1,5 +1,30 @@
 {AllocatorTrait, DynVec, dyn_vec} = @pkg.std.mem
 
+// One attempt reports the bytes accepted from the requested range. None
+// means the attempt failed. An implementation may accept a short prefix.
+WriterTrait*<W> = {
+    write_some: (self: W, text: Slice<u8>, start: usize, length: usize) Res<usize>
+}
+
+// Count from the start of this write, even for a subrange.
+WriteError* = { accepted*: usize }
+
+write_range_all* = <W: WriterTrait>(out: W, text: Slice<u8>, start: usize, length: usize) Res<void, WriteError> {
+    (text.len() < start || text.len() - start < length) ? Res.Err(WriteError(accepted: 0))
+    accepted :: usize = 0;
+    while(accepted < length, {
+        remaining = length - accepted;
+        count :: usize = out.write_some(text, start + accepted, remaining) ? | .Some(n) => n | .None => 0;
+        (count == 0 || remaining < count) ? Res.Err(WriteError(accepted: accepted))
+        accepted = accepted + count;
+    });
+    Res.Ok(void)
+}
+
+write_all* = <W: WriterTrait>(out: W, text: Slice<u8>) Res<void, WriteError> {
+    write_range_all<W>(out, text, 0, text.len())
+}
+
 // Capacity is a hint. Keep the original vector if a smaller allocation may still succeed.
 reserved_buffer* = <A: AllocatorTrait>(allocator: A, capacity: usize) DynVec<A> {
     dyn_vec<A>(allocator).reserve(capacity) ?

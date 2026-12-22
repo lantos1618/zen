@@ -4,7 +4,7 @@
 {function_symbol} = @pkg.local.link_name
 {Arguments, Assignment, FieldRef, ExprId, MemoryOp, ResultSlot, PayloadBinding, Tagged} = @pkg.local.operands
 {IrNode, BranchWhen, IrBranch, IrSelection, IrCallPlan, IrCallTarget, IrOrder,
- LoweredBody, IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm, IrMatch, IrGuard, IrTest, LiteralBytes, array_bytes} = @pkg.local.ir
+ LoweredBody, IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm, IrMatch, IrGuard, IrTest, Constants, ConstantId} = @pkg.local.ir
 {TypeCode, TypeId, BinaryOp, negative_magnitude} = @pkg.local.primitives
 {NativeBinding, CheckedSignature, TypeNode, SignatureTable} = @pkg.local.signature_table
 {Span} = @pkg.local.syntax
@@ -55,7 +55,7 @@ IrText = {
     | negate = "negate "
     | slice_type = "Slice<u8>"
     | owned_address_type = "owned_address"
-    | unit_type = "()"
+    | unit_type = "void"
 
     | type_decl = "type "
     | pointer = "ptr "
@@ -64,6 +64,9 @@ IrText = {
     | result_type = "result "
     | variant = "variant "
     | record = "record "
+    | js_object = "object "
+    | js_get = " [get]"
+    | js_set = " [set]"
     | fields_open = " {"
     | fields_close = "}"
 
@@ -74,6 +77,7 @@ IrText = {
     | quote = "\""
     | js_import = " = js.import("
     | c_symbol = " = c.symbol("
+    | gpu_intrinsic = " = gpu.intrinsic("
 
     | attribute_open = " ["
     | attribute_close = "]"
@@ -89,7 +93,11 @@ IrText = {
     | call = "call "
     | memory = "memory."
 
-    | bytes_open = "bytes("
+    | constant = "const @s"
+    | constant_width = ": ["
+    | constant_bytes = "]u8 = \""
+    | constant_end = "\"\n"
+    | constant_ref = "slice @s"
     | record_open = "record("
     | field = "field "
     | slot = " slot "
@@ -145,7 +153,7 @@ IrText = {
     | error_arm = "    err"
     | arm_return = " -> return "
 
-    | backend_header = "backend-ir 1\n"
+    | backend_header = "backend-ir 2\n"
     | tags = "tags t"
     | link = "link f"
 }
@@ -186,8 +194,10 @@ write_local = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: Span) C
 
 write_record_type = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, declaration: CheckedSignature) CompilerTextBuffer {
     variant = declaration.is_variant();
-    kind = writer.append_choice(variant, IrText.variant, IrText.record);
     source = signatures.declaration_source(declaration);
+    declaration.native.js_object() ? (writer.append_text(IrText.js_object).append_span(source, declaration.name)
+        .append_text(IrText.js_import).append_span(source, declaration.native.header).close_paren())
+    kind = writer.append_choice(variant, IrText.variant, IrText.record);
     output ::= kind.append_span(source, declaration.name).append_text(IrText.fields_open);
     index :: usize = 0;
     count = variant ? | true => declaration.constants.count | false => declaration.record.count;
@@ -246,7 +256,7 @@ write_signature = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, 
     source = signatures.declaration_source(signature);
     label = prefix.append_number(IrText.function_id, index).space();
     named = signature.is_nested() ?
-        | true => label.append_number(IrText.nested_name, signatures.nested_label(signature))
+        | true => label.append_number(IrText.nested_name, signature.nested_label())
         | false => label.append_span(source, signature.name);
     output ::= named.open_paren();
     slot :: usize = 0;
@@ -266,7 +276,11 @@ write_signature_details = (writer: CompilerTextBuffer, source: Slice<u8>, signat
     owner = write_type_attribute(exported, IrText.owner, signature.method_owner);
     instance = write_type_attribute(owner, IrText.specialization, signature.argument_type);
     (signature.native.symbol.end == 0) ? instance
-    binding = instance.append_choice(signature.native.javascript(), IrText.js_import, IrText.c_symbol)
+    signature.native.header.end == 0 ?
+        (instance.append_choice(signature.native.gpu(), IrText.gpu_intrinsic, IrText.c_symbol)
+            .append_span(source, signature.native.symbol).close_paren())
+    role = instance.append_if(IrText.js_get, signature.native.js_get()).append_if(IrText.js_set, signature.native.js_set());
+    binding = role.append_choice(signature.native.javascript(), IrText.js_import, IrText.c_symbol)
         .append_span(source, signature.native.header).comma_space();
     signature.native.js_member() ? (binding.append_text(IrText.quote).append_span(source, signature.name)
         .append_text(IrText.quote).close_paren())
@@ -293,7 +307,7 @@ start_ir_output = (signatures: Ptr<SignatureTable>) CompilerTextBuffer {
 
 write_call_target = (writer: CompilerTextBuffer, target: IrCallTarget) CompilerTextBuffer {
     target ?
-        | .Function(id) => writer.append_text(IrText.call).append_number(IrText.function_id, id.index)
+        | .Function(fn) => writer.append_text(IrText.call).append_number(IrText.function_id, fn.id.index)
         | .Memory(memory) => writer.append_text(IrText.memory).append_text(memory_name(memory.op))
 }
 
@@ -320,8 +334,16 @@ write_record = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, fields: Argu
     output.close_paren()
 }
 
-write_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, bytes: LiteralBytes) CompilerTextBuffer {
-    writer.append_text(IrText.bytes_open).append_literal(body, bytes, IrText.comma).close_paren()
+write_constants = (writer: CompilerTextBuffer, pool: Constants) CompilerTextBuffer {
+    out ::= writer;
+    index :: usize = 0;
+    while(index < pool.len() && !out.failed, {
+        span = pool.span(ConstantId(index: index));
+        out = out.append_number(IrText.constant, index).append_number(IrText.constant_width, span.end - span.begin)
+            .append_text(IrText.constant_bytes).append_escaped(pool.data, span).append_text(IrText.constant_end);
+        index = index + 1;
+    });
+    out
 }
 
 write_tagged_value = (writer: CompilerTextBuffer, value: Tagged) CompilerTextBuffer {
@@ -362,9 +384,8 @@ write_operation = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrN
         | .Decimal(literal) => writer.append_span(body.source, literal.span)
             .append_number(IrText.bits, literal.bits).append_text(IrText.attribute_close)
         | .Negate(value) => write_operand(writer, IrText.negate, value)
-        | .ByteArray(span) => write_literal(writer, body, array_bytes(span))
         | .Consume(value) => write_operand(writer, IrText.consume_value, value)
-        | .StaticBytes(bytes) => write_literal(writer, body, body.string_bytes(bytes))
+        | .Constant(id) => writer.append_number(IrText.constant_ref, id.index)
         | .Tagged(value) => write_tagged_value(writer, value)
         | .Record(fields) => write_record(writer, body, fields)
         | .Replace(op) => write_operands(writer, IrText.replace, op.place, op.replacement.value)
@@ -393,14 +414,22 @@ write_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, binding: Pa
     write_type(named, IrText.colon, binding.type_id)
 }
 
+test_prefix = (writer: CompilerTextBuffer, test: IrTest) CompilerTextBuffer {
+    test.kind ?
+        | .Boolean => writer
+        | .Result => writer.append_text(IrText.ok)
+        | _ => writer.append_text(IrText.present)
+}
+
 write_test = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, test: IrTest) CompilerTextBuffer {
-    prefix = writer.append_if(IrText.present, !test.is_boolean());
+    prefix = test_prefix(writer, test);
     write_binding(write_value(prefix, test.subject.value), body, test.binding)
 }
 
 write_selection = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
     bound = write_test(writer.append_text(IrText.select), body, selection.test);
-    on_true = write_operand(bound, IrText.then, selection.when_true);
+    bindings = write_binding(bound, body, selection.error);
+    on_true = write_operand(bindings, IrText.then, selection.when_true);
     write_operand(on_true, IrText.otherwise, selection.when_false)
 }
 
@@ -536,7 +565,7 @@ write_ir_body = (writer: MutPtr<CompilerTextBuffer>, index: usize, body: Ptr<Low
 }
 
 // Versioned extension stream includes exact cross-module symbols and tag bounds.
-// Keep the human-readable --emit=ir and embedded Output.TextIr unchanged.
+// Both text formats declare immutable byte constants before function bodies.
 start_backend_ir = (signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CompilerTextBuffer {
     output ::= start_ir_output(signatures).append_text(IrText.backend_header);
     // Embedded IR describes one body and still needs symbols for outside calls.
@@ -560,9 +589,21 @@ backend_declaration = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTabl
     function_symbol(prefix, signatures, signature).newline()
 }
 
-TextIr* = { writer:: CompilerTextBuffer }
+TextIr* = {
+    writer:: CompilerTextBuffer,
+
+    // Inspection requests both formats. The body stream is identical, so
+    // only the versioned symbol prelude needs a separate pass.
+    visit_body* = (self: MutPtr<TextIr>, index: usize, body: Ptr<LoweredBody>) void {
+        self.writer.failed ? void
+        write_ir_body(self.writer, index, body);
+    },
+    backend_view* = (self: Ptr<TextIr>, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        write_constants(start_backend_ir(table, deps), deps.constants()).append_buffer(self.writer).finish()
+    },
+}
 new_TextIr* = (scope: EmitScope, table: Ptr<SignatureTable>) TextIr {
-    TextIr(writer: start_ir_output(table))
+    TextIr(writer: compiler_text_buffer(table.mem()))
 }
 
 TextIr.impl(BackendTrait, {
@@ -572,24 +613,26 @@ TextIr.impl(BackendTrait, {
         write_ir_body(self.writer, index, body)
     },
     finish* = (self: TextIr, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
-        self.writer.finish()
+        write_constants(start_ir_output(table), deps.constants()).append_writer(self.writer).finish()
     },
-    release* = (self: TextIr) () { self.writer.release() }
+    release* = (self: TextIr) void { self.writer.release() }
 })
 
-BackendIr* = { writer:: CompilerTextBuffer }
+BackendIr* = { ir:: TextIr }
 new_BackendIr* = (scope: EmitScope, table: Ptr<SignatureTable>) BackendIr {
-    BackendIr(writer: compiler_text_buffer(table.mem()))
+    BackendIr(ir: new_TextIr(scope, table))
 }
 
 BackendIr.impl(BackendTrait, {
     include_callees* = (self: Ptr<BackendIr>) bool { false },
     supports* = (self: Ptr<BackendIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
     emit* = (self: MutPtr<BackendIr>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
-        write_ir_body(self.writer, index, body)
+        self.ir.emit(table, index, body)
     },
     finish* = (self: BackendIr, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
-        start_backend_ir(table, deps).append_writer(self.writer).finish()
+        result = self.ir.backend_view(table, deps);
+        self.ir.release();
+        result
     },
-    release* = (self: BackendIr) () { self.writer.release() }
+    release* = (self: BackendIr) void { self.ir.release() }
 })

@@ -1,0 +1,70 @@
+#!/bin/bash
+# std.process gives each request a fresh directory, a file limit and an alarm.
+# The router supplies a validated project directory and build arguments.
+set -euo pipefail
+zen=$1
+export PATH=$2 WAT2WASM=$3
+root=${4%/*}
+export ZEN_BUILD_CACHE=$4 ZEN_PLAY_BUILD="$root/$5"
+shift 5
+# Reject an oversized inspection separately before the OS file limit can
+# interrupt a working preview. A plain web request passes only its -O flag.
+if [[ $1 == inspect ]]; then
+    export ZEN_INSPECT_LIMIT=$2
+    set -- --inspect .inspect "$3"
+fi
+# Host configuration resolves imports only in the trusted project directory.
+ln "$ZEN_PLAY_BUILD/build.z" build.z
+[[ -x "$WAT2WASM" ]] || { echo 'Set WAT2WASM to the wat2wasm executable.' >&2; exit 1; }
+
+cleanup() { /bin/rm -rf -- .web .inspect; }
+timeout() {
+    trap - ALRM
+    if [[ -n ${child:-} ]]; then
+        kill -KILL -- "-$child" 2>/dev/null || :
+        wait "$child" 2>/dev/null || :
+    fi
+    cleanup
+    kill -ALRM "$$"
+}
+trap cleanup EXIT
+trap timeout ALRM
+
+# Give Zen and its assembler their own process group. Waiting on a background
+# job lets the shell handle the alarm immediately, even if the assembler stalls.
+set -m
+"$zen" build . --target web_wasm32 "$@" -o .web >.log 2>&1 &
+child=$!
+set +m
+if wait "$child"; then
+    set -- .web/*/targets/*
+    [[ $# == 1 && -d "$1" && ! -L "$1" ]] || { echo 'Expected one file collection.' >&2; exit 1; }
+    if [[ -d .inspect ]]; then : >.inspect/web; fi
+else
+    # The editor resolves a diagnostic by its project-relative module name.
+    job=$(pwd -P)
+    diagnostic() {
+        while IFS= read -r line; do printf '%s\n' "${line#"$job"/}"; done <.log
+    }
+    set -- .inspect/*
+    [[ -f "$1" ]] || { diagnostic; exit 1; }
+    # A missing entry point or a rejected Wasm operation must not discard
+    # a valid JS, IR or interface view. Never publish partial web products.
+    diagnostic >.inspect/web.error
+    mkdir -p .web/failed
+    set -- .web/failed
+fi
+unset child
+if [[ -d .inspect ]]; then mv .inspect "$1/.inspect"; fi
+# Commit the products and their matching inspection results in one rename.
+previews="$root/public/previews"
+token=$(mktemp -d .web/XXXXXXXXXXXX)
+id=${token##*/}
+[[ ! -e "$previews/$id" ]] || exit 1
+mv "$1" "$previews/$id"
+# Concurrent requests may already have pruned a previous result.
+(
+    cd "$previews" || exit 1
+    ls -t | tail -n +33 | while IFS= read -r old; do /bin/rm -rf -- "$old"; done
+) 2>/dev/null || :
+printf '/previews/%s' "$id"

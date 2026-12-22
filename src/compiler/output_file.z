@@ -1,0 +1,126 @@
+{memcpy, close, mkstemp, link, unlink, rename, strerror} = @pkg.local.posix
+{target} = @pkg.builtin
+{native_stat} = @pkg.local.native_host
+{raw_alloc, raw_free, raw_address, raw_string} = @pkg.local.zen_host_memory
+{write_output} = @pkg.local.zen_host_file
+
+Output = {
+    | stdout: i32 = 1
+    | stderr: usize = 2
+    | no_file: i32 = 2
+    | unsupported: i32 = 45
+    | invalid: i32 = 22
+    | exclusive: u32 = 4
+    | temporary = ".zen-output.XXXXXX"
+    | inspect = "zen-compiler: could not inspect output "
+    | regular = "zen-compiler: output is not a regular file: "
+    | allocate = "zen-compiler: could not allocate a temporary output path for "
+    | open = "zen-compiler: could not open output "
+    | write = "zen-compiler: could not write output "
+    | standard = "stdout\0"
+    | close = "zen-compiler: could not close output "
+    | publish = "zen-compiler: could not publish output "
+    | existing = "zen-compiler: batch output already exists: "
+}
+
+move_exclusive: (source: usize, destination: usize, flags: u32) i32 = ffi(c.symbol("zen_host_posix.h", "renamex_np"))
+last_error: () i32 = target.os ?
+    | .MacOS => ffi(.Load, c.symbol("errno.h", "__error"))
+    | .Linux => ffi(.Load, c.symbol("errno.h", "__errno_location"))
+    | _ => ffi(.Value, c.symbol("errno.h", "errno"))
+
+same_file = (first: FileIdentity, second: FileIdentity) bool {
+    first.memory != 0 ? first.memory == second.memory
+    first.known && second.known && first.device == second.device && first.inode == second.inode
+}
+
+report = (path: usize, message: Slice<u8>, error: i32) bool {
+    write_output(Output.stderr, message);
+    write_output(Output.stderr, raw_string(path));
+    error != 0 ? {
+        write_output(Output.stderr, ": ");
+        write_output(Output.stderr, raw_string(strerror(error)));
+        write_output(Output.stderr, "\n");
+        false
+    }
+    write_output(Output.stderr, "\n");
+    false
+}
+
+report_write_error = (path: usize, error: i32) bool {
+    name = path == 0 ? | true => raw_address(Output.standard) | false => path;
+    report(name, Output.write, error)
+}
+
+prepare_output = (file: MutPtr<OutputFile>, fresh: bool) bool {
+    file.replace(OutputFile(path: file.path, temporary_path: 0, fresh: fresh, published: false, identity: file.identity));
+    file.path == 0 ? true
+    stat = native_stat(-1, file.path);
+    !stat.ok ? {
+        error = last_error();
+        error == Output.no_file || report(file.path, Output.inspect, error)
+    }
+    !stat.regular ? report(file.path, Output.regular, 0)
+    fresh ? report(file.path, Output.existing, 0)
+    identity = FileIdentity(device: stat.device, inode: stat.inode, known: true, memory: 0);
+    file.replace(OutputFile(path: file.path, temporary_path: 0, fresh: false, published: false, identity: identity));
+    true
+}
+
+// The temporary must be on the same filesystem as the final name.
+open_output = (output: MutPtr<OutputFile>) i32 {
+    output.path == 0 ? Output.stdout
+    path = raw_string(output.path);
+    directory ::= path.len();
+    while(directory != 0 && path[directory - 1] != '/', { directory = directory - 1; });
+    template = raw_alloc(directory + Output.temporary.len() + 1);
+    template == 0 ? {
+        report(output.path, Output.allocate, 0);
+        -1
+    }
+    memcpy(template, output.path, directory);
+    memcpy(template + directory, raw_address(Output.temporary), Output.temporary.len());
+    fd = mkstemp(template);
+    fd < 0 ? {
+        report(output.path, Output.open, last_error());
+        raw_free(template);
+        -1
+    }
+    output.replace(OutputFile(path: output.path, temporary_path: template, fresh: output.fresh,
+        published: false, identity: output.identity));
+    fd
+}
+
+close_output = (file: MutPtr<OutputFile>, fd: i32) bool {
+    file.temporary_path == 0 || close(fd) == 0 || report(file.path, Output.close, last_error())
+}
+
+publish_new = (file: MutPtr<OutputFile>) bool {
+    moved = target.os ?
+        | .MacOS => move_exclusive(file.temporary_path, file.path, Output.exclusive)
+        | _ => -1;
+    moved == 0 ? {
+        raw_free(file.temporary_path);
+        file.replace(OutputFile(path: file.path, temporary_path: 0, fresh: true, published: true, identity: file.identity));
+        true
+    }
+    error = target.os ? | .MacOS => last_error() | _ => Output.unsupported;
+    error != Output.unsupported && error != Output.invalid ? false
+    link(file.temporary_path, file.path) == 0
+}
+
+publish_output = (file: MutPtr<OutputFile>) bool {
+    file.temporary_path == 0 ? true
+    ok = file.fresh ? | true => publish_new(file) | false => rename(file.temporary_path, file.path) == 0;
+    !ok ? report(file.path, Output.publish, last_error())
+    file.replace(OutputFile(path: file.path, temporary_path: file.temporary_path, fresh: file.fresh,
+        published: true, identity: file.identity));
+    true
+}
+
+discard_output = (file: OutputFile, rollback: bool) void {
+    file.fresh && file.published && rollback && unlink(file.path) == 0;
+    file.temporary_path == 0 ? void
+    (file.fresh || !file.published) && unlink(file.temporary_path) == 0;
+    raw_free(file.temporary_path)
+}

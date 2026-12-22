@@ -22,6 +22,7 @@ PatternAst* = { span*: Span, tag*: Span, binder*: Span, name*: Span }
 ArmAst* = { pattern*: PatternAst, value*: usize }
 CallAst* = { callee*: usize, arguments*: AstList, types*: AstList }
 MemberAst* = { receiver*: usize, name*: Span }
+MemberWriteAst* = { member*: MemberAst, value*: usize }
 NamedAst* = { name*: Span, value*: usize }
 IndexAst* = { receiver*: usize, index*: usize }
 ArrayAst* = { first*: usize, element*: Span, length*: Span }
@@ -36,7 +37,8 @@ BodyNode* =
     | Identifier | Number | Character | Text | Boolean | Unit | Scope | Function: usize
     | Group: usize | Negate: usize | Not: usize | Move: usize | Try: TryAst | Binary: BinaryAst
     | Member: MemberAst | Named: NamedAst | Index: IndexAst | Array: ArrayAst | Call: CallAst
-    | Meta: usize | MetaType: Span | InvalidOperator: Span | Unsupported
+    | Meta: usize | MetaType: Span | Comptime: usize | InvalidOperator: Span | Unsupported
+    | MemberWrite: MemberWriteAst
 
 BodyEntry* = { span*: Span, node*: BodyNode, next*: usize }
 BodySource* = {
@@ -87,7 +89,10 @@ BodySource* = {
             | _ => false
     },
     arguments* = (self: BodySource, id: usize) AstList {
-        self.node(id) ? | .Call(call) => call.arguments | _ => empty_list()
+        self.node(id) ?
+            | .Call(call) => call.arguments
+            | .MemberWrite(write) => AstList(span: self.span_at(write.value), first: write.value, last: write.value, count: 1)
+            | _ => empty_list()
     },
     type_arguments* = (self: BodySource, id: usize) AstList {
         self.node(id) ? | .Call(call) => call.types | _ => empty_list()
@@ -126,12 +131,13 @@ BodyReader = {
     // block construction does not search the same children a second time.
     sequence = (self: MutPtr<BodyReader>, parent: usize, field: u8) ParsedSequence {
         rows = self.rows;
+        parent == rows.len() ? ParsedSequence(list: empty_list(), tail: 0)
         end = rows.after_subtree(parent);
         first :: usize = 0;
         last :: usize = 0;
         count :: usize = 0;
         tail :: usize = 0;
-        row ::= rows.child(parent, field);
+        row ::= field == CstField.any ? | true => parent + CstLayout.row_width | false => rows.child(parent, field);
         while(row < end && !self.status.failed, {
             id = (field == CstField.arm) ? | true => self.arm(rows.child(row, CstField.any)) | false => self.read(row);
             !self.connect(last, id) ? self.failed_list()
@@ -154,8 +160,9 @@ BodyReader = {
     read = (self: MutPtr<BodyReader>, row: usize) usize {
         rows = self.rows;
         (self.status.failed || row == rows.len()) ? 0
-        rows.is_kind(row, CstKind.match_expression) ? self.read_match(row)
-        node = self.decode(row, rows[row]);
+        kind = rows[row];
+        kind == CstKind.match_expression ? self.read_match(row)
+        node = self.decode(row, kind);
         self.append(row, node)
     },
 
@@ -171,9 +178,10 @@ BodyReader = {
         (kind == CstKind.function) ? BodyNode.Function(rows.field_span(row, CstField.body).begin)
         (kind == CstKind.binary) ? self.binary(row)
         (kind == CstKind.call) ? self.call(row)
-        (kind == CstKind.member) ? self.member(row)
+        (kind == CstKind.member) ? BodyNode.Member(self.member(row))
         (kind == CstKind.parenthesized) ? BodyNode.Group(self.read(unwrapped(rows, row)))
         (kind == CstKind.meta_expression) ? BodyNode.Meta(self.read(rows.child(row, CstField.argument)))
+        (kind == CstKind.comptime_expression) ? BodyNode.Comptime(self.read(rows.child(row, CstField.value)))
         (kind == CstKind.typed_meta_argument) ? BodyNode.MetaType(rows.field_span(row, CstField.type))
         (kind == CstKind.consume_expression) ? BodyNode.Move(self.read(rows.child(row, CstField.value)))
         (kind == CstKind.unary) && rows.is_kind(rows.child(row, CstField.operator), CstKind.logical_not) ?
@@ -204,13 +212,23 @@ BodyReader = {
     local = (self: MutPtr<BodyReader>, row: usize) BodyNode {
         rows = self.rows;
         name = rows.child(row, CstField.target);
+        rows.is_kind(name, CstKind.member) ? self.member_write(row, name)
         !rows.is_kind(name, CstKind.identifier) ? BodyNode.Unsupported()
         op = rows.child(row, CstField.operator);
         marker = rows.next_child(row, name + CstLayout.row_width, CstField.any);
         mutable = rows.is_kind(op, CstKind.mutable_assignment) || rows.is_kind(marker, CstKind.mutable_marker);
-        !mutable && (marker != op || !rows.is_kind(op, CstKind.assignment)) ? BodyNode.Unsupported()
+        !mutable && !rows.is_kind(op, CstKind.assignment) ? BodyNode.Unsupported()
         value = self.read(rows.child(row, CstField.value));
         BodyNode.Local(LocalAst(name: rows.span_at(name), annotation: rows.field_span(row, CstField.type), value: value, mutable: mutable.as_usize()))
+    },
+
+    member_write = (self: MutPtr<BodyReader>, row: usize, target: usize) BodyNode {
+        rows = self.rows;
+        marker = rows.next_child(row, rows.after_subtree(target), CstField.any);
+        (!rows.is_kind(marker, CstKind.assignment) || rows.child(row, CstField.type) != rows.len()) ? BodyNode.Unsupported()
+        member = self.member(target);
+        value = self.read(rows.child(row, CstField.value));
+        BodyNode.MemberWrite(MemberWriteAst(member: member, value: value))
     },
 
     loop = (self: MutPtr<BodyReader>, row: usize) BodyNode {
@@ -252,32 +270,41 @@ BodyReader = {
         self.append(row, BodyNode.Arm(ArmAst(pattern: pattern, value: value)))
     },
 
+    // These expressions have fixed child order in the grammar. Follow each
+    // subtree to its next sibling once. Only calls may have type arguments.
     binary = (self: MutPtr<BodyReader>, row: usize) BodyNode {
         rows = self.rows;
-        op = rows.child(row, CstField.operator);
-        left = self.read(rows.child(row, CstField.left));
-        right = self.read(rows.child(row, CstField.right));
+        lhs = row + CstLayout.row_width;
+        op = rows.after_subtree(lhs);
+        left = self.read(lhs);
+        right = self.read(rows.after_subtree(op));
         BodyNode.Binary(BinaryAst(left: left, right: right, op: operator(rows, op), operator_span: rows.span_at(op)))
     },
 
     call = (self: MutPtr<BodyReader>, row: usize) BodyNode {
         rows = self.rows;
-        callee = self.read(rows.child(row, CstField.callee));
-        types = self.sequence(rows.child(row, CstField.type_arguments), CstField.any).list;
-        args = self.sequence(rows.child(row, CstField.arguments), CstField.any).list;
+        function = row + CstLayout.row_width;
+        callee = self.read(function);
+        next = rows.after_subtree(function);
+        generic = next < rows.len() && rows[next + CstLayout.row_field_offset] == CstField.type_arguments;
+        types = generic ? | true => self.sequence(next, CstField.any).list | false => empty_list();
+        arguments = generic ? | true => rows.after_subtree(next) | false => next;
+        args = self.sequence(arguments, CstField.any).list;
         BodyNode.Call(CallAst(callee: callee, arguments: args, types: types))
     },
 
-    member = (self: MutPtr<BodyReader>, row: usize) BodyNode {
+    member = (self: MutPtr<BodyReader>, row: usize) MemberAst {
         rows = self.rows;
-        receiver = self.read(rows.child(row, CstField.object));
-        BodyNode.Member(MemberAst(receiver: receiver, name: rows.field_span(row, CstField.property)))
+        object = row + CstLayout.row_width;
+        receiver = self.read(object);
+        MemberAst(receiver: receiver, name: rows.span_at(rows.after_subtree(object)))
     },
 
     named = (self: MutPtr<BodyReader>, row: usize) BodyNode {
         rows = self.rows;
-        value = self.read(rows.child(row, CstField.value));
-        BodyNode.Named(NamedAst(name: rows.field_span(row, CstField.name), value: value))
+        name = row + CstLayout.row_width;
+        value = self.read(rows.after_subtree(name));
+        BodyNode.Named(NamedAst(name: rows.span_at(name), value: value))
     },
 
     indexed = (self: MutPtr<BodyReader>, row: usize) BodyNode {

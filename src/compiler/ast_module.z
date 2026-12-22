@@ -1,5 +1,5 @@
 {TargetOs} = @pkg.local.build
-{builtin_import, valid_builtin, comptime_function, module_value, target_value, ImportScope, import_scope} = @pkg.local.ast_target
+{builtin_import, valid_builtin, comptime_function, module_value, target_value, initializer_value, ImportScope, import_scope} = @pkg.local.ast_target
 {Span, BindingOrigin, empty_span} = @pkg.local.syntax
 {Index, new_index} = @pkg.local.index
 {CstField, CstKind, CstLayout, child, span_at, is_kind, parent_at, after_subtree} = @pkg.local.cst_snapshot
@@ -21,11 +21,6 @@ AstId* = {
         self.replace(AstId(index: next));
         true
     },
-}
-
-has_ast_node* = (node: Res<AstId>) bool {
-    node ? .Some(_) => true
-    false
 }
 
 Form* = | Group | FunctionBody
@@ -52,6 +47,7 @@ Form* = | Group | FunctionBody
     | ConstantMember
     | VariantCase
     | Ffi
+    | GpuIntrinsic
     | CSymbol
     | JsImport
     | Assignment
@@ -76,7 +72,7 @@ parent_key = (key: usize, distance: usize) usize {
 // Readers see only AST keys. The missing key is length, distinct from the
 // module root (zero). An absent interface has no root.
 ModuleAst* = {
-    entries: Slice<u8>, base: usize, length: usize, bodies: Slice<u8>,
+    entries*: Slice<u8>, base*: usize, length*: usize, bodies*: Slice<u8>,
 
     view* = (self: Ptr<ModuleAst>) ModuleAst {
         ModuleAst(entries: self.entries, base: self.base, length: self.length, bodies: self.bodies)
@@ -152,6 +148,7 @@ ModuleAst* = {
 
     name* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.name) },
     member_name* = (self: Ptr<ModuleAst>, key: usize) Span { self.span(self.name(self.name(key))) },
+    initializer* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.initializer) },
     value* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.value) },
     parameters* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.parameters) },
     type_key* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.type) },
@@ -165,6 +162,7 @@ ModuleAst* = {
     arguments* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.arguments) },
     type_arguments* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.type_arguments) },
     property* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.property) },
+    meta_argument* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.argument) },
     module* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.module) },
     path_scope* = (self: Ptr<ModuleAst>, key: usize) u8 {
         key < self.length ? record_at<Entry>(self.entries, self.base + key).scope
@@ -200,6 +198,17 @@ ModuleAst* = {
     is_impl_signature* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImplSignature => true | _ => false },
     is_import_declaration* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImportDeclaration => true | _ => false },
     is_interface_boundary* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .InterfaceBoundary => true | _ => false },
+    is_source_boundary* = (self: Ptr<ModuleAst>, key: usize) bool {
+        self.is_interface_boundary(key) && record_at<Entry>(self.entries, self.base + key).role == CstField.source_boundary
+    },
+    has_header_boundary* = (self: Ptr<ModuleAst>) bool {
+        row ::= self.first(0);
+        while(row < self.len(), {
+            self.is_interface_boundary(row) && !self.is_source_boundary(row) ? true
+            row = self.next(row);
+        });
+        false
+    },
     is_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Member => true | _ => false },
     is_record* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Record => true | _ => false },
     is_signature* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Signature => true | _ => false },
@@ -211,11 +220,12 @@ ModuleAst* = {
     is_record_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .RecordMember => true | _ => false },
     is_number* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Number => true | _ => false },
     is_string* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .String => true | _ => false },
-    is_constant_group* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ConstantGroup => true | _ => false },
+    is_constant_value* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ConstantGroup => true | .String => true | _ => false },
     is_constant_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ConstantMember => true | _ => false },
     is_variant_case* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .VariantCase => true | _ => false },
     is_ffi* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Ffi => true | _ => false },
     is_js_import* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .JsImport => true | _ => false },
+    is_gpu_intrinsic* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .GpuIntrinsic => true | _ => false },
     is_c_symbol* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .CSymbol => true | _ => false },
     is_array_literal* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ArrayLiteral => true | _ => false },
     is_named_argument* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .NamedArgument => true | _ => false },
@@ -285,6 +295,7 @@ classify = (kind: u8) Form {
     (kind == CstKind.constant_member) ? Form.ConstantMember()
     (kind == CstKind.variant_case) ? Form.VariantCase()
     (kind == CstKind.ffi) ? Form.Ffi()
+    (kind == CstKind.gpu_intrinsic) ? Form.GpuIntrinsic()
     (kind == CstKind.c_symbol) ? Form.CSymbol()
     (kind == CstKind.js_import) ? Form.JsImport()
     (kind == CstKind.assignment) ? Form.Assignment()
@@ -314,7 +325,8 @@ AstBuilder* = {
                 field == CstField.type_arguments || field == CstField.result;
             nested = kind == CstKind.declaration_statement ||
                 (kind == CstKind.parenthesized && rows.is_kind(rows.child(row, CstField.any), CstKind.function));
-            needed = signature || nested || kind == CstKind.call || field == CstField.callee ||
+            needed = signature || nested || kind == CstKind.call || kind == CstKind.array_literal || field == CstField.callee ||
+                (field == CstField.argument && kind == CstKind.identifier) ||
                 (field == CstField.property && rows.parent_at(row) + CstLayout.row_width == start);
             choice = (kind == CstKind.match_expression) ?
                 | true => target_value(input.text, rows, row, self.os)
@@ -347,6 +359,9 @@ AstBuilder* = {
         kind == CstKind.import_declaration && builtin_import(rows, row) &&
             valid_builtin(input.text, rows, row) ? true
         kind == CstKind.declaration && comptime_function(input.text, rows, row) ? true
+        ((kind == CstKind.match_expression || kind == CstKind.parenthesized) &&
+            (role == CstField.initializer || (role == CstField.value && rows.is_kind(rows.parent_at(row), CstKind.declaration)))) ?
+            self.foreign_initializer(input, row, parent, role)
         ((kind == CstKind.match_expression && role == CstField.discriminant) ||
             (role == CstField.module && (kind == CstKind.call || kind == CstKind.match_expression))) ?
             self.target_expression(input, row, parent, role)
@@ -374,6 +389,21 @@ AstBuilder* = {
         width = self.entries.len() - index;
         (expected == width) || self.entries.set_mut(index, Entry(span: span, distance: distance, width: width,
             form: form, role: role, scope: scope, exported: exported.as_usize(), root: root))
+    },
+
+    // Only the selected adapter enters this declaration. Copy its original
+    // children with their own source ranges for symbol diagnostics.
+    foreign_initializer = (self: MutPtr<AstBuilder>, input: Input, row: usize, parent: usize, role: u8) bool {
+        rows = input.rows;
+        value = initializer_value(input.text, rows, row, self.os);
+        selected = rows.is_kind(value, CstKind.ffi);
+        width = selected ? | true => (rows.after_subtree(value) - value) / CstLayout.row_width | false => 1;
+        form = selected ? | true => Form.Ffi() | false => Form.Group();
+        span = selected ? | true => rows.span_at(value) | false => rows.span_at(row);
+        index = self.entries.len() - input.base;
+        !self.entries.push_mut(Entry(span: span, distance: index - parent,
+            width: width, form: form, role: role, scope: ImportScope.declared, exported: 0, root: 0)) ? false
+        !selected || self.children(input, value + CstLayout.row_width, rows.after_subtree(value), index)
     },
 
     // A selected module has the same path and identifier shape as a static
@@ -439,7 +469,7 @@ ast_builder* = (mem: SystemAllocator, os: TargetOs) AstBuilder {
     AstBuilder(os: os, entries: records<Entry>(mem), bodies: records<BodyEntry>(mem), mem: mem, selections: dyn_vec(mem))
 }
 
-release_ast_builder* = (arena: AstBuilder) () {
+release_ast_builder* = (arena: AstBuilder) void {
     arena.selections.release();
     arena.entries.release();
     arena.bodies.release()
@@ -509,6 +539,23 @@ range_width = () usize {
     record_bytes<ImportedRange>(empty).len()
 }
 
+// These are the exact text ranges selected for this module in import order.
+import_span* = (ranges: Slice<u8>, index: usize) Span { record_at<ImportedRange>(ranges, index).text }
+import_count* = (ranges: Slice<u8>) usize { ranges.len() / range_width() }
+
+// Estimate batch work without copying shared header text into each job.
+imported_text_length* = (ranges: Slice<u8>) usize {
+    count = ranges.len() / range_width();
+    total :: usize = 0;
+    i :: usize = 0;
+    while(i < count, {
+        span = record_at<ImportedRange>(ranges, i).text;
+        total = total + (span.end - span.begin);
+        i = i + 1;
+    });
+    total
+}
+
 // Standalone compilations own every header. In a batch skip whole ASTs
 // assigned to another job without walking any of their declarations.
 reused_header_length* = (ranges: Slice<u8>, index: usize) usize {
@@ -517,6 +564,7 @@ reused_header_length* = (ranges: Slice<u8>, index: usize) usize {
     (range.validate == 0) ? range.tree.length
     0
 }
+
 
 binding_origin* = (ranges: Slice<u8>, name: Span) BindingOrigin {
     count = ranges.len() / range_width();
@@ -560,3 +608,5 @@ append_interfaces = (initial: DynVec<SystemAllocator>, root: Entry, shared: Slic
     });
     CatalogAst(entries: entries, range: ModuleRange(base: 0, length: root.width), valid: ready)
 }
+
+empty_module_ast* = () ModuleAst { ModuleAst(entries: "", base: 0, length: 0, bodies: "") }

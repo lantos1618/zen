@@ -75,18 +75,17 @@ rgb = (r: u8, g: u8, b: u8) Color { Color(r: r, g: g, b: b) }
 Canvas = {
     renderer: SDL_Renderer, night: bool, failed: bool,
 
-    check = (c: MutPtr<Canvas>, status: i32) () {
-        status == 0 ? ()
+    check = (c: MutPtr<Canvas>, status: i32) void {
+        status == 0 ? void
         c.replace(Canvas(renderer: c.renderer, night: c.night, failed: true));
-        ()
     },
-    ink = (c: MutPtr<Canvas>, sunset: Color, moonlight: Color) () {
+    ink = (c: MutPtr<Canvas>, sunset: Color, moonlight: Color) void {
         color = c.night ? | true => moonlight | false => sunset;
         status = SDL_SetRenderDrawColor(c.renderer, color.r, color.g, color.b, 255);
         c.check(status)
     },
-    fill = (c: MutPtr<Canvas>, x: i32, y: i32, w: i32, h: i32) () {
-        (w == 0 || h == 0) ? ()
+    fill = (c: MutPtr<Canvas>, x: i32, y: i32, w: i32, h: i32) void {
+        (w == 0 || h == 0) ? void
         rect = SDL_Rect(x: x, y: y, w: w, h: h);
         status = SDL_RenderFillRect(c.renderer, rect);
         c.check(status)
@@ -99,7 +98,7 @@ sunset = (step: u8) Color {
     rgb(211 + low, 98 + low * 3, 142 - low)
 }
 
-gradient = (c: MutPtr<Canvas>) () {
+gradient = (c: MutPtr<Canvas>) void {
     step :: u8 = 0;
     y :: i32 = 0;
     while(y < Display.horizon, {
@@ -115,7 +114,6 @@ gradient = (c: MutPtr<Canvas>) () {
         step = step + 1;
         y = y + 2;
     });
-    ()
 }
 
 wave = (t: i32, peak: i32) i32 {
@@ -124,7 +122,7 @@ wave = (t: i32, peak: i32) i32 {
     peak * 2 - phase
 }
 
-sky = (c: MutPtr<Canvas>, frame: i32) () {
+sky = (c: MutPtr<Canvas>, frame: i32) void {
     c.ink(rgb(255, 208, 169), rgb(172, 249, 255));
     i :: i32 = 0;
     while(i < 60, {
@@ -155,10 +153,9 @@ sky = (c: MutPtr<Canvas>, frame: i32) () {
         c.fill(x + 42, y + 4, length / 2, 1);
         i = i + 1;
     });
-    ()
 }
 
-lake = (c: MutPtr<Canvas>, frame: i32) () {
+lake = (c: MutPtr<Canvas>, frame: i32) void {
     c.ink(rgb(210, 111, 120), rgb(78, 148, 180));
     i :: i32 = 0;
     while(i < 142, {
@@ -183,11 +180,10 @@ lake = (c: MutPtr<Canvas>, frame: i32) () {
         c.fill(x - w, Display.horizon + depth, w * 2, 2);
         depth = depth + 4;
     });
-    ()
 }
 
 // Three overlapping ridges leave a valley around the reflection.
-ridges = (c: MutPtr<Canvas>) () {
+ridges = (c: MutPtr<Canvas>) void {
     x :: i32 = 0;
     c.ink(rgb(185, 99, 124), rgb(55, 94, 157));
     while(x < Display.width, {
@@ -209,10 +205,9 @@ ridges = (c: MutPtr<Canvas>) () {
         c.fill(x, Display.horizon - height, 1, height + 4);
         x = x + 1;
     });
-    ()
 }
 
-pine = (c: MutPtr<Canvas>, x: i32, y: i32, height: i32) () {
+pine = (c: MutPtr<Canvas>, x: i32, y: i32, height: i32) void {
     c.fill(x - 1, y - height, 2, height);
     row :: i32 = 1;
     tier = height / 5;
@@ -221,10 +216,9 @@ pine = (c: MutPtr<Canvas>, x: i32, y: i32, height: i32) () {
         c.fill(x - span, y - height + row, span * 2 + 1, 1);
         row = row + 1;
     });
-    ()
 }
 
-lantern = (c: MutPtr<Canvas>, x: i32, y: i32) () {
+lantern = (c: MutPtr<Canvas>, x: i32, y: i32) void {
     c.ink(rgb(255, 103, 52), rgb(249, 88, 69));
     c.fill(x - 3, y, 7, 10);
     c.fill(x - 4, y + 2, 9, 6);
@@ -233,7 +227,7 @@ lantern = (c: MutPtr<Canvas>, x: i32, y: i32) () {
     c.fill(x, y + 11, 1, 4)
 }
 
-gate = (c: MutPtr<Canvas>) () {
+gate = (c: MutPtr<Canvas>) void {
     c.ink(rgb(37, 23, 56), rgb(11, 15, 41));
     c.fill(54, 70, 11, 95);
     c.fill(121, 70, 11, 95);
@@ -277,7 +271,7 @@ shore_height = (x: i32) i32 {
     rise * rise / 255 + wave(x, 17)
 }
 
-shore = (c: MutPtr<Canvas>) () {
+shore = (c: MutPtr<Canvas>) void {
     c.ink(rgb(27, 20, 48), rgb(10, 15, 38));
     x :: i32 = 0;
     while(x < Display.width, {
@@ -300,10 +294,9 @@ shore = (c: MutPtr<Canvas>) () {
         c.fill(93 - width, y, width * 2, 1 + i / 5);
         i = i + 1;
     });
-    ()
 }
 
-bird = (c: MutPtr<Canvas>, x: i32, y: i32, tick: i32) () {
+bird = (c: MutPtr<Canvas>, x: i32, y: i32, tick: i32) void {
     wing = wave(tick / 4, 8) / 3 - 1;
     c.fill(x - 1, y, 3, 2);
     c.fill(x - 3, y + wing, 2, 1);
@@ -312,7 +305,7 @@ bird = (c: MutPtr<Canvas>, x: i32, y: i32, tick: i32) () {
     c.fill(x + 4, y + 2 * wing, 2, 1)
 }
 
-wildlife = (c: MutPtr<Canvas>, tick: i32) () {
+wildlife = (c: MutPtr<Canvas>, tick: i32) void {
     c.ink(rgb(53, 32, 80), rgb(13, 20, 54));
     x = (tick / 4 + 226) % 512 - 39;
     y = wave(tick / 8, 16) + 47;
@@ -329,11 +322,10 @@ wildlife = (c: MutPtr<Canvas>, tick: i32) () {
         c.fill(side + dx, 128 + i * 43 % 69 + dy, size, size);
         i = i + 1;
     });
-    ()
 }
 
-fireflies = (c: MutPtr<Canvas>, tick: i32, light: Point) () {
-    light.x < 0 ? ()
+fireflies = (c: MutPtr<Canvas>, tick: i32, light: Point) void {
+    light.x < 0 ? void
     c.ink(rgb(255, 244, 154), rgb(149, 255, 221));
     i :: i32 = 0;
     while(i < 8, {
@@ -345,7 +337,6 @@ fireflies = (c: MutPtr<Canvas>, tick: i32, light: Point) () {
         c.fill(x, y - glow, 1, 1 + glow * 2);
         i = i + 1;
     });
-    ()
 }
 
 frame = (renderer: SDL_Renderer, tick: i32, controls: Controls) bool {
@@ -365,12 +356,11 @@ frame = (renderer: SDL_Renderer, tick: i32, controls: Controls) bool {
     true
 }
 
-pace = (start: u32) () {
+pace = (start: u32) void {
     end = SDL_GetTicks();
-    end < start ? () // The SDL millisecond counter wrapped.
+    end < start ? void // The SDL millisecond counter wrapped.
     elapsed = end - start;
     elapsed < Display.frame_ms ? SDL_Delay(Display.frame_ms - elapsed)
-    ()
 }
 
 run = (window: SDL_Window, renderer: SDL_Renderer) u8 {
@@ -391,14 +381,12 @@ run = (window: SDL_Window, renderer: SDL_Renderer) u8 {
     0
 }
 
-destroy_renderer = (renderer: SDL_Renderer) () {
+destroy_renderer = (renderer: SDL_Renderer) void {
     renderer.address != 0 ? SDL_DestroyRenderer(renderer)
-    ()
 }
 
-destroy_window = (window: SDL_Window) () {
+destroy_window = (window: SDL_Window) void {
     window.address != 0 ? SDL_DestroyWindow(window)
-    ()
 }
 
 open = () u8 {

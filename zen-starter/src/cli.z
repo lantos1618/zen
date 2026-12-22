@@ -1,11 +1,9 @@
 {ticket, triage_ticket} = @pkg.local.starter
+{println} = @pkg.std.stdout
 
-write_slice: (fd: usize, bytes: Slice<u8>) bool
-ffi.bind(write_slice, c.symbol("zen_host_file.h", "zen_host_write_slice"))
-
-main = () u8 {
+main* = () u8 {
     action = triage_ticket(ticket(false, true));
     action != 1 ? 1
-    write_slice(1, "Queue for support\n") ? 0
+    println("Queue for support") ? 0
     1
 }

@@ -1,0 +1,482 @@
+{Span, empty_span} = @pkg.local.syntax
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{TypeId, TypeCode} = @pkg.local.primitives
+{Specialization, ArgumentSource} = @pkg.local.sema_generics
+{AstId} = @pkg.local.ast_module
+{argument_file, retained_info, borrow_table, Parameters, ConstantMembers, ConstantValue, RecordFields, NativeBinding, NativeAbi, math_operation,
+ DeclarationOrigin, TypeNode, TypeForm, ResultCases, NominalType, SourceFile, declaration_file, source_text} = @pkg.local.signature_table
+{records, into_storage} = @pkg.local.storage
+{render} = @pkg.local.registry
+
+// Keep only spelling ranges used by the emitters. Parameter names, comments,
+// source bodies and the values of unrelated constants have no wire form.
+binding_file = (entry: CheckedSignature) SourceFile {
+    entry.is_nominal() && !entry.native.js_object() ? SourceFile.Local()
+    declaration_file(entry.origin)
+}
+
+table_spellings = (pool: MutPtr<Spellings>, table: Ptr<SignatureTable>) bool {
+    applied = table.specialization();
+    !pool.add(argument_file(applied.argument_source), applied.argument) ? false
+    index :: usize = 0;
+    while(index < table.len(), {
+        entry = table.at(index);
+        file = declaration_file(entry.origin);
+        native = binding_file(entry);
+        !pool.add(file, entry.name) || !pool.add(native, entry.native.header) || !pool.add(native, entry.native.symbol) ? false
+        slot :: usize = 0;
+        while(slot < entry.record.count, {
+            !pool.add(file, table.field(entry.record, slot).name) ? false
+            slot = slot + 1;
+        });
+        while(entry.is_variant() && slot < entry.constants.count, {
+            !pool.add(file, table.constant(entry.constants, slot).name) ? false
+            slot = slot + 1;
+        });
+        index = index + 1;
+    });
+    true
+}
+
+// Native and declaration tags have explicit encodings. These exhaustiveness
+// checks also catch new variants when extending a backend.
+NativeAbiTag = {
+    | Exact: u8 = 0 | Allocation: u8 = 1 | Release: u8 = 2
+    | ByteIO: u8 = 3 | Digest32: u8 = 4 | JavaScript: u8 = 5
+    | JavaScriptMember: u8 = 6 | Callback: u8 = 7 | CallbackType: u8 = 8
+    | CImport: u8 = 9 | Opaque: u8 = 10 | OpaqueTag: u8 = 11
+    | ConstOpaque: u8 = 12 | ConstOpaqueTag: u8 = 13 | Struct: u8 = 14
+    | Tag: u8 = 15 | Union: u8 = 16 | UnionTag: u8 = 17
+    | UnionRead: u8 = 18 | UnionWrite: u8 = 19 | Cell: u8 = 20 | GpuIntrinsic: u8 = 21
+    | Math: u8 = 22
+    | JavaScriptObject: u8 = 23
+    | JavaScriptGet: u8 = 24
+    | JavaScriptSet: u8 = 25
+    | Buffer: u8 = 26 | ByteRange: u8 = 27 | Load: u8 = 28 | Value: u8 = 29
+}
+
+abi_tag = (value: NativeAbi) u8 {
+    value ?
+        | .Exact => NativeAbiTag.Exact
+        | .GpuIntrinsic => NativeAbiTag.GpuIntrinsic
+        | .Math => NativeAbiTag.Math
+        | .Allocation => NativeAbiTag.Allocation
+        | .Release => NativeAbiTag.Release
+        | .ByteIO => NativeAbiTag.ByteIO
+        | .Digest32 => NativeAbiTag.Digest32
+        | .JavaScript => NativeAbiTag.JavaScript
+        | .JavaScriptMember => NativeAbiTag.JavaScriptMember
+        | .JavaScriptObject => NativeAbiTag.JavaScriptObject
+        | .JavaScriptGet => NativeAbiTag.JavaScriptGet
+        | .JavaScriptSet => NativeAbiTag.JavaScriptSet
+        | .Callback => NativeAbiTag.Callback
+        | .CallbackType => NativeAbiTag.CallbackType
+        | .CImport => NativeAbiTag.CImport
+        | .Opaque => NativeAbiTag.Opaque
+        | .OpaqueTag => NativeAbiTag.OpaqueTag
+        | .ConstOpaque => NativeAbiTag.ConstOpaque
+        | .ConstOpaqueTag => NativeAbiTag.ConstOpaqueTag
+        | .Struct => NativeAbiTag.Struct
+        | .Tag => NativeAbiTag.Tag
+        | .Union => NativeAbiTag.Union
+        | .UnionTag => NativeAbiTag.UnionTag
+        | .UnionRead => NativeAbiTag.UnionRead
+        | .UnionWrite => NativeAbiTag.UnionWrite
+        | .Cell => NativeAbiTag.Cell
+        | .Buffer => NativeAbiTag.Buffer
+        | .ByteRange => NativeAbiTag.ByteRange
+        | .Load => NativeAbiTag.Load
+        | .Value => NativeAbiTag.Value
+}
+
+read_abi = (reader: MutPtr<IrReader>) NativeAbi {
+    code = reader.byte();
+    code == NativeAbiTag.GpuIntrinsic ? NativeAbi.GpuIntrinsic()
+    code == NativeAbiTag.Math ? NativeAbi.Math()
+    code == NativeAbiTag.Exact ? NativeAbi.Exact()
+    code == NativeAbiTag.Allocation ? NativeAbi.Allocation()
+    code == NativeAbiTag.Release ? NativeAbi.Release()
+    code == NativeAbiTag.ByteIO ? NativeAbi.ByteIO()
+    code == NativeAbiTag.Digest32 ? NativeAbi.Digest32()
+    code == NativeAbiTag.JavaScript ? NativeAbi.JavaScript()
+    code == NativeAbiTag.JavaScriptMember ? NativeAbi.JavaScriptMember()
+    code == NativeAbiTag.JavaScriptObject ? NativeAbi.JavaScriptObject()
+    code == NativeAbiTag.JavaScriptGet ? NativeAbi.JavaScriptGet()
+    code == NativeAbiTag.JavaScriptSet ? NativeAbi.JavaScriptSet()
+    code == NativeAbiTag.Callback ? NativeAbi.Callback()
+    code == NativeAbiTag.CallbackType ? NativeAbi.CallbackType()
+    code == NativeAbiTag.CImport ? NativeAbi.CImport()
+    code == NativeAbiTag.Opaque ? NativeAbi.Opaque()
+    code == NativeAbiTag.OpaqueTag ? NativeAbi.OpaqueTag()
+    code == NativeAbiTag.ConstOpaque ? NativeAbi.ConstOpaque()
+    code == NativeAbiTag.ConstOpaqueTag ? NativeAbi.ConstOpaqueTag()
+    code == NativeAbiTag.Struct ? NativeAbi.Struct()
+    code == NativeAbiTag.Tag ? NativeAbi.Tag()
+    code == NativeAbiTag.Union ? NativeAbi.Union()
+    code == NativeAbiTag.UnionTag ? NativeAbi.UnionTag()
+    code == NativeAbiTag.UnionRead ? NativeAbi.UnionRead()
+    code == NativeAbiTag.UnionWrite ? NativeAbi.UnionWrite()
+    code == NativeAbiTag.Cell ? NativeAbi.Cell()
+    code == NativeAbiTag.Buffer ? NativeAbi.Buffer()
+    code == NativeAbiTag.ByteRange ? NativeAbi.ByteRange()
+    code == NativeAbiTag.Load ? NativeAbi.Load()
+    code == NativeAbiTag.Value ? NativeAbi.Value()
+    reader.fail();
+    NativeAbi.Exact()
+}
+
+DeclarationOriginTag = {
+    | Implementation: u8 = 0 | Nested: u8 = 1 | Header: u8 = 2
+    | HeaderGeneric: u8 = 3 | HeaderTemplate: u8 = 4 | InterfaceRecord: u8 = 5
+    | InterfaceTemplate: u8 = 6 | InterfaceMethod: u8 = 7 | InterfaceConstant: u8 = 8
+    | InterfaceFunction: u8 = 9 | InterfaceDependency: u8 = 10 | InterfaceSupport: u8 = 11
+}
+
+origin_tag = (value: DeclarationOrigin) u8 {
+    value ?
+        | .Implementation => DeclarationOriginTag.Implementation
+        | .Nested(_) => DeclarationOriginTag.Nested
+        | .Header => DeclarationOriginTag.Header
+        | .HeaderGeneric => DeclarationOriginTag.HeaderGeneric
+        | .HeaderTemplate => DeclarationOriginTag.HeaderTemplate
+        | .InterfaceRecord => DeclarationOriginTag.InterfaceRecord
+        | .InterfaceTemplate => DeclarationOriginTag.InterfaceTemplate
+        | .InterfaceMethod => DeclarationOriginTag.InterfaceMethod
+        | .InterfaceConstant => DeclarationOriginTag.InterfaceConstant
+        | .InterfaceFunction => DeclarationOriginTag.InterfaceFunction
+        | .InterfaceDependency => DeclarationOriginTag.InterfaceDependency
+        | .InterfaceSupport => DeclarationOriginTag.InterfaceSupport
+}
+
+read_origin = (reader: MutPtr<IrReader>) DeclarationOrigin {
+    code = reader.byte();
+    code == DeclarationOriginTag.Implementation ? DeclarationOrigin.Implementation()
+    code == DeclarationOriginTag.Nested ? DeclarationOrigin.Nested(reader.word())
+    code == DeclarationOriginTag.Header ? DeclarationOrigin.Header()
+    code == DeclarationOriginTag.HeaderGeneric ? DeclarationOrigin.HeaderGeneric()
+    code == DeclarationOriginTag.HeaderTemplate ? DeclarationOrigin.HeaderTemplate()
+    code == DeclarationOriginTag.InterfaceRecord ? DeclarationOrigin.InterfaceRecord()
+    code == DeclarationOriginTag.InterfaceTemplate ? DeclarationOrigin.InterfaceTemplate()
+    code == DeclarationOriginTag.InterfaceMethod ? DeclarationOrigin.InterfaceMethod()
+    code == DeclarationOriginTag.InterfaceConstant ? DeclarationOrigin.InterfaceConstant()
+    code == DeclarationOriginTag.InterfaceFunction ? DeclarationOrigin.InterfaceFunction()
+    code == DeclarationOriginTag.InterfaceDependency ? DeclarationOrigin.InterfaceDependency()
+    code == DeclarationOriginTag.InterfaceSupport ? DeclarationOrigin.InterfaceSupport()
+    reader.fail();
+    DeclarationOrigin.Implementation()
+}
+
+ArgumentSourceTag = {
+    | Local: u8 = 0 | Header: u8 = 1 | Interface: u8 = 2
+}
+
+argument_tag = (value: ArgumentSource) u8 {
+    value ?
+        | .Local => ArgumentSourceTag.Local
+        | .Header => ArgumentSourceTag.Header
+        | .Interface => ArgumentSourceTag.Interface
+}
+
+read_argument = (reader: MutPtr<IrReader>) ArgumentSource {
+    code = reader.byte();
+    code == ArgumentSourceTag.Local ? ArgumentSource.Local()
+    code == ArgumentSourceTag.Header ? ArgumentSource.Header()
+    code == ArgumentSourceTag.Interface ? ArgumentSource.Interface()
+    reader.fail();
+    ArgumentSource.Local()
+}
+
+// Parameters, fields and case tags follow their signature. Their runtime
+// ranges are computed from the decoded rows, never from untrusted offsets.
+write_entry = (out: MutPtr<IrWriter>, table: Ptr<SignatureTable>, entry: CheckedSignature) bool {
+    body = (entry.body != 0).as_usize();
+    tags :: usize = entry.is_variant() ? | true => entry.constants.count | false => 0;
+    binding = entry.native;
+    !(out.span(entry.name) && out.byte(entry.exported) && out.word(entry.result_type.index) &&
+        out.byte(origin_tag(entry.origin)) && (!entry.is_nested() || out.word(entry.nested_label())) &&
+        out.span(binding.header) && out.span(binding.symbol) &&
+        out.byte(abi_tag(binding.abi)) && out.byte(entry.generic) && out.word(entry.argument_type.index) &&
+        out.word(entry.method_owner.index) && out.word(body) && out.word(entry.parameters.count) &&
+        out.word(entry.record.count) && out.word(tags)) ? false
+    param :: usize = 0;
+    while(param < entry.parameters.count, {
+        !out.word(table.parameter(entry.parameters, param).type_id.index) ? false
+        param = param + 1;
+    });
+    i :: usize = 0;
+    while(i < entry.record.count, {
+        field = table.field(entry.record, i);
+        !(out.span(field.name) && out.word(field.type_id.index) &&
+            out.byte(field.exported) && out.byte(field.writable) && out.byte(field.resource)) ? false
+        i = i + 1;
+    });
+    while(i < tags, {
+        !out.span(table.constant(entry.constants, i).name) ? false
+        i = i + 1;
+    });
+    true
+}
+
+write_slot = (out: MutPtr<IrWriter>, table: Ptr<SignatureTable>, id: TypeId) bool {
+    table.type_slot(id) ? .Some(slot) => {
+        !out.word(slot.optional.index) ? false
+        slot.node ?
+            | .Nominal(record) => out.byte(TypeForm.resolved) && out.word(record.signature_index) && out.byte(table.storage_properties(id))
+            | .Ptr(target) => out.byte(TypeForm.shared) && out.word(target.index)
+            | .MutPtr(target) => out.byte(TypeForm.mutable) && out.word(target.index)
+            | .Optional(target) => out.byte(TypeForm.optional) && out.word(target.index)
+            | .Result(cases) => out.byte(TypeForm.result) && out.word(cases.ok.index) && out.word(cases.error.index)
+    }
+    false
+}
+
+write_table = (out: MutPtr<IrWriter>, table: Ptr<SignatureTable>) bool {
+    spec = table.specialization();
+    !(out.word(table.len()) && out.word(table.record_count()) && out.word(table.type_slot_count()) &&
+        out.span(spec.argument) && out.byte(argument_tag(spec.argument_source))) ? false
+    i :: usize = 0;
+    while(i < table.len(), {
+        !write_entry(out, table, table.at(i)) ? false
+        i = i + 1;
+    });
+    i = 0;
+    while(i < table.type_slot_count(), {
+        !write_slot(out, table, TypeId(index: TypeCode.first_arena_type + i)) ? false
+        i = i + 1;
+    });
+    i = 0;
+    while(i < table.record_count(), {
+        !out.word(table.record_index(i)) ? false
+        i = i + 1;
+    });
+    true
+}
+
+RetainedTable.impl(ReleasableTrait, {
+    release = (state: RetainedTable) void {
+        state.entries.release();
+        state.parameters.release();
+        state.fields.release();
+        state.constants.release();
+        state.nodes.release();
+        state.order.release();
+        state.flags.release()
+    }
+})
+
+Counts = {
+    signatures: usize, records: usize, slots: usize,
+    valid = (self: Counts, ty: TypeId) bool { ty.index < TypeCode.first_arena_type + self.slots },
+    nominal = (self: Counts, ty: TypeId) bool {
+        !(ty.index < TypeCode.first_record) && ty.index < TypeCode.first_record + self.records
+    },
+}
+
+read_type = (reader: MutPtr<IrReader>, counts: Counts) TypeId {
+    ty = TypeId(index: reader.word());
+    !counts.valid(ty) ? { reader.fail(); ty }
+    ty
+}
+
+read_entry = (reader: MutPtr<IrReader>, state: MutPtr<RetainedTable>, counts: Counts) bool {
+    name = reader.span();
+    exported = reader.byte();
+    result = read_type(reader, counts);
+    origin = read_origin(reader);
+    header = reader.span();
+    symbol = reader.span();
+    native = NativeBinding(header: header, symbol: symbol, abi: read_abi(reader));
+    generic = reader.byte();
+    argument = read_type(reader, counts);
+    owner = read_type(reader, counts);
+    body = reader.word();
+    params = Parameters(start: state.parameters.len(), count: reader.count());
+    fields = RecordFields(start: state.fields.len(), count: reader.count());
+    tags = ConstantMembers(start: state.constants.len(), count: reader.count(), standalone: 0);
+    !reader.ok() || (tags.count != 0 && (!counts.nominal(result) || (fields.count != 0 && tags.count != fields.count))) ? false
+    entry = CheckedSignature(name: name, parameters: params, exported: exported, result_type: result,
+        origin: origin, native: native, record: fields, constants: tags, generic: generic,
+        argument_type: argument, method_owner: owner, body: body);
+    (entry.is_nominal() && !counts.nominal(result)) || (entry.is_nested() && body == 0) ? false
+    i :: usize = 0;
+    while(i < params.count, {
+        ty = read_type(reader, counts);
+        !reader.ok() || !state.parameters.push_mut(CheckedParameter(name: empty_span(), type_id: ty)) ? false
+        i = i + 1;
+    });
+    i = 0;
+    while(i < fields.count, {
+        field = read_field(reader, counts);
+        !reader.ok() || !state.fields.push_mut(field) ? false
+        i < tags.count && !push_tag(state, entry, field.name, i) ? false
+        i = i + 1;
+    });
+    while(i < tags.count, {
+        tag = reader.span();
+        !reader.ok() || !push_tag(state, entry, tag, i) ? false
+        i = i + 1;
+    });
+    state.entries.push_mut(entry)
+}
+
+read_field = (reader: MutPtr<IrReader>, counts: Counts) CheckedRecordField {
+    name = reader.span();
+    ty = read_type(reader, counts);
+    exported = reader.byte();
+    writable = reader.byte();
+    CheckedRecordField(name: name, type_id: ty, exported: exported, writable: writable, resource: reader.byte(), head: 0, next: 0)
+}
+
+push_tag = (state: MutPtr<RetainedTable>, entry: CheckedSignature, name: Span, index: usize) bool {
+    state.constants.push_mut(CheckedConstant(name: name, type_id: entry.result_type, value: ConstantValue.Integer(index)))
+}
+
+read_slot = (reader: MutPtr<IrReader>, state: MutPtr<RetainedTable>, counts: Counts, id: TypeId) bool {
+    optional = read_type(reader, counts);
+    kind = reader.byte();
+    index = reader.word();
+    !reader.ok() ? false
+    counts.nominal(id) ? {
+        (kind != TypeForm.resolved || !(index < counts.signatures)) ? false
+        entry = state.entries.at(index);
+        !entry.is_nominal() || entry.result_type.index != id.index ? false
+        node = TypeNode.Nominal(NominalType(signature_index: index, declaration: AstId(index: 0)));
+        state.nodes.push_mut(TypeSlot(node: node, optional: optional)) && state.flags.push_mut(LayoutFlags(bits: reader.byte()))
+    }
+    target = TypeId(index: index);
+    optional.index != 0 ? false
+    builtin = id.index < TypeCode.first_record;
+    builtin && (kind != TypeForm.optional || index == 0 || !(index < TypeCode.first_arena_type)) ? false
+    !builtin && !counts.nominal(target) && !(kind == TypeForm.result && index == TypeCode.unit) ? false
+    derived_slot(reader, counts, kind, target, optional) ? .Some(slot) => state.nodes.push_mut(slot)
+    false
+}
+
+derived_slot = (reader: MutPtr<IrReader>, counts: Counts, kind: u8, target: TypeId, optional: TypeId) Res<TypeSlot> {
+    kind == TypeForm.shared ? Res.Some(TypeSlot(node: TypeNode.Ptr(target), optional: optional))
+    kind == TypeForm.mutable ? Res.Some(TypeSlot(node: TypeNode.MutPtr(target), optional: optional))
+    kind == TypeForm.optional ? Res.Some(TypeSlot(node: TypeNode.Optional(target), optional: optional))
+    kind != TypeForm.result ? Res.None()
+    error = read_type(reader, counts);
+    !counts.nominal(error) ? Res.None()
+    Res.Some(TypeSlot(node: TypeNode.Result(ResultCases(ok: target, error: error)), optional: optional))
+}
+
+read_rows = (reader: MutPtr<IrReader>, state: MutPtr<RetainedTable>, counts: Counts) bool {
+    i :: usize = 0;
+    while(i < counts.signatures, {
+        !read_entry(reader, state, counts) ? false
+        i = i + 1;
+    });
+    i = 0;
+    while(i < counts.slots, {
+        !read_slot(reader, state, counts, TypeId(index: TypeCode.first_arena_type + i)) ? false
+        i = i + 1;
+    });
+    i = 0;
+    while(i < counts.records, {
+        index = reader.word();
+        (!reader.ok() || !(index < counts.signatures) || !state.entries.at(index).is_nominal()) ? false
+        !state.order.push_mut(RecordId(signature_index: index)) ? false
+        i = i + 1;
+    });
+    reader.ok()
+}
+
+read_table = (reader: MutPtr<IrReader>, mem: SystemAllocator) Res<RetainedTable> {
+    signatures = reader.count();
+    nominals = reader.count();
+    slots = reader.count();
+    counts = Counts(signatures: signatures, records: nominals, slots: slots);
+    argument = reader.span();
+    spec = Specialization(record: empty_span(), parameter: empty_span(), trait: empty_span(), argument: argument,
+        imported: false, argument_source: read_argument(reader));
+    (!reader.ok() || signatures < nominals || TypeCode.first_arena_type + slots < TypeCode.first_record + nominals) ? Res.None()
+    info = retained_info(mem, signatures, slots, nominals, spec);
+    state ::= RetainedTable(info: info, entries: records<CheckedSignature>(mem), parameters: records<CheckedParameter>(mem),
+        constants: records<CheckedConstant>(mem), nodes: records<TypeSlot>(mem), fields: records<CheckedRecordField>(mem),
+        order: records<RecordId>(mem), flags: records<LayoutFlags>(mem));
+    read_rows(reader, state, counts) ? Res.Some(state)
+    state.release();
+    Res.None()
+}
+
+emit_table = (state: RetainedTable, sources: ModuleSources, output: CompileOutput, scope: EmitScope) Res<Artifact, CompileError> {
+    info = state.info;
+    entries = state.entries.into_storage();
+    parameters = state.parameters.into_storage();
+    constants = state.constants.into_storage();
+    nodes = state.nodes.into_storage();
+    fields = state.fields.into_storage();
+    order = state.order.into_storage();
+    flags = state.flags.into_storage();
+    result = emit_view(output, scope, info, sources, entries.slice(), parameters.slice(), constants.slice(),
+        nodes.slice(), fields.slice(), order.slice(), flags.slice());
+    entries.release();
+    parameters.release();
+    constants.release();
+    nodes.release();
+    fields.release();
+    order.release();
+    flags.release();
+    result
+}
+
+emit_view = (output: CompileOutput, scope: EmitScope, info: TableInfo, sources: ModuleSources,
+             entries: Slice<u8>, parameters: Slice<u8>, constants: Slice<u8>, nodes: Slice<u8>,
+             fields: Slice<u8>, order: Slice<u8>, flags: Slice<u8>) Res<Artifact, CompileError> {
+    table = borrow_table(info, sources, entries, parameters, constants, "", "", nodes, fields, order, flags);
+    !valid_spellings(table) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), scope.request))
+    render(output, table, scope)
+}
+
+// Names can only be validated once the three spelling pools have been read.
+// Backends may index a spelling directly or remove quotes from native symbols.
+in_bounds = (name: Span, size: usize) bool { !(name.end < name.begin || size < name.end) }
+
+valid_native = (binding: NativeBinding, size: usize) bool {
+    !in_bounds(binding.header, size) || !in_bounds(binding.symbol, size) ? false
+    binding.math() ? binding.header.end == 0 && binding.symbol.end == 0
+    binding.header.end == 0 ? {
+        exact = abi_tag(binding.abi) == NativeAbiTag.Exact;
+        binding.symbol.end == 0 ? exact
+        (exact || binding.gpu()) && 2 < binding.symbol.end - binding.symbol.begin
+    }
+    binding.header.end - binding.header.begin < 2 ? false
+    required :: usize = (binding.js_member() || binding.js_object()) ? | true => 1 | false => 2;
+    !(binding.symbol.end - binding.symbol.begin < required)
+}
+
+valid_math = (table: Ptr<SignatureTable>, entry: CheckedSignature) bool {
+    params = entry.parameters;
+    entry.body != 0 || entry.result_type.index != TypeCode.f32 ||
+        !math_operation(table.declaration_source(entry), entry.name, params.count) ? false
+    table.parameter(params, 0).type_id.index == TypeCode.f32 &&
+        (params.count == 1 || table.parameter(params, 1).type_id.index == TypeCode.f32)
+}
+
+valid_spellings = (table: Ptr<SignatureTable>) bool {
+    sources = table.sources();
+    spec = table.specialization();
+    !in_bounds(spec.argument, source_text(sources, "", argument_file(spec.argument_source)).text.len()) ? false
+    i :: usize = 0;
+    while(i < table.len(), {
+        entry = table.at(i);
+        size = table.declaration_source(entry).len();
+        !in_bounds(entry.name, size) || !valid_native(entry.native, source_text(sources, "", binding_file(entry)).text.len()) ? false
+        entry.native.math() && !valid_math(table, entry) ? false
+        slot :: usize = 0;
+        while(slot < entry.record.count, {
+            !in_bounds(table.field(entry.record, slot).name, size) ? false
+            slot = slot + 1;
+        });
+        while(slot < entry.constants.count, {
+            !in_bounds(table.constant(entry.constants, slot).name, size) ? false
+            slot = slot + 1;
+        });
+        i = i + 1;
+    });
+    true
+}
+
+function_count = (state: Ptr<RetainedTable>) usize { state.entries.len() }

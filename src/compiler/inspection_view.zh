@@ -1,0 +1,30 @@
+{EmitScope, BackendTrait, Dependencies, unsupported_body} = @pkg.local.backend
+{LoweredBody} = @pkg.local.ir
+{SignatureTable} = @pkg.local.signature_table
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+
+// An unsupported adapter ends only that view. Keep walking for the other
+// backends, including when the preview itself cannot run this module.
+ViewStatus* = | Active | Failed: CompileError
+ViewState* = { value: ViewStatus }
+OutputView*<B: BackendTrait> = { target:: B, status:: ViewState }
+failed* = <B: BackendTrait>(state: ViewState) Res<CompileError> { state.value ? | .Active => Res.None() | .Failed(issue) => Res.Some(issue) }
+view* = <B: BackendTrait>(target: B) OutputView<B> {
+    OutputView<B>(target: target, status: ViewState(value: ViewStatus.Active()))
+}
+
+visit* = <B: BackendTrait>(out: MutPtr<OutputView<B>>, scope: EmitScope, index: usize, body: Ptr<LoweredBody>) void {
+    failed<B>(out.status) ? .Some(_) => void
+    error = out.target.supports(body.table, index, body) ?
+        | true => out.target.emit(body.table, index, body)
+        | false => unsupported_body(scope, body, index);
+    error ? .Some(issue) => { out.status.replace(ViewState(value: ViewStatus.Failed(issue))); }
+}
+
+complete* = <B: BackendTrait>(out: OutputView<B>, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+    failed<B>(out.status) ? .Some(issue) => { out.target.release(); Res.Err(issue) }
+    out.target.finish(table, deps)
+}
+
+discard_view* = <B: BackendTrait>(out: OutputView<B>) bool { out.target.release(); true }

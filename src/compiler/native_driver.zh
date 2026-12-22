@@ -1,0 +1,7 @@
+{BuildOptions} = @pkg.local.build
+{HostJobs} = @pkg.local.native_host
+
+hash_step*: (hash: usize, value: usize) usize
+build_hash*: (hash: usize, text: Slice<u8>) usize
+finish_host_jobs*: (jobs: MutPtr<HostJobs>) bool
+native_program*: (build: BuildOptions, cache: usize, workspace: usize, cc: usize, flags: usize, count: usize, args: usize) bool

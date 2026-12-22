@@ -1,0 +1,4 @@
+emit_byte: (byte: u8) bool = ffi(c.symbol("host_output.h", "host_emit_byte"))
+emit_byte: (byte: u8) bool = ffi(c.symbol("other.h", "other_emit_byte"))
+
+publish* = (byte: u8) bool { emit_byte(byte) }

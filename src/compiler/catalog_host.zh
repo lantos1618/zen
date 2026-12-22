@@ -1,0 +1,16 @@
+{DriverSource} = @pkg.local.package_host
+{FileIdentity} = @pkg.local.output_file
+{Span} = @pkg.local.syntax
+
+// Catalog entries own their path and a copy of their logical module name.
+// Shared snapshots remain owned by the batch until every consumer finishes.
+CatalogEntry* = { path*: usize, identity*: FileIdentity, standard*: bool, loading*: bool }
+catalog_start*: (cache: usize, catalog: MutPtr<DriverSource>, standalone: bool) bool
+catalog_find*: (catalog: MutPtr<DriverSource>, name: Slice<u8>) CatalogEntry
+catalog_add*: (catalog: MutPtr<DriverSource>, path: usize, standard: bool, name: Slice<u8>) usize
+catalog_identify*: (entry: usize, identity: FileIdentity) bool
+catalog_finish*: (cache: usize, catalog: MutPtr<DriverSource>, entry: usize, file: Ptr<DriverSource>, sibling: bool) bool
+catalog_memory*: (cache: usize, path: usize, source: MutPtr<DriverSource>) bool
+catalog_staged*: (cache: usize, path: usize) usize
+catalog_error*: (note: usize, path: usize, span: Span, error: Slice<u8>, target: usize) bool
+import_path*: (directory: usize, input: usize, root: usize, name: Slice<u8>) usize

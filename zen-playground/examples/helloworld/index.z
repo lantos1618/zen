@@ -1,0 +1,4 @@
+// The playground delivers stdout from the worker to this live region.
+html* = """
+<div id="log" role="log" aria-label="Program output" aria-live="polite"></div>
+"""

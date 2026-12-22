@@ -1,0 +1,59 @@
+{CheckedSignature, declaration_error, definition_source} = @pkg.local.signature_table
+{BodyData, CheckedExpr} = @pkg.local.sema_checked_body
+{Span} = @pkg.local.syntax
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{ExprId} = @pkg.local.operands
+{ModuleAst} = @pkg.local.ast_module
+{BuildOptions} = @pkg.local.build
+{evaluate_comptime} = @pkg.local.comptime_eval
+{emit_artifact} = @pkg.local.meta_emit
+{check_template_bound} = @pkg.local.signature_records
+{check_body} = @pkg.local.sema
+{lower_body} = @pkg.local.lower
+{optimize_body} = @pkg.local.ir_optimize
+
+resolve_expression = (body: MutPtr<BodyData>, signatures: Ptr<SignatureTable>, expression: CheckedExpr,
+                      index: usize, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
+    expression.node ?
+        | .EmitArtifact(request) => emit_artifact(body, signatures, expression.span, index, request, source, outer)
+        | .Comptime(request) => evaluate_comptime(body, signatures, index, request, source, outer)
+        | _ => Res.None()
+}
+
+remap_body_error = (signature: CheckedSignature, error: CompileError) CompileError {
+    signature.is_header_template() || signature.uses_interface_body() ?
+        declaration_error(signature.origin, error.code, Span(begin: error.begin, end: error.end))
+    error
+}
+
+resolve_emits = (checked: BodyData, signatures: Ptr<SignatureTable>, source: Slice<u8>, outer: EmitScope) Res<BodyData, CompileError> {
+    // Most bodies contain no @meta(...).emit requests.
+    checked.first_emit.index == 0 ? Res.Ok(checked)
+    index ::= checked.first_emit.index - 1;
+    body ::= checked;
+    while(index < body.expression_count(), {
+        expression = body.expression_at(ExprId(index: index + 1));
+        resolve_expression(body, signatures, expression, index, source, outer) ? .Some(error) => body.reject(error)
+        index = index + 1;
+    });
+    Res.Ok(body)
+}
+
+load_definition = (table: Ptr<SignatureTable>, index: usize, scope: EmitScope, pool: MutPtr<ConstantPool>) Res<IndexedBody, CompileError> {
+    signature = table.at(index);
+    (signature.body == 0) ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), scope.request))
+    check_template_bound(table, signature) ? .Some(error) => Res.Err(error)
+    lower(table, signature, scope, pool) ?
+        | .Ok(body) => Res.Ok(body)
+        | .Err(error) => Res.Err(remap_body_error(signature, error))
+}
+
+lower = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, scope: EmitScope, pool: MutPtr<ConstantPool>) Res<IndexedBody, CompileError> {
+    source = definition_source(signatures.sources(), signature);
+    tree = source.ast;
+    checked = check_body(tree.expressions(source.text), signatures, signature,
+        tree.body_root(signature.body), tree.binder(signature.body)).try();
+    resolved = resolve_emits(checked, signatures, source.text, scope).try();
+    verified = lower_body(resolved.with_table(signatures), signature, source.text, pool).try();
+    optimize_body(verified, scope.build.ir_options(), signatures)
+}

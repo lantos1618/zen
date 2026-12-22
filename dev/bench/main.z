@@ -1,4 +1,5 @@
-{argument, monotonic_ns, environment, launch, diagnostics, print_text} = @pkg.local.os
+{argument, diagnostics} = @pkg.local.os
+{monotonic_ns, environment, launch, print_text} = @pkg.local.runner
 {Index, new_index} = @pkg.local.index
 {system_allocator} = @pkg.local.mem
 {save, report} = @pkg.local.samples
@@ -80,7 +81,7 @@ select_path = (direct: bool, native: bool, files: bool) Path {
 
 command = (path: Path) Slice<u8> {
     path ?
-        | .Package => "./previous build ./zen --target macos_arm64"
+        | .Package => "./previous build . --target macos_arm64 -o package-out"
         | .Direct => "./dev/zen-native -o build/zen-native"
         | .Native => "make -sj6 zen-native"
         | .Files => "make -sj6 zen-native-files"
@@ -113,15 +114,15 @@ bootstrap = (path: Path, profile: bool) bool {
 is_package = (path: Path) bool { path ? | .Package => true | _ => false }
 
 clean = (path: Path) bool {
-    is_package(path) ? launch("rm -rf zen/build", false)
+    is_package(path) ? launch("rm -rf package-out", false)
     launch("rm -rf build", false)
 }
 
 // Normalize the unique package output outside the timed interval.
 collect = (path: Path) bool {
     !is_package(path) ? true
-    launch("find zen/build -type f -name zen -exec mv {} build/zen-native ;", false) &&
-        launch("find zen/build -type d -name zen-package.* -empty -delete", false)
+    launch("find package-out -type f -name zen -exec mv {} build/zen-native ;", false) &&
+        launch("find package-out -type d -name zen-package.* -empty -delete", false)
 }
 
 rebuild = (path: Path, flag: Slice<u8>) bool {

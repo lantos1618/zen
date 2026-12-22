@@ -1,0 +1,13 @@
+{FileDescriptor, StandardDescriptor, standard_descriptor} = @pkg.std.os
+{write_all} = @pkg.std.io
+
+platform_println = (message: Slice<u8>) bool {
+    output = standard_descriptor(StandardDescriptor.Stdout());
+    output.write_all(message) ?
+        | .Ok(_) => newline(output)
+        | .Err(_) => false
+}
+
+newline = (output: FileDescriptor) bool {
+    output.write_all("\n") ? | .Ok(_) => true | .Err(_) => false
+}

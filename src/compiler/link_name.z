@@ -1,9 +1,9 @@
 {Records, records} = @pkg.local.storage
-{Index, new_index} = @pkg.local.index
+{Index, IndexView, new_index} = @pkg.local.index
 {DiagnosticCode, error_at} = @pkg.local.diagnostic
 {compiler_text_buffer} = @pkg.local.compiler_text
 {Span, empty_span} = @pkg.local.syntax
-{TypeId} = @pkg.local.primitives
+{TypeCode, TypeId} = @pkg.local.primitives
 {declaration_error, FunctionId, NativeBinding} = @pkg.local.signature_table
 
 SymbolText = {
@@ -12,6 +12,7 @@ SymbolText = {
     | public_prefix = "zen_"
     | instance_prefix = "zeninst_"
     | local_prefix = "zenlocal_"
+    | binding_prefix = "zenbind_"
 }
 
 uppercase = (byte: u8) bool { 0x40 < byte && byte < 0x5b }
@@ -38,14 +39,28 @@ function_prefix = (writer: CompilerTextBuffer, argument_type: TypeId) CompilerTe
     writer.append_number(SymbolText.instance_prefix, argument_type.index).append_text(SymbolText.separator)
 }
 
+private_binding = (signature: CheckedSignature) bool {
+    signature.native.symbol.end == 0 ? false
+    signature.origin ? | .InterfaceSupport => true | _ => false
+}
+
 function_symbol = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
-    signature.is_nested() ? writer.append_number(SymbolText.local_prefix, signatures.nested_label(signature))
+    signature.is_nested() ? writer.append_number(SymbolText.local_prefix, signature.nested_label())
+    // Different siblings may use the same local name for their C adapters.
+    private_binding(signature) ? {
+        sources = signatures.sources();
+        module = sources.modules.preceding(signature.name.begin, 0);
+        prefix = writer.append_number(SymbolText.binding_prefix, module).append_text(SymbolText.separator);
+        export_name(prefix, signatures, signature)
+    }
     export_name(function_prefix(writer, signature.argument_type), signatures, signature)
 }
 
 export_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
     names = signatures.declaration_source(signature);
     (signature.method_owner.index == 0) ? writer.append_span(names, signature.name)
+    (signature.method_owner.index < TypeCode.slice) ?
+        writer.append_text(signature.method_owner.scalar_name()).append_text(SymbolText.separator).append_span(names, signature.name)
     signatures.record_for(signature.method_owner) ? .Some(record) =>
         receiver_symbol(writer, signatures.declaration_source(record), record.name).append_span(names, signature.name)
     writer.fail()
@@ -105,7 +120,7 @@ OutputSymbolIndex = {
         false
     },
 
-    release = (self: OutputSymbolIndex) () {
+    release = (self: OutputSymbolIndex) void {
         self.keys.release();
         self.spans.release()
     },

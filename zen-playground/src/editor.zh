@@ -1,6 +1,6 @@
-highlight*: (text: Slice<u8>) ()
+highlight*: (text: Slice<u8>) void
 utf16*: (text: Slice<u8>, end: usize) usize
 line_at*: (text: Slice<u8>, end: usize) usize
-cursor*: (text: Slice<u8>, pos: usize) ()
-excerpt*: (text: Slice<u8>, offset: usize) ()
-diagnostic*: (message: Slice<u8>) ()
+cursor*: (text: Slice<u8>, pos: usize) void
+excerpt*: (text: Slice<u8>, offset: usize) void
+diagnostic*: (message: Slice<u8>) void

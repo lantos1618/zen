@@ -1,0 +1,5 @@
+{Build, Artifact} = @pkg.std.build
+
+build* = (b: Build) Artifact {
+    b.executable("demo", "main.z")
+}

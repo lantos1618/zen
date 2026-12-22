@@ -2,7 +2,7 @@
 {DiagnosticCode, error_at} = @pkg.local.diagnostic
 {Span} = @pkg.local.syntax
 {CheckedCall, CheckedExpr, CheckedExprNode, CheckedSelection, CheckedMemoryCall, CheckedReplace, checked_binding_key} = @pkg.local.sema_checked_body
-{ExprId, Arguments, FieldRef, Assignment, BindingKey, local_key, parameter_key} = @pkg.local.operands
+{ExprId, ResolvedFunction, Arguments, FieldRef, Assignment, BindingKey, local_key, parameter_key} = @pkg.local.operands
 {IrFlowId, IrFlowNode, IrLoop, IrMatch, IrArm, IrGuard} = @pkg.local.ir
 {RecordFields, SignatureTable} = @pkg.local.signature_table
 {Records, records} = @pkg.local.storage
@@ -209,7 +209,7 @@ Ownership = {
             | .Parameter(index) => self.use_binding(parameter_key(index), expr.span, body.table.owns_storage(expr.type_id), moves)
             | .Local(local) => self.use_binding(local_key(local.name), expr.span, body.table.owns_storage(expr.type_id), moves)
             | .Borrow(value) => self.check_expr(body, value, false)
-            | .Field(field) => self.check_field(body, field, expr.span, moves && body.table.owns_storage(expr.type_id))
+            | .Field(field) => self.check_field(body, field, expr.span, moves && (field.consumes != 0 || body.table.owns_storage(expr.type_id)))
             | .Call(call) => self.check_call(body, call, expr, moves)
             | .Memory(call) => self.check_memory_call(body, call, expr, moves)
             | .Replace(op) => self.check_replace(body, expr, op, moves)
@@ -233,6 +233,7 @@ Ownership = {
             | .StaticBytes(_) => self
             | .ByteArray(_) => self
             | .EmitArtifact(_) => self
+            | .Comptime(request) => self.check_expr(body, request.operand, moves)
             | .Consume(value) => self.check_move_operand(body, expr, value, moves)
             | .Unit => self
     },
@@ -262,7 +263,7 @@ Ownership = {
         arguments = call.arguments;
         borrows_bytes = body.table.borrows_bytes(expr.type_id);
         // A foreign function has no contract preventing it from retaining a view.
-        scoped = !borrows_bytes && body.table.at(call.callee.index).native.symbol.end == 0;
+        scoped = !borrows_bytes && !call.callee.foreign();
         // Check inner views first so a forwarding call cannot hide their source.
         evaluated = self.check_application(body, arguments, expr, moves, scoped);
         evaluated.has_error() ? evaluated
@@ -340,7 +341,7 @@ Ownership = {
         slot :: usize = 0;
         while(slot < fields.count, {
             field = signatures.field(fields, slot);
-            slot != moved && signatures.owns_storage(field.type_id) &&
+            slot != moved && (field.resource != 0 || signatures.owns_storage(field.type_id)) &&
                 (binding == BindingKey.missing || self.is_live(binding, slot + 1)) ? true
             slot = slot + 1;
         });

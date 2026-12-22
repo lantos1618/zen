@@ -117,13 +117,20 @@ static ChildStatus rejected_child(void) {
 
 // argv is an ordered list of NUL-terminated arguments owned by the caller.
 // Only async-signal-safe operations are allowed between fork and exec.
-ChildStatus zen_capture_child(Slice args, uint32_t seconds, size_t limit) {
+static ChildStatus capture_child(Slice args, Slice variable, uint32_t seconds, size_t limit) {
     enum { max_arguments = 256, exec_failed = 127 };
     ChildStatus result = { .field_code = -1 };
-    char *argv[max_arguments + 1], *env[] = {NULL};
+    char *argv[max_arguments + 1], *env[] = {NULL, NULL};
     // args may point into job.view. Keep that mapping until fork has copied
     // the argument pointers. map_file replaces the view after the child exits.
     if (job.dir < 0 || !seconds || !args.len || args.bytes[0] != '/' || args.bytes[args.len - 1]) return rejected_child();
+    if (variable.len) {
+        if (!variable.bytes || variable.len < 3 || variable.bytes[variable.len - 1] ||
+            memchr(variable.bytes, 0, variable.len - 1)) return rejected_child();
+        const uint8_t *equals = memchr(variable.bytes, '=', variable.len - 1);
+        if (!equals || equals == variable.bytes) return rejected_child();
+        env[0] = (char *)variable.bytes;
+    }
     size_t argc = 0;
     for (size_t i = 0; i < args.len; ++i) {
         if (i && args.bytes[i - 1]) continue;
@@ -165,4 +172,8 @@ ChildStatus zen_capture_child(Slice args, uint32_t seconds, size_t limit) {
         result.field_code = WEXITSTATUS(status);
     }
     return result;
+}
+
+ChildStatus zen_capture_child_env(Slice args, Slice variable, uint32_t seconds, size_t limit) {
+    return capture_child(args, variable, seconds, limit);
 }

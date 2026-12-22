@@ -8,9 +8,8 @@ ZEN_TREE_SITTER=$(cd "$lib" && pwd)
 export ZEN_TREE_SITTER
 out=$(mktemp -d "${TMPDIR:-/tmp}/zen-bench.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
-mkdir "$out/dev" "$out/zen"
-cp zen/build.z "$out/zen/"
-cp -R Makefile src std "$out/"
+mkdir "$out/dev"
+cp -R Makefile build.z src std "$out/"
 cp -R dev/zen-native dev/bench "$out/dev/"
 ./dev/bench/build-runner "$out" dev/bench/main.z compare
 (

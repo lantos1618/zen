@@ -1,4 +1,5 @@
 // Low-level provider for std.os. The destination must own length writable bytes.
 read*: (fd: i32, address: usize, length: usize) Res<usize>
 write*: (fd: i32, bytes: Slice<u8>, start: usize) Res<usize>
+write_range*: (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize>
 close*: (fd: i32) bool

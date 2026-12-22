@@ -2,8 +2,9 @@
 
 has_export*: (name: Slice<u8>, arity: usize) bool
 call_main*: () Slice<u8>
+mounted*: () bool
 call_pixel*: (x: usize, y: usize, frame: usize) usize
 allocate_frame*: (size: usize) Res<OwnedPtr<u8>>
-post_frame*: (reply: Reply, data: OwnedPtr<u8>) ()
-reject_frame*: (reply: Reply, message: Slice<u8>, data: OwnedPtr<u8>) ()
-post*: (reply: Reply, text: Slice<u8>) ()
+post_frame*: (reply: Reply, data: OwnedPtr<u8>) void
+reject_frame*: (reply: Reply, message: Slice<u8>, data: OwnedPtr<u8>) void
+post*: (reply: Reply, text: Slice<u8>) void

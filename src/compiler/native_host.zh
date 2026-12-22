@@ -1,0 +1,16 @@
+// stat, lstat and fstat expose different layouts on each host.
+// A nonnegative descriptor selects fstat. Use -1 for stat or -2 for lstat.
+NativeStat* = {
+    ok*: bool, regular*: bool, directory*: bool, device*: usize, inode*: usize,
+    size*: usize, seconds*: usize, nseconds*: usize, owner*: u32, writable*: bool, mode*: i32,
+    changed_seconds*: usize, changed_nseconds*: usize,
+}
+native_stat*: (fd: i32, path: usize) NativeStat
+
+// The batch borrows a completed job array from native_driver.z. A shared
+// cursor lets the caller join unfinished children on every error path.
+HostIndex* = { value*: usize }
+HostJobs* = { tasks*: Slice<u8>, status*: usize, first*:: HostIndex, count*: usize }
+
+// A zero directory disables object reuse for standalone and untrusted builds.
+ObjectCache* = { directory*: usize, owner*: usize, compiler*: usize }

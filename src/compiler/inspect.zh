@@ -1,0 +1,31 @@
+{OutputView} = @pkg.local.inspection_view
+{C} = @pkg.local.emit_c
+{TextIr} = @pkg.local.emit_ir
+{Wat} = @pkg.local.emit_wat
+{MacArm64} = @pkg.local.emit_mac_arm64
+{Js} = @pkg.local.emit_js
+{EmitScope, BackendTrait, Dependencies} = @pkg.local.backend
+{LoweredBody} = @pkg.local.ir
+{SignatureTable} = @pkg.local.signature_table
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+
+// The driver owns the private output directory for this compilation.
+Inspection* = { sink*: usize, separate_mac*: bool }
+inspect_outputs*: (table: Ptr<SignatureTable>, scope: EmitScope, request: Inspection) Res<Artifact, CompileError>
+
+Views* = {
+    request: Inspection, scope: EmitScope, entry: bool,
+    js:: OutputView<Js>, c:: OutputView<C>, ir:: TextIr,
+    mac:: OutputView<MacArm64>, wat:: OutputView<Wat>,
+}
+
+Views.impl(BackendTrait, {
+    include_callees*: (self: Ptr<Views>) bool,
+    supports*: (self: Ptr<Views>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool,
+    emit*: (self: MutPtr<Views>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError>,
+    finish*: (self: Views, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError>,
+    release*: (self: Views) void
+})
+
+save_mac*: (sink: usize, result: Res<Artifact, CompileError>) Res<CompileError>

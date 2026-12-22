@@ -127,7 +127,7 @@ read_parameters* = (tree: Ptr<ModuleAst>, function: usize) ParameterReader {
 
 CallableAst* = {
     span*: Span, signature*: Span, spelling*: Span, body*: usize,
-    exported*: bool, native*: bool, generic*: bool, valid*: bool,
+    exported*: bool, native*: bool, initializer*: usize, generic*: bool, valid*: bool,
     parameters*: ParameterReader, result*: TypeSyntax, result_span*: Span,
 }
 
@@ -144,6 +144,7 @@ read_callable_declaration* = (tree: Ptr<ModuleAst>, declaration: usize) Callable
     result = tree.result(value);
     CallableAst(span: tree.span(declaration), signature: tree.span(value), spelling: tree.span(name),
         body: tree.body(value), exported: tree.exported(declared), native: native,
+        initializer: tree.initializer(declaration),
         generic: tree.type_parameters(value) != tree.len(), valid: nested || (plain && (native || definition)),
         parameters: read_parameters(tree, value), result: read_type_at(tree, result), result_span: tree.span(result))
 }
@@ -155,12 +156,14 @@ read_module_item* = (tree: Ptr<ModuleAst>, key: usize) ModuleItem {
     tree.parent(key) != 0 ? ModuleItem.Nested(read_callable_declaration(tree, key))
     tree.is_import_declaration(key) ? ModuleItem.Import()
     tree.is_impl(key) ? ModuleItem.Implementation(key)
-    tree.is_ffi(key) ? ModuleItem.Foreign(tree.span(tree.callee(key)))
     !tree.is_declaration(key) ? ModuleItem.Invalid(tree.span(key))
     value = tree.value(key);
+    tree.is_ffi(value) && tree.is_assignment(tree.operator(key)) && tree.type_key(key) == tree.len() &&
+        tree.type_parameters(tree.name(key)) == tree.len() && !tree.exported(tree.name(key)) ?
+        ModuleItem.Foreign(tree.member_name(key))
     tree.is_variant(value) ? ModuleItem.Variant()
     tree.is_record(value) ? ModuleItem.Record(key)
-    tree.is_constant_group(value) ? ModuleItem.Constants(key)
+    tree.is_constant_value(value) ? ModuleItem.Constants(key)
     ModuleItem.Function(read_callable_declaration(tree, key))
 }
 
@@ -179,7 +182,7 @@ HeaderItem* = | Import | Export: Span | Prototype: Span | Invalid: Span
 
 read_header_item* = (tree: Ptr<ModuleAst>, key: usize) HeaderItem {
     tree.is_import_declaration(key) ? HeaderItem.Import()
-    (!tree.is_declaration(key) || tree.type_key(key) != tree.len()) ? HeaderItem.Invalid(tree.span(key))
+    (!tree.is_declaration(key) || tree.type_key(key) != tree.len() || tree.initializer(key) != tree.len()) ? HeaderItem.Invalid(tree.span(key))
     declared = tree.name(key);
     name = tree.span(tree.name(declared));
     value = tree.value(key);
@@ -188,7 +191,7 @@ read_header_item* = (tree: Ptr<ModuleAst>, key: usize) HeaderItem {
     assignment && tree.is_function(value) && tree.type_parameters(value) != tree.len() ? HeaderItem.Export(name)
     !tree.exported(declared) ? HeaderItem.Invalid(tree.span(key))
     tree.is_signature(value) && tree.is_immutable_parameter(operator) ? HeaderItem.Prototype(name)
-    assignment && (tree.is_record(value) || tree.is_constant_group(value) || tree.is_variant(value)) ? HeaderItem.Export(name)
+    assignment && (tree.is_record(value) || tree.is_constant_value(value) || tree.is_variant(value)) ? HeaderItem.Export(name)
     HeaderItem.Invalid(tree.span(key))
 }
 

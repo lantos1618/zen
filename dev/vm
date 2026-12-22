@@ -21,7 +21,7 @@ case "$action" in
             exec "$limactl" start --tty=false "$instance"
         fi
         exec "$limactl" start --tty=false --name="$instance" \
-            --param "workspace=$project" "$project/dev/vm.yaml"
+            --param "workspace=$project" "$project/dev/linux/vm.yaml"
         ;;
     stop)
         exec "$limactl" stop "$instance"

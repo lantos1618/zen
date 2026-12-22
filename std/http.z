@@ -1,21 +1,27 @@
+{equal_range} = @pkg.std.bytes
+{AsciiTrait, between, parse_decimal} = @pkg.std.ascii
+
 http_reason = (status: usize) Slice<u8> {
     status == HttpStatus.ok ? "OK"
     status == HttpStatus.bad_request ? "Bad Request"
+    status == HttpStatus.unauthorized ? "Unauthorized"
     status == HttpStatus.forbidden ? "Forbidden"
     status == HttpStatus.not_found ? "Not Found"
     status == HttpStatus.method_not_allowed ? "Method Not Allowed"
     status == HttpStatus.payload_too_large ? "Payload Too Large"
     status == HttpStatus.unsupported_media_type ? "Unsupported Media Type"
     status == HttpStatus.unprocessable_content ? "Unprocessable Content"
+    status == HttpStatus.too_many_requests ? "Too Many Requests"
     status == HttpStatus.request_header_fields_too_large ? "Request Header Fields Too Large"
-    status == HttpStatus.gateway_timeout ? "Gateway Timeout"
     status == HttpStatus.internal_server_error ? "Internal Server Error"
+    status == HttpStatus.bad_gateway ? "Bad Gateway"
+    status == HttpStatus.gateway_timeout ? "Gateway Timeout"
     ""
 }
 
 Limit = {
     | digits: usize = 9
-    | invalid: usize = 1000000000
+    | max_number: usize = 999999999
 }
 
 find = (bytes: Slice<u8>, from: usize, end: usize, byte: u8) usize {
@@ -24,36 +30,29 @@ find = (bytes: Slice<u8>, from: usize, end: usize, byte: u8) usize {
     i
 }
 
-between = (c: u8, first: u8, last: u8) bool { !(c < first || last < c) }
-
-matches = (bytes: Slice<u8>, from: usize, end: usize, expected: Slice<u8>, fold: bool) bool {
+matches_lower = (bytes: Slice<u8>, from: usize, end: usize, expected: Slice<u8>) bool {
     end < from || bytes.len() < end || end - from != expected.len() ? false
     i :: usize = 0;
     while(i < expected.len(), {
-        c = bytes[from + i];
-        lower = (fold && between(c, 'A', 'Z')) ? | true => (c | 0x20) | false => c;
-        lower != expected[i] ? false
+        bytes[from + i].to_ascii_lower() != expected[i] ? false
         i = i + 1;
     });
     true
 }
 
-// Nine decimal digits fit without overflowing even on a 32-bit target.
-decimal = (bytes: Slice<u8>, from: usize, end: usize) usize {
-    !(from < end) || Limit.digits < end - from ? Limit.invalid
-    n :: usize = 0;
-    i ::= from;
-    while(i < end, {
-        !between(bytes[i], '0', '9') ? Limit.invalid
-        n = n * 10 + (bytes[i] - '0').as_usize();
-        i = i + 1;
-    });
-    n
+decimal = (field: HttpField, bytes: Slice<u8>) Res<usize> {
+    field.end < field.begin || Limit.digits < field.end - field.begin ? Res.None()
+    bytes.parse_decimal(field.begin, field.end, Limit.max_number)
+}
+
+content_length = (field: HttpField, bytes: Slice<u8>) Res<usize> {
+    field.begin == 0 ? Res.Some(0)
+    decimal(field, bytes)
 }
 
 // Field names are ASCII tokens, with no whitespace before the colon.
 token = (c: u8) bool {
-    between(c, 'a', 'z') || between(c, 'A', 'Z') || between(c, '0', '9') ||
+    c.is_ascii_alphanumeric() ||
     c == '!' || between(c, '#', '\'') || c == '*' || c == '+' || c == '-' ||
     c == '.' || between(c, '^', 0x60) || c == '|' || c == '~'
 }
@@ -78,17 +77,16 @@ trim = (bytes: Slice<u8>, from: usize, to: usize) HttpField {
 
 HttpField.impl(HttpFieldTrait, {
     equals = (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool {
-        matches(bytes, self.begin, self.end, expected, false)
+        bytes.equal_range(self.begin, self.end, expected)
     },
     number_is = (self: HttpField, bytes: Slice<u8>, expected: usize) bool {
-        bytes.len() < self.end || expected == Limit.invalid ? false
-        decimal(bytes, self.begin, self.end) == expected
+        decimal(self, bytes) ? | .Some(n) => n == expected | .None => false
     },
     media_is = (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool {
         bytes.len() < self.end || self.end < self.begin ? false
         end = find(bytes, self.begin, self.end, ';');
         name = trim(bytes, self.begin, end);
-        matches(bytes, name.begin, name.end, expected, true)
+        matches_lower(bytes, name.begin, name.end, expected)
     }
 })
 
@@ -100,7 +98,7 @@ request = (bytes: Slice<u8>, body: usize) HttpParse {
     path = method + 1;
     !(path < line) || bytes[path] != '/' ? HttpParse.Malformed()
     end = find(bytes, path, line, ' ');
-    !(matches(bytes, end + 1, line, "HTTP/1.1", false) || matches(bytes, end + 1, line, "HTTP/1.0", false)) ?
+    !(bytes.equal_range(end + 1, line, "HTTP/1.1") || bytes.equal_range(end + 1, line, "HTTP/1.0")) ?
         HttpParse.Malformed()
     i ::= path;
     while(i < end, {
@@ -111,6 +109,7 @@ request = (bytes: Slice<u8>, body: usize) HttpParse {
     absent = HttpField(begin: 0, end: 0);
     host ::= absent;
     origin ::= absent;
+    authorization ::= absent;
     media ::= absent;
     size ::= absent;
     i = line + 2;
@@ -120,19 +119,20 @@ request = (bytes: Slice<u8>, body: usize) HttpParse {
         i == start || i == body || bytes[i] != ':' ? HttpParse.Malformed()
         next = find(bytes, i + 1, body, '\r');
         value = trim(bytes, i + 1, next);
-        !host.take(matches(bytes, start, i, "host", true), value) ||
-            !origin.take(matches(bytes, start, i, "origin", true), value) ? HttpParse.DuplicateAuthority()
-        matches(bytes, start, i, "transfer-encoding", true) ||
-            !size.take(matches(bytes, start, i, "content-length", true), value) ||
-            !media.take(matches(bytes, start, i, "content-type", true), value) ? HttpParse.Malformed()
+        !host.take(matches_lower(bytes, start, i, "host"), value) ||
+            !origin.take(matches_lower(bytes, start, i, "origin"), value) ? HttpParse.DuplicateAuthority()
+        matches_lower(bytes, start, i, "transfer-encoding") ||
+            !authorization.take(matches_lower(bytes, start, i, "authorization"), value) ||
+            !size.take(matches_lower(bytes, start, i, "content-length"), value) ||
+            !media.take(matches_lower(bytes, start, i, "content-type"), value) ? HttpParse.Malformed()
         i = next + 2;
     });
-    length = size.begin != 0 ? | true => decimal(bytes, size.begin, size.end) | false => 0;
-    length == Limit.invalid ? HttpParse.Malformed()
-    HttpParse.Complete(HttpRequest(
+    content_length(size, bytes) ? .Some(length) => HttpParse.Complete(HttpRequest(
         method: HttpField(begin: 0, end: method),
         path: HttpField(begin: path, end: find(bytes, path, end, '?')),
-        host: host, origin: origin, content_type: media, body: body, has_length: size.begin != 0, length: length))
+        host: host, origin: origin, authorization: authorization, content_type: media,
+        body: body, has_length: size.begin != 0, length: length))
+    HttpParse.Malformed()
 }
 
 // Check framing before interpreting any field. Stop at the first empty line,

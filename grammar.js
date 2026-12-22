@@ -29,6 +29,8 @@ module.exports = grammar({
 
   word: ($) => $.identifier,
 
+  reserved: { global: () => ['void'] },
+
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
   conflicts: ($) => [
@@ -41,7 +43,6 @@ module.exports = grammar({
     [$.declaration_name, $._expression],
     [$.declaration_name, $._expression, $._callee],
     [$.parameter, $._expression],
-    [$.unit, $.parameters],
     [$._expression, $._callee],
     [$._binding_target, $.deferred_statement],
     [$.function, $.function_signature],
@@ -53,7 +54,7 @@ module.exports = grammar({
     source_file: ($) => repeat($._module_item),
 
     _module_item: ($) =>
-      choice($.declaration, $.impl_declaration, $.import_declaration, $.ffi_binding),
+      choice($.declaration, $.impl_declaration, $.import_declaration),
 
     declaration_name: ($) =>
       seq(
@@ -68,7 +69,11 @@ module.exports = grammar({
       seq(
         field('name', $.declaration_name),
         choice(
-          seq(field('operator', ':'), field('value', $.function_signature)),
+          prec(1, seq(
+            field('operator', ':'),
+            field('value', choice($.function_signature, $.struct_body)),
+            optional(seq('=', field('initializer', $._expression))),
+          )),
           seq(
             optional(seq(':', field('type', $._type))),
             field('operator', choice('=', '::=')),
@@ -87,16 +92,19 @@ module.exports = grammar({
         $._expression,
       ),
 
-    ffi_binding: ($) =>
+    ffi_expression: ($) =>
       seq(
-        'ffi', '.', 'bind', '(', field('function', $.identifier), ',',
+        'ffi', '(',
         optional(seq('.', field('host', $.identifier), ',')),
-        field('adapter', choice($.c_symbol, $.js_import)), optional(','), ')',
+        field('adapter', choice($.c_symbol, $.js_import, $.gpu_intrinsic)), optional(','), ')',
       ),
 
     c_symbol: ($) =>
-      seq('c', '.', 'symbol', '(', field('header', $.string_literal), ',',
+      seq('c', '.', 'symbol', '(', optional(seq(field('header', $.string_literal), ',')),
           field('symbol', $.string_literal), ')'),
+
+    gpu_intrinsic: ($) =>
+      seq('gpu', '.', 'intrinsic', '(', field('symbol', $.string_literal), ')'),
 
     js_import: ($) =>
       seq('js', '.', 'import', '(', field('module', $.string_literal),
@@ -369,6 +377,7 @@ module.exports = grammar({
         $.char_literal,
         $.boolean_literal,
         $.unit,
+        $.ffi_expression,
         $.scope_expression,
         $.meta_expression,
         $.parenthesized_expression,
@@ -381,13 +390,14 @@ module.exports = grammar({
         $.index_expression,
         $.unary_expression,
         $.binary_expression,
+        $.comptime_expression,
         $.consume_expression,
         $.match_expression,
       ),
 
     parenthesized_expression: ($) => seq('(', $._expression, ')'),
 
-    unit: (_) => seq('(', ')'),
+    unit: (_) => 'void',
 
     scope_expression: (_) => '@scope',
 
@@ -442,6 +452,7 @@ module.exports = grammar({
         $.call_expression,
         $.index_expression,
         $.parenthesized_expression,
+        $.ffi_expression,
         $.scope_expression,
         $.meta_expression,
       ),
@@ -545,6 +556,9 @@ module.exports = grammar({
 
     consume_expression: ($) =>
       prec.right(PREC.consume, seq('consume', field('value', $._expression))),
+
+    comptime_expression: ($) =>
+      prec.right(PREC.consume, seq('comptime', field('value', $._expression))),
 
     binary_expression: ($) => {
       const table = [

@@ -1,0 +1,73 @@
+{Actor, spawn} = @pkg.std.actor
+{Address, Mailbox, mailbox} = @pkg.std.mailbox
+{FileDescriptor, OwnedDescriptor, StandardDescriptor, standard_descriptor,
+ adopt_descriptor_unchecked, vacant_descriptor} = @pkg.std.os
+
+duplicate: (fd: i32) i32 = ffi(c.symbol("unistd.h", "dup"))
+
+close_received = (inbox: Mailbox) bool {
+    inbox.receive_descriptor() ? .Some(file) => file.close()
+    false
+}
+
+// A detached actor takes ownership of the duplicate before replying.
+actor_main* = (actor: Actor) void {
+    !actor.parent.send_address(actor.inbox.address) ? void
+    value = actor.inbox.receive();
+    ok = close_received(actor.inbox) && actor.kind == 3 && actor.argument == 7 && value == 41;
+    reply :: i32 = ok ? | true => 42 | false => 0;
+    actor.parent.send(reply);
+}
+
+reject_invalid = (address: Address) bool {
+    address.send_descriptor(vacant_descriptor()) ?
+        | .Ok(_) => false
+        | .Err(empty) => !empty.close()
+}
+
+failed = (file: OwnedDescriptor) bool {
+    file.close();
+    false
+}
+
+retry = (worker: Address, file: OwnedDescriptor, expected: i32) bool {
+    file.view_unchecked().handle != expected ? failed(file)
+    worker.send_descriptor(file) ?
+        | .Ok(_) => true
+        | .Err(returned) => failed(returned)
+}
+
+// No descriptors are opened between closing this mailbox and trying its
+// stale address. Its failed send must return the same live owner for retry.
+handoff = (worker: Address, file: OwnedDescriptor) bool {
+    closed = mailbox();
+    !closed.valid() ? failed(file)
+    expected = file.view_unchecked().handle;
+    closed.close();
+    closed.address.send_descriptor(file) ?
+        | .Ok(_) => false
+        | .Err(returned) => retry(worker, returned, expected)
+}
+
+exchange = (replies: Mailbox) bool {
+    replies.address.send(-1) || !reject_invalid(replies.address) ? false
+    !spawn(replies.address, 3, 7) ? false
+    worker = replies.receive_address();
+    !worker.send(41) ? false
+    out = standard_descriptor(StandardDescriptor.Stdout());
+    copy = FileDescriptor(handle: duplicate(out.handle));
+    !copy.valid() ? false
+    handoff(worker, adopt_descriptor_unchecked(copy)) && replies.receive() == 42
+}
+
+main* = () u8 {
+    standard_descriptor(StandardDescriptor.Stdin()).handle != 0 ||
+        standard_descriptor(StandardDescriptor.Stdout()).handle != 1 ||
+        standard_descriptor(StandardDescriptor.Stderr()).handle != 2 ? 1
+    replies = mailbox();
+    !replies.valid() ? 1
+    ok = exchange(replies);
+    replies.close();
+    ok ? 0
+    1
+}

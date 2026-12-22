@@ -1,22 +1,9 @@
+{memcpy} = @pkg.local.posix
 {TargetOs} = @pkg.local.build
 {builtin_import, valid_builtin, module_value, ImportScope, import_scope} = @pkg.local.ast_target
 {Span} = @pkg.local.syntax
 {CstField, CstKind, CstLayout, parent_at, span_at, field_span, after_subtree, child, is_kind} = @pkg.local.cst_snapshot
-
-// A module's root becomes the boundary row. Top-level parents still refer
-// to the catalog root, while all other links stay inside the module.
-CatalogRow* = {
-    kind*: u8, field*: u8, parent*: usize, source*: Span,
-}
-
-catalog_row* = (rows: Slice<u8>, offset: usize, base: usize, name: Span) CatalogRow {
-    (offset == 0) ? CatalogRow(kind: CstKind.interface_boundary, field: 0, parent: 0, source: name)
-    parent = rows.parent_at(offset);
-    owner :: usize = (parent == 0) ? | true => 0 | false => (base + parent) / CstLayout.row_width;
-    span = rows.span_at(offset);
-    CatalogRow(kind: rows[offset], field: rows[offset + CstLayout.row_field_offset], parent: owner,
-        source: Span(begin: name.end + span.begin, end: name.end + span.end))
-}
+{raw_address, store_word, store_byte} = @pkg.local.zen_host_memory
 
 SourceImport* = {
     module*: Span, next*: usize, sibling*: bool, invalid*: bool,
@@ -43,6 +30,8 @@ next_package_name* = (rows: Slice<u8>, start: usize, selections: bool) Res<Packa
 
 // File discovery runs before the catalog exists. Keep the cursor in the
 // snapshot units expected by the host, outside the semantic import pass.
+import_start* = () usize { CstLayout.row_width }
+
 next_source_import* = (text: Slice<u8>, cst: Slice<u8>, start: usize, os: TargetOs) Res<SourceImport> {
     row ::= start;
     while(row < cst.len(), {
@@ -63,3 +52,35 @@ import_at = (cst: Slice<u8>, row: usize, path: usize) SourceImport {
     SourceImport(module: cst.span_at(name), next: cst.after_subtree(row), sibling: valid, invalid: !valid,
         scope: scope.as_usize(), first: cst.child(row, CstField.name), declaration: cst.span_at(row))
 }
+
+// The original module root becomes a leaf boundary. Top-level declarations
+// still refer to the catalog root. Other links stay inside their module.
+// All compiler hosts are little endian. An unaligned word holds both u32
+// endpoints. A parent write overlaps the span, so always write the span last.
+append_catalog_rows* = (out: usize, base: usize, rows: Slice<u8>, name: Span, length: usize, sibling: bool) usize {
+    first = out + base;
+    memcpy(first, raw_address(rows), rows.len());
+    field: u8 = sibling ? | true => CstField.source_boundary | false => 0;
+    store_word(first, 0, CstKind.interface_boundary.as_usize() | (field.as_usize() << 8));
+    store_word(first + CstLayout.row_span_offset, 0, name.begin | (name.end << 32));
+    store_byte(first + CstLayout.row_descendants_offset, 0);
+    store_byte(first + CstLayout.row_descendants_offset + 1, 0);
+    offset ::= CstLayout.row_width;
+    while(offset < rows.len(), {
+        parent = rows.parent_at(offset);
+        owner :: usize = parent == 0 ? | true => 0 | false => (base + parent) / CstLayout.row_width;
+        span = rows.span_at(offset);
+        row = first + offset;
+        store_word(row + CstLayout.row_parent_offset, 0, owner);
+        store_word(row + CstLayout.row_span_offset, 0, (name.end + span.begin) | ((name.end + span.end) << 32));
+        offset = offset + CstLayout.row_width;
+    });
+    base == 0 ? 0
+    end = base + rows.len();
+    descendants = end / CstLayout.row_width - 1;
+    // The last eight bytes contain two zero bytes, the end and descendant count.
+    store_word(out + CstLayout.row_width - 8, 0, (length << 16) | (descendants << 48));
+    end
+}
+
+catalog_capacity* = () usize { 65536 * CstLayout.row_width }

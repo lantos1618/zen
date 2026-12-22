@@ -1,5 +1,5 @@
 {TypeId, BinaryOp} = @pkg.local.primitives
-{SourceFile} = @pkg.local.signature_table
+{SourceFile, FunctionId} = @pkg.local.signature_table
 {Span, StringLiteral} = @pkg.local.syntax
 {Records} = @pkg.local.storage
 
@@ -14,11 +14,21 @@ ExprId* = {
 BindingKey* = { | missing: usize = 0 }
 Arguments* = { start*: usize, count*: usize }
 Argument* = { slot*: usize, value*: ExprId, binding*: Span }
+
+// Sema has already selected the concrete function, including any method
+// or template specialization. A module import uses the Zen calling convention.
+CallLinkage* = | Local | Imported | Foreign
+ResolvedFunction* = {
+    id*: FunctionId, linkage*: CallLinkage,
+    local* = (self: ResolvedFunction) bool { self.linkage ? | .Local => true | _ => false },
+    foreign* = (self: ResolvedFunction) bool { self.linkage ? | .Foreign => true | _ => false },
+}
+
 MemoryOp* = | View | Copy | StoreByte
 LocalRef* = { name*: Span, writable*: u8, initializer*: ExprId }
 Shift* = { value*: ExprId, count*: usize }
 Binary* = { op*: BinaryOp, left*: ExprId, right*: ExprId }
-FieldRef* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, slot*: usize }
+FieldRef* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, consumes*: u8, slot*: usize }
 SliceIndex* = { slice*: ExprId, offset*: ExprId }
 TaggedFamily* = | Optional | Result | Variant
 Tagged* = { family*: TaggedFamily, tag*: usize, payload*: ExprId }
@@ -32,17 +42,16 @@ ResultSlot* = { | ok: usize = 0 | error: usize = 1 | count: usize = 2 }
 parameter_key* = (index: usize) usize { index + index + 2 }
 local_key* = (name: Span) usize { name.begin + name.begin + 1 }
 
-// These two arenas move into the verified body without renumbering any ranges.
+// Only argument ranges survive lowering. Literal bytes belong to the module.
 OperandData* = {
-    arguments: Records<Argument>, bytes: Records<LiteralByte>,
+    arguments: Records<Argument>,
 
     argument* = (self: Ptr<OperandData>, range: Arguments, index: usize) Argument {
         self.arguments.at(range.start + index)
     },
-    byte_at* = (self: Ptr<OperandData>, index: usize) usize { self.bytes.at(index).value },
-    release* = (self: OperandData) () { self.arguments.release(); self.bytes.release() },
+    release* = (self: OperandData) void { self.arguments.release() },
 }
 
-operand_data* = (arguments: Records<Argument>, bytes: Records<LiteralByte>) OperandData {
-    OperandData(arguments: arguments, bytes: bytes)
+operand_data* = (arguments: Records<Argument>) OperandData {
+    OperandData(arguments: arguments)
 }

@@ -7,6 +7,7 @@ case $(uname -s) in
     *) zen=${ZEN:-"$site/../build/zen-relinked"} ;;
 esac
 case "$zen" in /*) ;; *) zen="$PWD/$zen" ;; esac
+export ZEN_STD="$site/../std"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/zen-check.XXXXXXXX")
 cleanup() {
@@ -18,7 +19,31 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-"$site/run" --port 0 >"$work/url" &
+# Add a private fourth build to prove that file names and types are discovered
+# from the graph. Never modify a running playground or the user's examples.
+fixture="$work/zen-playground"
+cp -R "$site" "$fixture"
+ln -s "$ZEN_STD" "$work/std"
+ln -s "$site/../build" "$work/build"
+extra="$fixture/examples/router-test"
+mkdir "$extra"
+printf 'main* = () void {}\n' > "$extra/main.z"
+printf '\000\377\015\012' > "$extra/samples.bin"
+echo 'private' > "$extra/unlisted.js"
+cat > "$extra/build.z" <<'ZEN'
+{Build, Artifact, File, Files, Output, Language} = @pkg.std.build
+build* = (b: Build) Artifact {
+    app = b.executable("renamed", "main.z");
+    module = app.emit(Output.Wasm());
+    app.files([
+        module.bindings(Language.JavaScript()),
+        b.file("samples.bin"),
+        b.text("scene.data.json", "[42]"),
+        b.text("blank.txt", "")
+    ])
+}
+ZEN
+ZEN="$zen" "$fixture/run" --port 0 >"$work/url" &
 launcher=$!
 seconds=0
 while [ ! -s "$work/url" ]; do
@@ -28,20 +53,716 @@ while [ ! -s "$work/url" ]; do
 done
 read -r url <"$work/url"
 
+# Hold a partial header and a partial body across a third request. The old
+# two-worker server could only answer after its six-second receive timeout.
+bash -eu -s -- "$url" "$site" "$work" <<'BASH'
+url=$1 site=$2 work=$3
+host=${url#http://}
+socket=/dev/tcp/127.0.0.1/${host##*:}
+exec 3<>"$socket" 4<>"$socket"
+body='{"files":{"main.z":"main* = () usize { 113 }"},"target":"js","opt":2}'
+printf 'GET /runtime.js HTTP/1.1\r\nHost: %s\r\n' "$host" >&3
+printf 'POST /compile HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' \
+    "$host" "${#body}" "${body%?}" >&4
+curl -q --noproxy '*' -fsS --max-time 3 "$url/style.css" -o "$work/fast"
+cmp "$site/style.css" "$work/fast"
+
+printf '\r\n' >&3
+printf '}' >&4
+reply() {
+    # Read through connection close with a deadline. EOF gives read status 1.
+    IFS= read -r -t 5 -d '' response || [ "$?" -eq 1 ] || return 1
+    [[ $response == 'HTTP/1.1 200 '* ]] || return 1
+    printf '%s' "${response#*$'\r\n\r\n'}"
+}
+reply <&3 > "$work/runtime.js"
+cmp "$site/runtime.js" "$work/runtime.js"
+reply <&4 | grep -Fq 'return 113n;'
+BASH
+
 fetch() { curl -q --noproxy '*' -sS --max-time 10 "$@"; }
-for module in project app editor worker; do
-    "$zen" -O2 --emit=js --target-os=web --interfaces "$site/src" "$site/src/$module.z" -o "$work/expected"
-    fetch -f "$url/$module.js" -o "$work/served"
-    cmp "$work/expected" "$work/served"
+inspect_views() {
+    for view in web js ir backend-ir c mac-arm64 wat zh; do
+        code=$(fetch -w '%{http_code}' "$url$1/inspect/$view" -D "$work/headers" -o "$work/view")
+        grep -Fiq 'Content-Type: text/plain' "$work/headers"
+        case "$2-$view" in
+            webgpu-c|webgpu-mac-arm64|mini-pi-c|mini-pi-mac-arm64)
+                [ "$code" = 422 ]
+                grep -Eq '(dom|main).z:[0-9]+-[0-9]+: unsupported ffi adapter' "$work/view" ;;
+            *)
+                [ "$code" = 200 ] && { [ "$view" = web ] || test -s "$work/view"; } || {
+                    echo "Missing inspection $1/$view ($code)" >&2; exit 1;
+                } ;;
+        esac
+        if [ "$#" = 3 ]; then cp "$work/view" "$work/$3-$view.tab"; fi
+    done
+    for file in .inspect/js inspect/js.error inspect/invalid inspect/js/extra; do
+        test "$(fetch -o /dev/null -w '%{http_code}' "$url$1/$file")" = 404
+    done
+}
+pi=examples/mini-pi
+gpu=examples/webgpu
+for page in / /examples/helloworld "/$pi" "/$gpu"; do
+    fetch -f "$url$page" -D "$work/page-headers" -o "$work/page"
+    cmp "$site/index.html" "$work/page"
+    # Only Mini Pi reaches model providers directly. Morph uses a same-origin relay.
+    connect="'self'"
+    if [ "$page" = "/$pi" ]; then
+        connect="$connect http://127.0.0.1:11434/v1/chat/completions https://openrouter.ai/api/v1/chat/completions"
+    fi
+    grep -Fiq "connect-src $connect;" "$work/page-headers"
+done
+fetch -f "$url/examples" -o "$work/catalog"
+for slug in helloworld mini-pi webgpu; do
+    grep -Fxq "$slug" "$work/catalog"
+    inspect_views "/examples/$slug" "$slug"
+    for file in index.html main.js main.wasm; do
+        fetch -f "$url/examples/$slug/$file" -D "$work/headers" -o "$work/$slug-$file"
+        test -s "$work/$slug-$file"
+        case $file in
+            main.wasm) grep -Eiq '^Content-Type: application/wasm[[:space:]]*$' "$work/headers" ;;
+            main.js) grep -Fq 'WebAssembly.instantiate' "$work/$slug-$file" ;;
+            index.html) grep -Fq "sandbox allow-scripts" "$work/headers" ;;
+        esac
+    done
+done
+grep -Fq 'role="log"' "$work/helloworld-index.html"
+grep -Fq 'id="chat"' "$work/mini-pi-index.html"
+grep -Fq 'id="view"' "$work/webgpu-index.html"
+fetch -f "$url/$gpu/main.wat" -o "$work/webgpu.wat"
+grep -Fq '(module' "$work/webgpu.wat"
+for removed in "examples/helloworld/main.wat" "$pi/main.wat" "examples/MINI-PI" "$gpu/frame.html" "$pi/preview.html" "$gpu/build.z" "$gpu/index.z" "examples/unknown/main.js" "previews/unknown/main.wasm" "examples/%2e%2e/main.js" project.json board.js board.css chat.js chat.css agent.js usage.js examples/pi "$pi/" "$pi/agent.z" "$gpu/main.z" "$gpu/worker.js"; do
+    code=$(fetch -o /dev/null -w '%{http_code}' "$url/$removed")
+    [ "$code" = 404 ] || { echo "GET /$removed expected HTTP 404, received $code" >&2; exit 1; }
 done
 
-post() {
-    expected=$1 file=$2
-    shift 2
-    code=$(fetch -o "$work/$file" -w '%{http_code}' "$@" "$url/compile")
-    [ "$code" = "$expected" ] || { echo "Expected HTTP $expected, received $code" >&2; cat "$work/$file" >&2; exit 1; }
+asset() {
+    fetch -f "$url/$1" -D "$work/headers" -o "$work/$1"
+    cmp "${2:-$site/$1}" "$work/$1"
+    case "$1" in runtime.js|worker.js|*/worker.js) grep -Fiq "connect-src 'none';" "$work/headers" ;; esac
 }
+mkdir -p "$work/$pi" "$work/$gpu"
+for name in browser.js runtime.js mailbox.js "$pi/preview.js" "$pi/preview.css" \
+        "$pi/agent.js" "$pi/board.js" "$pi/worker.js" "$gpu/preview.js" "$gpu/preview.css"; do
+    asset "$name"
+done
+fetch -f "$url/$gpu/index.html" -D "$work/headers" -o /dev/null
+grep -Fq "sandbox allow-scripts" "$work/headers"
+grep -Fq "connect-src 'none';" "$work/headers"
+grep -Fq "frame-ancestors 'self';" "$work/headers"
+for module in project app editor worker; do
+    "$zen" -O2 --emit=js --target-os=web --interfaces "$site/src" "$site/src/$module.z" -o "$work/expected"
+    asset "$module.js" "$work/expected"
+done
+for module in ascii bytes stdout_web stdout; do
+    "$zen" -O2 --emit=js --target-os=web --interfaces "$site/../std" "$site/../std/$module.z" -o "$work/expected"
+    asset "$module.js" "$work/expected"
+done
+"$zen" -O2 --emit=js --target-os=web "$site/$pi/usage.z" -o "$work/expected"
+asset "$pi/usage.js" "$work/expected"
+"$zen" -O2 --emit=js --target-os=web "$site/$pi/agent.z" -o "$work/expected"
+asset "$pi/policy.js" "$work/expected"
+echo '{"type":"module"}' > "$work/package.json"
+node --input-type=module - "$work" <<'JS'
+import { strict as assert } from 'node:assert';
+
+const load = name => import(`${process.argv[2]}/${name}.js`);
+const [ascii, bytes, project, editor, app] = await Promise.all(['ascii', 'bytes', 'project', 'editor', 'app'].map(load));
+const encode = text => new TextEncoder().encode(text);
+const standard = { ...ascii.instantiate(), ...bytes.instantiate() };
+const projectFunctions = project.instantiate(standard);
+assert.equal(projectFunctions.available(encode('main.z'), encode('MAIN.z')), false);
+assert.equal(projectFunctions.available(encode('main.z'), encode('other.z')), true);
+
+const source = 'value = 42 0xfA 0xGG\nsin: (x: f32) f32 = ffi(gpu.intrinsic("sin"))\ny = comptime sin(x)';
+const tokens = new Map(), locations = [];
+const editorFunctions = editor.instantiate({
+    ...standard,
+    token(style, start, end) {
+        const kind = new TextDecoder().decode(style);
+        if (!tokens.has(kind)) tokens.set(kind, []);
+        tokens.get(kind).push(source.slice(Number(start), Number(end)));
+    },
+    location(message, nameEnd, start, end) { locations.push([start, end]); }
+});
+editorFunctions.highlight(encode(source));
+assert.deepEqual(tokens.get('number'), ['42', '0xfA']);
+assert.deepEqual(tokens.get('keyword'), ['ffi', 'comptime']);
+assert.deepEqual(tokens.get('func'), ['sin', 'intrinsic', 'sin']);
+editorFunctions.diagnostic(encode('main.z:0-4294967295: limit'));
+editorFunctions.diagnostic(encode('main.z:0-4294967296: overflow'));
+assert.deepEqual(locations, [[0n, 4294967295n]]);
+
+let stops = 0;
+const idle = () => {};
+const appFunctions = app.instantiate({ ...standard, ...projectFunctions, ...editorFunctions,
+    stop_worker: () => stops++, cancel_timeout: idle, cancel_tick: idle, compile: idle, status: idle,
+    line: idle, clear_console: idle, panels: idle, diagnostic: idle });
+assert.equal(appFunctions.key(appFunctions.init(), encode('ArrowLeft'), false, false, false), false);
+// A failed C inspection must not destroy a running chat or GPU session.
+const session = appFunctions.init();
+appFunctions.session_reply(session);
+appFunctions.run(session, encode('c'), false);
+appFunctions.compiled(session, 1n, false, encode('unsupported ffi adapter'), encode(''));
+assert.equal(stops, 0);
+JS
+
+post_to() {
+    path=$1 expected=$2 file=$3
+    shift 3
+    code=$(fetch -o "$work/$file" -w '%{http_code}' "$@" "$url/$path")
+    [ "$code" = "$expected" ] || { echo "POST /$path expected HTTP $expected, received $code" >&2; cat "$work/$file" >&2; exit 1; }
+}
+post() { post_to compile "$@"; }
 json='Content-Type: application/json'
+
+grep -Fxq router-test "$work/catalog"
+post_to examples/router-test/compile 200 custom -H "$json" -d '{"files":{"main.z":"main* = () void {}"},"target":"web","opt":2}'
+custom=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).output' "$work/custom")
+for base in /examples/router-test "$custom"; do
+    fetch -f "$url$base/samples.bin" -D "$work/headers" -o "$work/bytes"
+    cmp "$extra/samples.bin" "$work/bytes"
+    grep -Fiq 'Content-Type: application/octet-stream' "$work/headers"
+    fetch -f "$url$base/scene.data.json" -D "$work/headers" -o "$work/data"
+    grep -Fiq 'Content-Type: application/json' "$work/headers"
+    test "$(cat "$work/data")" = '[42]'
+    fetch -f "$url$base/blank.txt" -o "$work/empty"
+    test ! -s "$work/empty"
+    for file in main.js main.wasm; do fetch -f "$url$base/$file" -o /dev/null; done
+    for file in main.wat index.html unlisted.js .modules build.z main.z; do
+        test "$(fetch -o /dev/null -w '%{http_code}' "$url$base/$file")" = 404
+    done
+done
+
+# All requests fail local validation, without a live credential or a provider call.
+post_to morph 404 old_relay -H "$json" -H "Origin: $url" -d '{}'
+post_to "$pi/morph" 401 missing_key -H "$json" -H "Origin: $url" -d '{}'
+post_to "$pi/morph" 401 malformed_key -H "$json" -H "Origin: $url" -H 'Authorization: Bearer invalid key' -d ''
+post_to "$pi/morph" 403 wrong_origin -H "$json" -H 'Origin: https://example.invalid' -d '{}'
+post_to "$pi/morph" 403 missing_origin -H "$json" -d '{}'
+post_to "$pi/morph" 413 too_large -H "$json" -H "Origin: $url" -H 'Content-Length: 524289' -d '{}'
+post 400 removed_target -H "$json" -d '{"files":{"main.z":"main* = () usize { 1 }"},"target":"agent","opt":2}'
+
+for slug in helloworld mini-pi webgpu; do
+    fetch -f "$url/examples/$slug/project.json" -o "$work/$slug.json"
+done
+node --input-type=module - "$work" "$site/examples" <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+const [work, examples] = process.argv.slice(2);
+function request(name, files) {
+    writeFileSync(`${work}/${name}-request`, JSON.stringify({files, target: 'js', opt: 2}));
+}
+function project(slug, names) {
+    const files = JSON.parse(readFileSync(`${work}/${slug}.json`));
+    names.splice(1, 0, 'build.z', 'index.z');
+    assert.deepEqual(Object.keys(files), names);
+    for (const name of names) assert.equal(files[name], readFileSync(`${examples}/${slug}/${name}`, 'utf8'));
+    assert.match(files['build.z'], /build\* = \(b: Build\) Artifact/);
+    assert.ok(files['build.z'].includes(`b.executable("${slug}", "main.z")`));
+    assert.ok(files['build.z'].includes('app.files(['));
+    assert.ok(files['build.z'].includes('wasm.bindings(Language.JavaScript())'));
+    assert.match(files['index.z'], /html\* = """/);
+    assert.match(files['main.z'], /main\* = \(\) void/);
+    request(slug, files);
+    return files;
+}
+project('helloworld', ['main.z']);
+request('edited', {...JSON.parse(readFileSync(work+'/helloworld.json')), 'main.z':
+    '{println} = @pkg.std.stdout\nmain* = () void { println("Edited in Zen"); }'});
+const gpu = project('webgpu', ['main.z', 'dom.z', 'gpu.z', 'shader.z']);
+assert.match(gpu['main.z'], /main\* = \(\) void/);
+assert.match(gpu['dom.z'], /ffi\(js\.import\("document"\)\)/);
+assert.ok(gpu['main.z'].includes('shader = @meta(shade).emit(Output.Wgsl, layout)'));
+assert.match(gpu['shader.z'], /@pkg\.std\.math\b/);
+for (const source of Object.values(gpu)) assert.doesNotMatch(source, /@vertex|@fragment|@group\(/);
+assert.match(gpu['gpu.z'], /ffi\(\.Object, js\.import\("GPUDevice"\)\)/);
+assert.match(gpu['main.z'], /document\.createElement\("canvas"\)/);
+request('relocated', {...gpu, 'main.z': gpu['main.z'].replace('group: 0, binding: 0', 'group: 1, binding: 5')});
+const files = project('mini-pi', ['main.z', 'agent.z', 'ui.z']);
+request('bad-actor', {...files, 'main.z': files['main.z'].replace('send* =', 'forward* =')});
+request('delivery', {...files, 'main.z': files['main.z'].replace('main* =', 'create_pi =') + `
+main* = () bool {
+    pi = agent(Address.pi, orchestrator_grants());
+    peer ::= pi.spawn(2, "Scout", worker_grants());
+    peer.receive(pi.send(peer.id, 1))
+}
+`});
+JS
+post_project() {
+    case $2 in
+        webgpu*|relocated*) route=webgpu ;;
+        mini-pi*|pi|bad-actor|delivery) route=mini-pi ;;
+        *) route=helloworld ;;
+    esac
+    post_to "examples/$route/compile" "$@"
+}
+post_project 200 helloworld -H "$json" --data-binary "@$work/helloworld-request"
+post_project 200 webgpu -H "$json" --data-binary "@$work/webgpu-request"
+post_project 200 relocated -H "$json" --data-binary "@$work/relocated-request"
+post_project 200 pi -H "$json" --data-binary "@$work/mini-pi-request"
+post_project 422 bad-actor -H "$json" --data-binary "@$work/bad-actor-request"
+grep -Fq 'impl methods must match the trait signatures' "$work/bad-actor"
+post_project 200 delivery -H "$json" --data-binary "@$work/delivery-request"
+# One edited build publishes both the real preview and the inspection views.
+for slug in helloworld mini-pi webgpu relocated edited; do
+    sed 's/"target":"js"/"target":"inspect"/' "$work/$slug-request" > "$work/inspect"
+    post_project 200 "$slug-web" -H "$json" --data-binary "@$work/inspect"
+    output=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).output' "$work/$slug-web")
+    case "$output" in /previews/*) ;; *) exit 1 ;; esac
+    inspect_views "$output" "$route" "$slug"
+    for file in main.js main.wasm index.html; do
+        fetch -f "$url$output/$file" -o "$work/$slug-web.$file"
+    done
+    cmp "$work/$slug-web.index.html" "$work/$route-index.html"
+    grep -Fq 'WebAssembly.instantiate' "$work/$slug-web.main.js"
+    if [ "$route" = webgpu ]; then
+        fetch -f "$url$output/main.wat" -o "$work/selected.wat"
+        fetch -f "$url$output/preview.css" -o "$work/style"
+        cmp "$work/style" "$site/$gpu/preview.css"
+    fi
+done
+# Host files belong to the discovered project. The client cannot supply build inputs,
+# even with a case-folding alias or a valid Zen function in another module.
+post 400 invalid_index -H "$json" -d '{"files":{"main.z":"main* = () void {}","index.z":"html* = \"untrusted\""},"target":"web","opt":1}'
+post 400 hidden_index -H "$json" -d '{"files":{"main.z":"main* = () void {}","INDEX.z":""},"target":"web","opt":1}'
+post 400 crossed -H "$json" --data-binary "@$work/mini-pi-request"
+post_to examples/missing/compile 404 missing -H "$json" --data-binary "@$work/helloworld-request"
+post 400 invalid_manifest -H "$json" -d '{"files":{"main.z":"main* = () void {}","build.z":"app = NativeExecutable()"},"target":"web","opt":1}'
+post 400 hidden_manifest -H "$json" -d '{"files":{"main.z":"main* = () void {}","Build.z":""},"target":"web","opt":1}'
+post 400 injected_build -H "$json" -d '{"target":"web","files":{"main.z":"main* = () usize { 0 }","build.z":"{Build, Artifact} = @pkg.std.build\n{source} = @pkg.local.extra\nbuild* = (b: Build) Artifact { b.executable(\"app\", source) }","extra.z":"source* = \"main.z\""},"opt":1}'
+post 400 injected_packages -H "$json" -d '{"files":{"main.z":"main* = () usize { 0 }","Packages.z":""},"target":"web","opt":1}'
+post 200 no_recipe -H "$json" -d '{"files":{"main.z":"{answer} = @pkg.local.extra\nmain* = () usize { answer() }","extra.z":"answer* = () usize { 42 }"},"target":"web","opt":1}'
+grep -Fq '/previews/' "$work/no_recipe"
+post 422 no_main -H "$json" -d '{"files":{"main.z":"other* = () usize { 42 }"},"target":"web","opt":1}'
+grep -Fq 'exported main' "$work/no_main"
+# A library can be inspected without a runnable preview.
+post 200 library -H "$json" -d '{"files":{"main.z":"other* = () usize { 42 }"},"target":"inspect","opt":1}'
+library=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).output' "$work/library")
+test "$(fetch -o "$work/rejected" -w '%{http_code}' "$url$library/inspect/web")" = 422
+grep -Fq 'exported main' "$work/rejected"
+fetch -f "$url$library/inspect/js" | grep -Fq '42n'
+test "$(fetch -o /dev/null -w '%{http_code}' "$url$library/main.wasm")" = 404
+# Native targets identify the incompatible import.
+for slug in helloworld mini-pi webgpu; do
+    for target in ir backend-ir c mac-arm64 wat zh; do
+        sed "s/\"target\":\"js\"/\"target\":\"$target\"/" "$work/$slug-request" > "$work/inspect"
+        case "$slug-$target" in
+            webgpu-c|webgpu-mac-arm64|mini-pi-c|mini-pi-mac-arm64)
+                post_project 422 "$slug-$target" -H "$json" --data-binary "@$work/inspect"
+                grep -Eq '(dom|main).z:[0-9]+-[0-9]+: unsupported ffi adapter' "$work/$slug-$target"
+                continue ;;
+        esac
+        post_project 200 "$slug-$target" -H "$json" --data-binary "@$work/inspect"
+        grep -Fq '"output":"' "$work/$slug-$target"
+    done
+done
+grep -Fq 'Agent.impl(ActorTrait,' "$work/mini-pi-zh"
+# Compare the edited project views against the existing one-shot API at -O2.
+node --input-type=module - "$work" <<'JS'
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+const read = file => readFileSync(process.argv[2] + '/' + file, 'utf8');
+for (const slug of ['helloworld', 'webgpu', 'mini-pi']) {
+    for (const target of ['js', 'ir', 'backend-ir', 'c', 'mac-arm64', 'wat', 'zh']) {
+        const name = slug + '-' + target;
+        const single = JSON.parse(read(target === 'js' ? (slug === 'mini-pi' ? 'pi' : slug) : name));
+        assert.equal(read(name + '.tab'), single.output ?? single.error, name);
+    }
+}
+JS
+# The artifact selects the math translation, independently of the host OS.
+for os in web linux; do
+    "$zen" --target-os="$os" --emit=ir "$site/$gpu/shader.z" -o "$work/$os.ir"
+    "$zen" --target-os="$os" --emit=wgsl "$site/$gpu/shader.z" -o "$work/$os.wgsl"
+done
+cmp "$work/web.ir" "$work/linux.ir"
+cmp "$work/web.wgsl" "$work/linux.wgsl"
+"$zen" --target-os=web --emit=js "$site/$gpu/shader.z" -o "$work/shader.mjs"
+for fn in sin cos sqrt abs floor exp log min max atan2; do
+    grep -Fq "Math.$fn(" "$work/shader.mjs"
+    grep -Fq "$fn(" "$work/web.wgsl"
+done
+# The shader itself remains a portable Zen library.
+"$zen" --emit=c "$site/$gpu/shader.z" -o "$work/gpu.c"
+"${CC:-cc}" -std=c11 -fsyntax-only "$work/gpu.c"
+# Exercise the compiled mailbox rules independently of the browser adapter.
+node --input-type=module - "$work/pi" <<'JS'
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+const {output} = JSON.parse(readFileSync(process.argv[2]));
+let pi;
+const {main, submit, worker_grants, agent_spawn: create, agent_send: send, agent_receive: receive} =
+    (await import('data:text/javascript;base64,' + Buffer.from(output).toString('base64')))
+      .instantiate({room: {start(value) { pi = Object.values(value); }}});
+assert.equal(main(), undefined);
+const name = text => new TextEncoder().encode(text);
+const spawn = (actor, id, name) => create(actor, id, name, worker_grants());
+const peer = spawn(pi, 2n, name('Kit_1'));
+assert.equal(pi[0], 1n);
+assert.equal(peer[0], 2n);
+assert.equal(peer[1], worker_grants());
+assert.equal(create(pi, 2n, name("Bad"), 256n)[0], 0n);
+assert.deepEqual(send(create(pi, 3n, name("Passive"), 0n), 1n, 1n), {0: 0n, 1: 0n, 2: 0n});
+assert.equal(spawn(pi, 8n, name('A'.repeat(24)))[0], 8n);
+for (const [parent, id] of [[peer, 3n], [pi, 1n], [pi, 9n]]) {
+    const rejected = spawn(parent, id, name('Kit'));
+    assert.equal(rejected[0], 0n);
+    assert.equal(receive(rejected, send(pi, 0n, 1n)), false);
+}
+for (const text of ['', '1kit', 'with space', 'A'.repeat(25)]) {
+    assert.equal(spawn(pi, 2n, name(text))[0], 0n);
+}
+assert.deepEqual(submit(1n, 1n), {0: 0n, 1: 1n, 2: 1n});
+assert.equal(receive(pi, submit(1n, 1n)), true);
+const mail = send(pi, 2n, 3n);
+assert.deepEqual(mail, {0: 1n, 1: 2n, 2: 3n});
+assert.equal(receive(peer, mail), true);
+assert.equal(receive(peer, send(pi, 3n, 4n)), false);   // Wrong inbox
+assert.equal(receive(peer, send(peer, 2n, 4n)), false); // Self-send
+assert.equal(receive(peer, mail), false);               // Duplicate
+assert.equal(receive(peer, send(pi, 2n, 2n)), false);   // Stale
+assert.equal(receive(peer, send(pi, 2n, 4n)), true);
+assert.equal(receive(pi, send(peer, 1n, 5n)), true);
+JS
+
+post 200 stdout -H "$json" -d \
+    '{"files":{"main.z":"{println} = @pkg.std.stdout\nmain* = () usize { println(\"Hello, Zen!\"); 6 * 7 }"},"target":"js","opt":2}'
+post 200 pixel -H "$json" -d \
+    '{"files":{"main.z":"main* = () void {}\npixel* = (x: usize, y: usize, frame: usize) usize { 0x113355 + x + y + frame }"},"target":"js","opt":2}'
+post 200 byte_methods -H "$json" -d \
+    '{"files":{"main.z":"{AsciiTrait} = @pkg.std.ascii\n{equal} = @pkg.std.bytes\nmain* = () bool { text = \"Zen7\"; text[3].is_ascii_digit() && equal(text, \"Zen7\") }"},"target":"js","opt":2}'
+
+node --input-type=module - "$work" <<'JS'
+import { readFileSync } from 'node:fs';
+import { strict as assert } from 'node:assert';
+
+const work = process.argv[2];
+globalThis.self = globalThis;
+await import(`${work}/runtime.js`);
+
+function artifacts(name) {
+    const base = `${work}/${name}`;
+    if (!name.endsWith('-web')) return {source: Buffer.from(JSON.parse(readFileSync(base)).output)};
+    const wasm = readFileSync(base + '.main.wasm');
+    assert.ok(WebAssembly.validate(wasm));
+    return {source: readFileSync(base + '.main.js'), wasm};
+}
+
+async function load(name, example) {
+    const {source, wasm} = artifacts(name);
+    // Node loads modules from data URLs. Verify the worker received the same bytes.
+    let sent;
+    URL.createObjectURL = blob => { sent = blob; return 'data:text/javascript;base64,' + source.toString('base64'); };
+    await self.onmessage({data: {source, wasm, example}});
+    assert.deepEqual(Buffer.from(await sent.arrayBuffer()), source);
+}
+
+async function preview(name) {
+    const replies = [];
+    globalThis.postMessage = ({data}) => replies.push(data instanceof Uint8ClampedArray ? data : new TextDecoder().decode(data));
+    await load(name);
+    return replies;
+}
+
+const {mailbox} = await import(work + '/mailbox.js');
+const received = [];
+const box = mailbox(mail => { received.push(mail[2]); return mail[2] !== 0; });
+const mail = {2: 1};
+const first = box.send(mail);
+mail[2] = 2;
+const second = box.send(mail);
+assert.deepEqual(received, []);
+await Promise.all([first, second]);
+assert.deepEqual(received, [1, 2]);
+await assert.rejects(box.send({2: 0}), /rejected/);
+const late = box.settle(Promise.resolve(), () => assert.fail("Late delivery"));
+box.close();
+await late;
+await assert.rejects(box.send(mail), /closed/);
+assert.deepEqual(await preview('helloworld'), ['Hello, world!', '']);
+assert.deepEqual(await preview('helloworld-web'), ['Hello, world!', '']);
+assert.deepEqual(await preview('edited-web'), ['Edited in Zen', '']);
+// Run the compiled DOM and WebGPU code with a device that checks the wire types,
+// receiver identity, command order and the layout shared with the shader.
+for (const [name, group, binding] of [['relocated', 1, 5], ['webgpu', 0, 0], ['relocated-web', 1, 5], ['webgpu-web', 0, 0]]) {
+    const {source, wasm} = artifacts(name);
+    const code = await import('data:text/javascript;base64,' + source.toString('base64'));
+    const instantiate = host => code.instantiate(host, host, wasm);
+    const unbound = await instantiate({});
+    assert.throws(() => unbound.main(), /Missing Zen module document/);
+    const calls = [], format = 'rgba8unorm';
+    let shader, uniforms;
+    const color = {}, module = {}, buffer = {}, layout = {}, resources = {}, command = {};
+    const pass = {
+        setPipeline(value) { assert.equal(value, pipeline); calls.push('pipeline'); },
+        setBindGroup(index, value) { assert.equal(index, group); assert.equal(value, resources); calls.push('bind'); },
+        draw(n) { assert.equal(this, pass); assert.equal(n, 3); calls.push('draw'); },
+        end() { calls.push('end'); }
+    };
+    const encoder = {
+        beginRenderPass({colorAttachments}) {
+            assert.deepEqual(colorAttachments, [{view: color, loadOp: 'clear', storeOp: 'store'}]);
+            assert.equal(colorAttachments[0].view, color);
+            calls.push('begin');
+            return pass;
+        },
+        finish() { calls.push('finish'); return command; }
+    };
+    const queue = {
+        writeBuffer(dst, offset, data) {
+            assert.equal(this, queue);
+            assert.equal(dst, buffer);
+            assert.equal(offset, 0);
+            assert.deepEqual(data, uniforms);
+            calls.push('write');
+        },
+        submit(batch) { assert.equal(batch.length, 1); assert.equal(batch[0], command); calls.push('submit'); },
+        async onSubmittedWorkDone() { calls.push('done'); }
+    };
+    const pipeline = { getBindGroupLayout(index) { assert.equal(index, group); return layout; } };
+    const device = {
+        queue,
+        createShaderModule({code}) { assert.equal(this, device); assert.equal(code, shader); return module; },
+        async createRenderPipelineAsync(desc) {
+            assert.equal(desc.layout, 'auto');
+            assert.equal(desc.vertex.module, module);
+            assert.equal(desc.fragment.module, module);
+            assert.deepEqual(desc.fragment.targets, [{format}]);
+            return pipeline;
+        },
+        createBuffer(desc) { assert.deepEqual(desc, {size: 64, usage: 72}); return buffer; },
+        createBindGroup(desc) {
+            assert.equal(desc.layout, layout);
+            assert.equal(desc.entries.length, 1);
+            assert.equal(desc.entries[0].binding, binding);
+            assert.equal(desc.entries[0].resource.buffer, buffer);
+            return resources;
+        },
+        createCommandEncoder() { return encoder; }
+    };
+    const adapter = { async requestDevice() { return device; } };
+    const gpu = { async requestAdapter() { return adapter; }, getPreferredCanvasFormat() { return format; } };
+    const context = {
+        configure(desc) { assert.equal(desc.device, device); assert.equal(desc.format, format); calls.push('configure'); },
+        getCurrentTexture() { return {createView: () => color}; }
+    };
+    const canvas = {
+        width: 1, height: 1,
+        setAttribute(key, value) { assert.equal(key, 'aria-label'); assert.ok(value.length); },
+        getContext(kind) { assert.equal(this, canvas); assert.equal(kind, 'webgpu'); return context; }
+    };
+    const view = { appendChild(child) { assert.equal(child, canvas); calls.push('append'); } };
+    class Document {
+        getElementById(id) { assert.equal(this, document); assert.equal(id, 'view'); return view; }
+        createElement(name) { assert.equal(name, 'canvas'); return canvas; }
+    }
+    const document = new Document();
+    const preview = {
+        start(element, ctx, source, g, b) {
+            assert.equal(element, canvas);
+            assert.equal(ctx, context);
+            assert.deepEqual([g, b], [BigInt(group), BigInt(binding)]);
+            shader = source;
+            calls.push('start');
+        },
+        unavailable() { calls.push('unavailable'); }
+    };
+    const program = await instantiate({document, preview, navigator: {gpu}, Array, Object, Float32Array, GPUBufferUsage: {UNIFORM: 64, COPY_DST: 8}});
+    assert.equal(program.main(), undefined);
+    assert.equal(canvas.tabIndex, 0);
+    assert.match(shader, /struct zen_Sky\b/);
+    assert.match(shader, /fn zen_shade\(/);
+    assert.match(shader, /@vertex fn vertex\(/);
+    assert.match(shader, /@fragment fn fragment\(/);
+    assert.match(shader, /return vec4f\(color\.m0, color\.m1, color\.m2, 1\.0\);/);
+    assert.ok(shader.includes('@group(' + group + ') @binding(' + binding + ') var<uniform> uniforms: zen_Sky;'));
+    const display = program.display();
+    const inbox = mailbox(mail => program.display_receive(display, mail));
+    const completion = ok => program.display_completion(display, ok);
+    assert.equal(program.display_ready(display), false);
+    const stale = completion(true);
+    assert.equal(await inbox.settle(program.requestAdapter(), completion), adapter);
+    assert.equal(program.display_receive(display, stale), false);
+    assert.equal(await inbox.settle(program.requestDevice(adapter), completion), device);
+    assert.equal(program.display_ready(display), false);
+    assert.equal(program.prepare(device, context, new TextEncoder().encode(shader)), module);
+    assert.equal(await inbox.settle(program.pipeline(device, module), completion), pipeline);
+    assert.equal(program.uniform_size(), 64n);
+    const renderer = program.bind(device, pipeline, BigInt(group), BigInt(binding), program.uniform_size());
+    assert.equal(program.display_ready(display), true);
+    assert.equal(program.display_receive(display, completion(true)), false);
+    const camera = program.camera();
+    const moved = program.tick(program.orbit(camera, 0.25, 3), 500);
+    for (const [width, height, state, time, yaw, pitch] of [
+        [800, 600, camera, 0, 0.22, -0.24],
+        [480, 360, moved, 0.1, 0.47, 1.55]
+    ]) {
+        program.resize(canvas, BigInt(width), BigInt(height));
+        assert.deepEqual([canvas.width, canvas.height], [width, height]);
+        uniforms = new Float32Array([
+            width, height, time, 0.85, yaw, pitch, 0.285, 1,
+            0.16, 1, 0.82, 0, 0.75, 0.34, 1, 0
+        ]);
+        const submitted = program.render(display, device, context, renderer, width, height, state);
+        await inbox.settle(submitted, completion);
+        assert.equal(program.display_ready(display), true);
+    }
+    const frame = ['write', 'begin', 'pipeline', 'bind', 'draw', 'end', 'finish', 'submit', 'done'];
+    assert.deepEqual(calls, ['append', 'start', 'configure', ...frame, ...frame]);
+    const draw = () => program.render(display, device, context, renderer, 480, 360, moved);
+    const pending = [draw(), draw()];
+    assert.equal(draw(), null);
+    assert.equal(program.display_ready(display), false);
+    await inbox.settle(pending[0], completion);
+    assert.equal(program.display_ready(display), true);
+    await inbox.settle(pending[1], completion);
+    queue.onSubmittedWorkDone = async () => { throw Error("device lost"); };
+    await assert.rejects(inbox.settle(draw(), completion), /device lost/);
+    assert.equal(program.display_ready(display), false);
+    assert.equal(draw(), null);
+    inbox.close();
+    canvas.getContext = () => null;
+    program.main();
+    document.getElementById = () => null;
+    program.main();
+    assert.deepEqual(calls.slice(-3), ['append', 'unavailable', 'unavailable']);
+}
+assert.deepEqual(await preview('stdout'), ['Hello, Zen!', '42']);
+assert.deepEqual(await preview('byte_methods'), ['true']);
+assert.deepEqual(await preview('delivery'), ['true']);
+const [frame] = await preview('pixel');
+assert.ok(frame instanceof Uint8ClampedArray, typeof frame === 'string' ? frame : 'Expected RGBA frame');
+assert.equal(frame.length, 160 * 96 * 4);
+assert.deepEqual([...frame.slice(0, 8)], [0x11, 0x33, 0x55, 255, 0x11, 0x33, 0x56, 255]);
+
+// Run the real worker, room and tab transport with only fetch replaced.
+globalThis.fetch = () => assert.fail('Unexpected outbound request');
+const {createRoom, save, restore} = await import(work + '/examples/mini-pi/preview.js');
+const {talk, providers, complete, createMeter} = await import(work + '/examples/mini-pi/agent.js');
+const saved = new Map(), reports = [];
+globalThis.localStorage = { getItem: k => saved.get(k) ?? null, setItem: (k, v) => saved.set(k, String(v)) };
+const meter = createMeter(totals => reports.push({...totals}));
+assert.deepEqual(reports, [{total: 0, input: 0, output: 0, calls: 0, missing: 0}]);
+const key = 'offline-fixture';
+const config = {provider: 'morph', model: providers.morph.model, key};
+const {signal} = new AbortController();
+assert.equal(config.model, 'morph-dsv41flash-1214');
+function exchange(chat) {
+    if (chat) assert.ok(!JSON.stringify(chat, (_, v) => typeof v === "bigint" ? String(v) : v).includes(key));
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('Missing chat reply')), 2000);
+        globalThis.postMessage = data => {
+            clearTimeout(timer);
+            if (!data.payload || data.payload.error) reject(Error(data.payload?.error ?? 'Expected a chat event'));
+            else resolve(data.payload);
+        };
+        (chat ? self.onmessage({data: {command: chat}}) : load('mini-pi-web', 'mini-pi')).catch(reject);
+    });
+}
+const initial = await exchange();
+assert.deepEqual(initial.ui.lanes, ['To do', 'In progress', 'In review', 'Done']);
+const room = createRoom(initial, exchange, () => {});
+assert.deepEqual(room.agents.map(a => a.name), ['Pi']);
+assert.equal(room.log.length, 0);
+await assert.rejects(room.spawn('pI'), /taken/);
+const tool = (name, args = {name: 'Sky', message: 'Hello'}) => ({role: 'assistant', tool_calls: [{
+    id: name, type: 'function', function: {name, arguments: JSON.stringify(args)}
+}]});
+const answer = content => ({role: 'assistant', content});
+const replies = [tool('spawn_agent'), answer('Hello Pi'), tool('send_message'), answer('Here'), answer('Finished')];
+const usage = [
+    {prompt_tokens: 10, completion_tokens: 2, total_tokens: 12,
+        prompt_tokens_details: {cached_tokens: 6}, completion_tokens_details: {reasoning_tokens: 1}},
+    {prompt_tokens: 4, completion_tokens: 3},
+    {total_tokens: 20},
+    {total_tokens: 10, prompt_tokens: 1, completion_tokens: 2},
+    undefined
+];
+const sent = [];
+const modelFixture = globalThis.fetch = async (url, options) => {
+    assert.equal(url, '/examples/mini-pi/morph');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.redirect, 'error');
+    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + key);
+    assert.ok(!options.body.includes(key));
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, config.model);
+    sent.push(body);
+    const message = replies.shift();
+    return {ok: true, json: async () => ({usage: usage.shift(),
+        choices: [{message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop'}]})};
+};
+await talk(config, room, room.pi, 'Ask Sky twice', signal, meter);
+assert.deepEqual(reports.map(r => r.total), [0, 12, 19, 39, 49, 49]);
+assert.deepEqual(reports.at(-1), {total: 49, input: 14, output: 5, calls: 5, missing: 1});
+assert.deepEqual(sent[0].tools.map(t => t.function.name), ['spawn_agent', 'read_agent', 'list_agents', 'update_agent', 'delete_agent', 'send_message']);
+assert.deepEqual(sent[1].tools.map(t => t.function.name), ['send_message']);
+assert.equal(sent[2].messages.at(-1).content, 'Hello Pi');
+assert.equal(sent[4].messages.at(-1).content, 'Here');
+assert.deepEqual(room.log.map(m => [m.from, m.to]), [
+    ['You','Pi'], ['Pi','Sky'], ['Sky','Pi'], ['Pi','Sky'], ['Sky','Pi'], ['Pi','You']
+]);
+assert.equal(room.log.at(-1).text, 'Finished');
+replies.push(tool('edit'), tool('spawn_agent'));
+usage.push({total_tokens: 3}, {total_tokens: 4});
+await assert.rejects(talk(config, room, room.pi, 'Test invalid tool', signal, meter), /not granted/);
+await assert.rejects(talk(config, room, room.find('sky'), 'Test child tools', signal, meter), /not granted/);
+assert.equal(reports.at(-1).total, 56);
+globalThis.fetch = async () => ({ok: true, json: async () => ({
+    usage: {total_tokens: 5}, choices: [{finish_reason: 'length', message: answer('Incomplete')}]
+})});
+await assert.rejects(talk(config, room, room.pi, 'Test truncation', signal, meter), /complete reply/);
+assert.deepEqual(reports.at(-1), {total: 61, input: 14, output: 5, calls: 8, missing: 1});
+await meter({total_tokens: -1});
+assert.deepEqual(reports.at(-1), {total: 61, input: 14, output: 5, calls: 9, missing: 2});
+await assert.rejects(complete('morph', config.model, '', {}, signal), /API key/);
+assert.equal(room.agents.length, 2);
+assert.doesNotMatch(JSON.stringify([...saved]), /offline-fixture|Ask Sky twice|Hello Pi|Finished/);
+// Run CRUD through the model dispatch, then verify the host and worker both
+// reject a child trying to give itself a permission.
+globalThis.fetch = modelFixture;
+replies.push(tool('list_agents', {}), tool('read_agent', {name:'Sky'}),
+    tool('update_agent', {name:'Sky', new_name:'Sea', instructions:'Answer briefly', capabilities:[]}),
+    tool('delete_agent', {name:'Sea'}), answer('Done'));
+await talk(config, room, room.pi, 'Manage your agents', signal);
+assert.deepEqual(room.agents, [room.pi]);
+assert.deepEqual(JSON.parse(sent.at(-4).messages.at(-1).content), ['Pi','Sky']);
+assert.equal(JSON.parse(sent.at(-3).messages.at(-1).content).name, 'Sky');
+const leader = await room.spawn('Lead', {capabilities: [...room.defaults, 'CreateAgent', 'Delegate']});
+const scout = await room.spawn('Scout', {instructions:'Count stars'}, leader);
+await assert.rejects(room.spawn('Self', {}, scout), /CreateAgent/);
+await assert.rejects(room.spawn('Extra', {capabilities:['UpdateAgent']}, leader), /delegate/);
+await assert.rejects(room.update(leader, {capabilities:room.defaults}), /dependent/);
+await assert.rejects(room.remove(leader), /child/);
+await assert.rejects(room.remove(room.pi), /manage/);
+await assert.rejects(room.update(scout, {capabilities:['Network']}), /Unknown capability/);
+await assert.rejects(exchange({action:'spawn', from:scout.id, to:7, name:'Extra', grants:0n}), /rejected/);
+await room.update(scout, {name:'Scout2',capabilities:[]});
+await assert.rejects(talk(config, room, scout, 'No inference', signal), /Inference/);
+const last = await room.spawn('Last');
+save(room);
+await room.remove(scout);
+await room.remove(leader);
+const replacement = await room.spawn('New');
+assert.equal(replacement.id, leader.id);
+await assert.rejects(room.send(leader, last, 'Stale'), /SendMessage/);
+await room.send(replacement, last, 'Hello');
+const reloaded = createRoom(await exchange(), exchange, () => {});
+await restore(reloaded);
+assert.equal(reloaded.find('Scout2').parent, reloaded.find('Lead'));
+assert.equal(reloaded.find('Scout2').custom, 'Count stars');
+assert.deepEqual(reloaded.find('Scout2').capabilities, []);
+assert.ok(reloaded.log.length);
+const fresh = createRoom(await exchange(), exchange, () => {});
+const restored = [];
+const nextMeter = createMeter(totals => restored.push({...totals}));
+assert.deepEqual(restored, [reports.at(-1)]);
+globalThis.fetch = async () => ({ok: false, status: 401});
+await assert.rejects(talk(config, fresh, fresh.pi, 'Unauthorized', signal, nextMeter), /Check your Morph key/);
+assert.equal(restored.length, 1);
+process.exit(0); // End the worker's live MessagePorts.
+JS
 compile_pair() {
     # The two requests deliberately use identical paths with different definitions.
     post 200 "$1" -H "$json" -H "Origin: $url" -d \
@@ -55,18 +776,56 @@ wait "$first" || failed=1
 wait "$second" || failed=1
 [ "$failed" = 0 ]
 
+# Publish two runs at once and fetch each genuine Wasm module after both builds.
+build_pair() {
+    post_to examples/helloworld/compile 200 "web-$1" -H "$json" -d \
+        '{"files":{"main.z":"main* = () usize { '"$1"' }"},"target":"inspect","opt":1}'
+}
+build_pair 137 & first=$!
+build_pair 241 & second=$!
+wait "$first"
+wait "$second"
+node --input-type=module - "$url" "$work" <<'JS'
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+const [url, work] = process.argv.slice(2);
+const paths = new Set();
+for (const expected of [137, 241]) {
+    const {output} = JSON.parse(readFileSync(work + '/web-' + expected));
+    assert.match(output, /^\/previews\/[a-zA-Z0-9]+$/);
+    paths.add(output);
+    const root = url + output;
+    const js = await (await fetch(root + '/main.js')).text();
+    const wasm = await (await fetch(root + '/main.wasm')).arrayBuffer();
+    const {default: main} = await import('data:text/javascript,' + encodeURIComponent(js));
+    assert.equal(await main({}, {}, wasm), BigInt(expected));
+    const tab = await (await fetch(root + '/inspect/js')).text();
+    const {instantiate} = await import('data:text/javascript,' + encodeURIComponent(tab));
+    assert.equal(instantiate().main(), BigInt(expected));
+}
+assert.equal(paths.size, 2);
+JS
+
 # A guard block can call a namespaced host function before returning its pixel.
 post 200 guard -H "$json" -d \
-    '{"files":{"main.z":"console = { log: (message: Slice<u8>) () }\nffi.bind(console, js.import(\"console\"))\n'\
+    '{"files":{"main.z":"console: { log: (message: Slice<u8>) void } = ffi(js.import(\"console\"))\n'\
 'forest = (x: usize, y: usize) bool { x < y }\npixel* = (x: usize, y: usize, frame: usize) usize {\n'\
 '    forest(x, y) ? { console.log(\"hi\"); 0x18132f }\n    0\n}"},"target":"js","opt":2}'
-grep -Fq "invokeJs(env, 'console', 'log'," "$work/guard"
+grep -Fq "jsHost(env, 'console', 'log')['log'](" "$work/guard"
 grep -Fq "return $((0x18132f))n;" "$work/guard"
 
-post 422 delimiter -H "$json" -d '{"files":{"main.z":"ffi.bind(log, js.import(\"console\", \"log\")\n\n// next declaration\nx = () usize { 1 }"},"target":"js","opt":2}'
-grep -Fq 'main.z:41-41: invalid Zen syntax' "$work/delimiter"
+post 200 result -H "$json" -d \
+    '{"files":{"main.z":"Error = { code: usize }\nflush = () Res<void, Error> { Res.Ok(void) }\nmain* = () usize { flush() ? | .Ok(_) => 42 | .Err(e) => e.code }"},"target":"js","opt":2}'
+grep -Fq '42n' "$work/result"
+post 422 legacy -H "$json" -d '{"files":{"main.z":"main* = () () { () }"},"target":"js","opt":2}'
+grep -Fq 'invalid Zen syntax' "$work/legacy"
+
+post 422 delimiter -H "$json" -d '{"files":{"main.z":"log: (text: Slice<u8>) void = ffi(js.import(\"console\", \"log\")\n\n// next declaration\nx = () usize { 1 }"},"target":"js","opt":2}'
+grep -Fq 'main.z:61-61: invalid Zen syntax' "$work/delimiter"
 post 422 diagnostic -H "$json" -d '{"files":{"main.z":"main* = () usize { missing }"},"target":"js","opt":2}'
 grep -Fq 'main.z:19-26: unknown name' "$work/diagnostic"
+post 422 shared_diagnostic -H "$json" -d '{"files":{"main.z":"main* = () usize { missing }"},"target":"inspect","opt":2}'
+grep -Fq 'main.z:19-26: unknown name' "$work/shared_diagnostic"
 post 400 invalid -H "$json" -d '{'
 post 400 invalid -H "$json" -d '{"files":{"../main.z":"x"},"target":"js","opt":0}'
 post 403 invalid -H "$json" -H 'Host: example.invalid' -d '{}'

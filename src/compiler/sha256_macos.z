@@ -1,11 +1,10 @@
 {HashSize} = @pkg.local.sha256
 {DynVec, GrowFailure, SystemAllocator, dyn_vec, system_allocator} = @pkg.local.mem
 
-aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>>
-ffi.bind(aligned_alloc, c.symbol("stdlib.h", "aligned_alloc"))
+aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "aligned_alloc"))
 
-hash: (bytes: Slice<u8>, out: OwnedPtr<u8>) Res<OwnedPtr<u8>>
-ffi.bind(hash, c.symbol("CommonCrypto/CommonDigest.h", "CC_SHA256"))
+hash: (bytes: Slice<u8>, out: OwnedPtr<u8>) Res<OwnedPtr<u8>> =
+    ffi(c.symbol("CommonCrypto/CommonDigest.h", "CC_SHA256"))
 
 CommonDigest = {
     | alignment: usize = 8

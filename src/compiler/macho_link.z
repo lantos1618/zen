@@ -25,7 +25,7 @@ Format = {
 // A minimal libSystem import surface for Zen and its native host. A missing
 // Zen definition must fail at link time, even if the call is unreachable.
 System = {
-    | names = "_CC_SHA256\0__DefaultRuneLocale\0__NSGetExecutablePath\0___assert_rtn\0___chkstk_darwin\0___error\0___maskrune\0___memcpy_chk\0___stack_chk_fail\0___stack_chk_guard\0___stderrp\0___stdinp\0___stdoutp\0_abort\0_access\0_aligned_alloc\0_bzero\0_calloc\0_clock_gettime_nsec_np\0_close\0_closedir\0_dup\0_environ\0_exit\0_fchmod\0_fclose\0_fdopen\0_feof\0_ferror\0_fflush\0_fileno\0_fopen\0_fprintf\0_fputc\0_fputs\0_free\0_fseek\0_fstat\0_fwrite\0_getdelim\0_getenv\0_getline\0_link\0_lstat\0_malloc\0_memcmp\0_memcpy\0_memmove\0_memset\0_mkdir\0_mkdtemp\0_mkstemp\0_nftw\0_open\0_opendir\0_perror\0_posix_memalign\0_posix_spawn\0_posix_spawn_file_actions_adddup2\0_posix_spawn_file_actions_destroy\0_posix_spawn_file_actions_init\0_posix_spawnp\0_printf\0_pthread_attr_destroy\0_pthread_attr_init\0_pthread_attr_setstacksize\0_pthread_create\0_pthread_join\0_pthread_once\0_putchar\0_puts\0_qsort\0_read\0_readdir\0_realloc\0_realpath$DARWIN_EXTSN\0_remove\0_rename\0_renamex_np\0_rmdir\0_snprintf\0_stat\0_strchr\0_strcmp\0_strcspn\0_strdup\0_strerror\0_strlen\0_strncmp\0_strndup\0_strpbrk\0_strrchr\0_strspn\0_strstr\0_strtoull\0_tmpfile\0_unlink\0_vsnprintf\0_waitpid\0_write\0"
+    | names = "_CC_SHA256\0__DefaultRuneLocale\0__NSGetExecutablePath\0___assert_rtn\0___chkstk_darwin\0___error\0___maskrune\0___memcpy_chk\0___stack_chk_fail\0___stack_chk_guard\0___stderrp\0___stdinp\0___stdoutp\0_abort\0_access\0_aligned_alloc\0_bzero\0_calloc\0_clock_gettime_nsec_np\0_close\0_closedir\0_dup\0_environ\0_exit\0_fchmod\0_fclose\0_fdopen\0_fdopendir\0_feof\0_ferror\0_fflush\0_fileno\0_fopen\0_fprintf\0_fputc\0_fputs\0_fread\0_free\0_fseek\0_fstat\0_ftruncate\0_fwrite\0_getdelim\0_getenv\0_getline\0_link\0_lseek\0_lstat\0_malloc\0_memchr\0_memcmp\0_memcpy\0_memmove\0_memset\0_mkdir\0_mkdtemp\0_mkstemp\0_nftw\0_open\0_openat\0_opendir\0_perror\0_posix_memalign\0_posix_spawn\0_posix_spawn_file_actions_adddup2\0_posix_spawn_file_actions_destroy\0_posix_spawn_file_actions_init\0_posix_spawnp\0_pread\0_printf\0_pthread_attr_destroy\0_pthread_attr_init\0_pthread_attr_setstacksize\0_pthread_create\0_pthread_join\0_pthread_once\0_putchar\0_puts\0_qsort\0_read\0_readdir\0_readlink\0_realloc\0_realpath\0_realpath$DARWIN_EXTSN\0_remove\0_rename\0_renamex_np\0_rmdir\0_sigaction\0_snprintf\0_stat\0_strchr\0_strcmp\0_strcspn\0_strdup\0_strerror\0_strlen\0_strncmp\0_strndup\0_strpbrk\0_strrchr\0_strspn\0_strstr\0_strtoull\0_tmpfile\0_uname\0_unlink\0_unlinkat\0_vsnprintf\0_waitpid\0_write\0"
 }
 
 ImageName = {
@@ -89,7 +89,7 @@ Link = {
     definitions:: Records<Definition>, cursor:: Position, entry:: Field,
     debug_info:: MachBytes, debug_line:: MachBytes,
 
-    release = (self: Link) () {
+    release = (self: Link) void {
         self.debug_info.release();
         self.debug_line.release();
         self.modules.release();
@@ -227,10 +227,9 @@ Link = {
     },
 
     // A host main takes precedence over Zen's entry, in either object order.
-    note_entry = (self: MutPtr<Link>, entry: bool, main: bool, offset: usize) () {
-        (!entry || (!main && self.entry.pos != 0)) ? ()
+    note_entry = (self: MutPtr<Link>, entry: bool, main: bool, offset: usize) void {
+        (!entry || (!main && self.entry.pos != 0)) ? void
         self.entry.replace(Field(pos: offset));
-        ()
     },
 
     add_global = (self: MutPtr<Link>, bytes: Slice<u8>, file: Module, item: usize, name: Span) bool {
@@ -341,7 +340,7 @@ local_target = (parts: Ptr<Records<Part>>, bytes: Slice<u8>, file: Module, at: u
 
 Imports = {
     names:: Records<Span>, targets:: Records<Target>,
-    release = (self: Imports) () { self.names.release(); self.targets.release() },
+    release = (self: Imports) void { self.names.release(); self.targets.release() },
 
     collect = (self: MutPtr<Imports>, link: Ptr<Link>, bytes: Slice<u8>) bool {
         index :: usize = 0;
@@ -378,7 +377,7 @@ Imports = {
 Plan = {
     layout: Image, link: Link, imports: Imports, bytes: Slice<u8>,
 
-    release = (self: Plan) () { self.link.release(); self.imports.release() },
+    release = (self: Plan) void { self.link.release(); self.imports.release() },
 
     target = (self: Ptr<Plan>, file: Module, index: usize, flags: usize) Res<usize> {
         got = flags == Reloc.got_page || flags == Reloc.got_low;

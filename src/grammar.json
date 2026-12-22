@@ -24,10 +24,6 @@
         {
           "type": "SYMBOL",
           "name": "import_declaration"
-        },
-        {
-          "type": "SYMBOL",
-          "name": "ffi_binding"
         }
       ]
     },
@@ -95,25 +91,63 @@
           "type": "CHOICE",
           "members": [
             {
-              "type": "SEQ",
-              "members": [
-                {
-                  "type": "FIELD",
-                  "name": "operator",
-                  "content": {
-                    "type": "STRING",
-                    "value": ":"
+              "type": "PREC",
+              "value": 1,
+              "content": {
+                "type": "SEQ",
+                "members": [
+                  {
+                    "type": "FIELD",
+                    "name": "operator",
+                    "content": {
+                      "type": "STRING",
+                      "value": ":"
+                    }
+                  },
+                  {
+                    "type": "FIELD",
+                    "name": "value",
+                    "content": {
+                      "type": "CHOICE",
+                      "members": [
+                        {
+                          "type": "SYMBOL",
+                          "name": "function_signature"
+                        },
+                        {
+                          "type": "SYMBOL",
+                          "name": "struct_body"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "type": "CHOICE",
+                    "members": [
+                      {
+                        "type": "SEQ",
+                        "members": [
+                          {
+                            "type": "STRING",
+                            "value": "="
+                          },
+                          {
+                            "type": "FIELD",
+                            "name": "initializer",
+                            "content": {
+                              "type": "SYMBOL",
+                              "name": "_expression"
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": "BLANK"
+                      }
+                    ]
                   }
-                },
-                {
-                  "type": "FIELD",
-                  "name": "value",
-                  "content": {
-                    "type": "SYMBOL",
-                    "name": "function_signature"
-                  }
-                }
-              ]
+                ]
+              }
             },
             {
               "type": "SEQ",
@@ -203,7 +237,7 @@
         }
       ]
     },
-    "ffi_binding": {
+    "ffi_expression": {
       "type": "SEQ",
       "members": [
         {
@@ -212,27 +246,7 @@
         },
         {
           "type": "STRING",
-          "value": "."
-        },
-        {
-          "type": "STRING",
-          "value": "bind"
-        },
-        {
-          "type": "STRING",
           "value": "("
-        },
-        {
-          "type": "FIELD",
-          "name": "function",
-          "content": {
-            "type": "SYMBOL",
-            "name": "identifier"
-          }
-        },
-        {
-          "type": "STRING",
-          "value": ","
         },
         {
           "type": "CHOICE",
@@ -276,6 +290,10 @@
               {
                 "type": "SYMBOL",
                 "name": "js_import"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "gpu_intrinsic"
               }
             ]
           }
@@ -318,8 +336,33 @@
           "value": "("
         },
         {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SEQ",
+              "members": [
+                {
+                  "type": "FIELD",
+                  "name": "header",
+                  "content": {
+                    "type": "SYMBOL",
+                    "name": "string_literal"
+                  }
+                },
+                {
+                  "type": "STRING",
+                  "value": ","
+                }
+              ]
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
           "type": "FIELD",
-          "name": "header",
+          "name": "symbol",
           "content": {
             "type": "SYMBOL",
             "name": "string_literal"
@@ -327,7 +370,28 @@
         },
         {
           "type": "STRING",
-          "value": ","
+          "value": ")"
+        }
+      ]
+    },
+    "gpu_intrinsic": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "gpu"
+        },
+        {
+          "type": "STRING",
+          "value": "."
+        },
+        {
+          "type": "STRING",
+          "value": "intrinsic"
+        },
+        {
+          "type": "STRING",
+          "value": "("
         },
         {
           "type": "FIELD",
@@ -2314,6 +2378,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "ffi_expression"
+        },
+        {
+          "type": "SYMBOL",
           "name": "scope_expression"
         },
         {
@@ -2362,6 +2430,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "comptime_expression"
+        },
+        {
+          "type": "SYMBOL",
           "name": "consume_expression"
         },
         {
@@ -2388,17 +2460,8 @@
       ]
     },
     "unit": {
-      "type": "SEQ",
-      "members": [
-        {
-          "type": "STRING",
-          "value": "("
-        },
-        {
-          "type": "STRING",
-          "value": ")"
-        }
-      ]
+      "type": "STRING",
+      "value": "void"
     },
     "scope_expression": {
       "type": "STRING",
@@ -2680,6 +2743,10 @@
         {
           "type": "SYMBOL",
           "name": "parenthesized_expression"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "ffi_expression"
         },
         {
           "type": "SYMBOL",
@@ -3280,6 +3347,27 @@
           {
             "type": "STRING",
             "value": "consume"
+          },
+          {
+            "type": "FIELD",
+            "name": "value",
+            "content": {
+              "type": "SYMBOL",
+              "name": "_expression"
+            }
+          }
+        ]
+      }
+    },
+    "comptime_expression": {
+      "type": "PREC_RIGHT",
+      "value": 1,
+      "content": {
+        "type": "SEQ",
+        "members": [
+          {
+            "type": "STRING",
+            "value": "comptime"
           },
           {
             "type": "FIELD",
@@ -4253,10 +4341,6 @@
       "_expression"
     ],
     [
-      "unit",
-      "parameters"
-    ],
-    [
       "_expression",
       "_callee"
     ],
@@ -4281,5 +4365,12 @@
   "externals": [],
   "inline": [],
   "supertypes": [],
-  "reserved": {}
+  "reserved": {
+    "global": [
+      {
+        "type": "STRING",
+        "value": "void"
+      }
+    ]
+  }
 }

@@ -36,7 +36,8 @@ TypeCode* = {
     | optional_word: usize = 17
     | optional_address: usize = 18
     | optional_usize: usize = 19
-    | first_record: usize = 20
+    | optional_unit: usize = 20
+    | first_record: usize = 21
 }
 
 no_type*: () TypeId

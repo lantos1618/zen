@@ -35,6 +35,11 @@ describe = (name: Slice<u8>, native: Slice<u8>, bits: usize, limit: usize) Scala
 no_type = () TypeId { TypeId(index: 0) }
 
 read_scalar_type = (source: Slice<u8>, span: Span) TypeId {
+    // Scalar names are two to five lowercase letters and digits.
+    width = span.end - span.begin;
+    width < 2 || 5 < width ? no_type()
+    first = source[span.begin];
+    first < Ascii.lower_a || Ascii.lower_z < first ? no_type()
     id ::= TypeCode.byte;
     while(id < TypeCode.slice, {
         span.matches(source, scalar(id).name) ? TypeId(index: id)

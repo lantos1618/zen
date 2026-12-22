@@ -18,23 +18,26 @@ The program prints `Queue for support`. The [manifest](Package.z) declares
 `starter` as a dependency. The [caller](src/cli.z) selects its exports with
 `{ticket, triage_ticket} = @pkg.local.starter`. The build also writes `libstarter.a`
 and its checked public interface `starter.zh` under `targets/starter/`.
-`src/cli.zh` declares the executable's Zen entry point and `src/cli.z` implements it.
+The CLI exports `main*` directly from `src/cli.z` and uses `println` from
+`@pkg.std.stdout`. The package driver links its native provider automatically.
 
 ## Run the same package in Node
 
-From the repository root with a [Mac build](../dev/README.md#run-zen-directly-on-an-apple-silicon-mac), emit the library and CLI into a new directory. The CLI imports the library's functions and gets a host function for writing bytes.
+From the repository root with a [Mac build](../dev/README.md#run-zen-directly-on-an-apple-silicon-mac), emit the library, CLI and standard output modules into a new directory. The web provider calls `console.log`.
 
 ```sh
 out=$(mktemp -d)
 cp zen-starter/src/main.zh "$out/starter.zh"
-./build/mac-arm64/zen --batch --emit=js --interfaces "$out" -- \
-    zen-starter/src/main.z "$out/starter.mjs" zen-starter/src/cli.z "$out/cli.mjs"
+./build/mac-arm64/zen --batch --target-os=web --emit=js --interfaces "$out" -- \
+    zen-starter/src/main.z "$out/starter.mjs" zen-starter/src/cli.z "$out/cli.mjs" \
+    std/stdout.z "$out/stdout.mjs" std/stdout_web.z "$out/stdout_web.mjs"
 node --input-type=module - "$out" <<'JS'
-import { writeSync } from "node:fs"
 const dir = process.argv[2]
 const starter = await import(dir + "/starter.mjs")
 const cli = await import(dir + "/cli.mjs")
-const host = { zen_host_write_slice(fd, bytes) { return writeSync(Number(fd), bytes) === bytes.length } }
-process.exitCode = Number(cli.instantiate(host, starter).main())
+const web = await import(dir + "/stdout_web.mjs")
+const stdout = await import(dir + "/stdout.mjs")
+const output = stdout.instantiate(web.instantiate({ console }))
+process.exitCode = Number(cli.instantiate({ ...starter, ...output }).main())
 JS
 ```

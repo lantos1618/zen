@@ -1,0 +1,181 @@
+{Actor} = @pkg.std.actor
+{Address, Mailbox} = @pkg.std.mailbox
+{FileDescriptor, OwnedDescriptor, vacant_descriptor} = @pkg.std.os
+{Socket, SocketProgress, Shutdown} = @pkg.std.sock
+{SystemAllocator, DynVec, system_allocator, dyn_vec} = @pkg.std.mem
+{Registration, Interest, Event, monotonic_ms} = @pkg.std.events
+{Reactor, Cursor, ActorEvent, reactor} = @pkg.std.reactor
+{HttpLimit} = @pkg.local.http_policy
+{prepare_reply, request_limit} = @pkg.local.site
+
+Policy = { | idle_ms: usize = 6000 | drain_ms: usize = 1 }
+Phase = | Idle | Reading | Writing | Draining
+Progress = { phase: Phase, offset: usize, deadline: usize }
+
+// Each slot keeps its buffers across connections. No slice is retained across
+// an actor turn or a compiler job. Only the descriptor moves between actors.
+Connection = {
+    owner:: OwnedDescriptor,
+    progress:: Progress,
+    input:: DynVec<SystemAllocator>,
+    output:: DynVec<SystemAllocator>,
+
+    idle = (self: MutPtr<Connection>) bool { self.progress.phase ? | .Idle => true | _ => false },
+
+    interest = (self: MutPtr<Connection>) Interest {
+        self.progress.phase ?
+            | .Idle => Interest.Disabled()
+            | .Writing => Interest.Write()
+            | _ => Interest.Read()
+    },
+
+    remaining = (self: MutPtr<Connection>, now: usize) usize {
+        self.idle() ? Policy.idle_ms
+        now < self.progress.deadline ? self.progress.deadline - now
+        0
+    },
+
+    start = (self: MutPtr<Connection>, owner: OwnedDescriptor) bool {
+        self.owner.replace(owner).close();
+        self.advance(Phase.Reading(), 0, Policy.idle_ms)
+    },
+
+    advance = (self: MutPtr<Connection>, phase: Phase, offset: usize, timeout: usize) bool {
+        now = monotonic_ms();
+        now == 0xffffffffffffffff ? false
+        self.progress.replace(Progress(phase: phase, offset: offset, deadline: now + timeout));
+        true
+    },
+
+    // Re-advertise the slot only after the old endpoint has been closed.
+    retire = (self: MutPtr<Connection>, actor: Actor) bool {
+        self.owner.replace(vacant_descriptor()).close();
+        self.progress.replace(idle_progress());
+        self.input.clear();
+        self.output.clear();
+        actor.parent.send_address(actor.inbox.address)
+    },
+
+    release = (self: Connection) void {
+        self.owner.close();
+        self.input.release();
+        self.output.release()
+    },
+
+    readable = (self: MutPtr<Connection>, client: Socket, actor: Actor) bool {
+        next = request_limit(self.input.slice(), actor.argument);
+        client.try_read(self.input, next) ?
+            | .WouldBlock => true
+            | .Bytes(_) => self.received(actor)
+            | .Closed => self.respond(actor, true)
+            | .Failed => self.retire(actor)
+    },
+
+    received = (self: MutPtr<Connection>, actor: Actor) bool {
+        request_limit(self.input.slice(), actor.argument) == 0 ? self.respond(actor, false)
+        self.advance(Phase.Reading(), 0, Policy.idle_ms)
+    },
+
+    respond = (self: MutPtr<Connection>, actor: Actor, eof: bool) bool {
+        output ::= self.output.take_buffer();
+        ok = prepare_reply(self.input.slice(), actor.argument, output, eof);
+        self.output.replace(output).release();
+        !ok ? self.retire(actor)
+        self.advance(Phase.Writing(), 0, Policy.idle_ms)
+    },
+
+    writable = (self: MutPtr<Connection>, client: Socket, actor: Actor) bool {
+        start = self.progress.offset;
+        client.try_write(self.output.slice(), start, self.output.len() - start) ?
+            | .WouldBlock => true
+            | .Bytes(count) => self.sent(client, actor, start + count)
+            | _ => self.retire(actor)
+    },
+
+    sent = (self: MutPtr<Connection>, client: Socket, actor: Actor, offset: usize) bool {
+        offset < self.output.len() ? self.advance(Phase.Writing(), offset, Policy.idle_ms)
+        !client.shutdown(Shutdown.Write()) ? self.retire(actor)
+        self.advance(Phase.Draining(), 0, Policy.drain_ms)
+    },
+
+    // Rejecting a request can leave input in flight. Keep the deadline fixed.
+    drain = (self: MutPtr<Connection>, client: Socket, actor: Actor) bool {
+        self.input.clear();
+        client.try_read(self.input, HttpLimit.header) ?
+            | .Bytes(_) => true
+            | .WouldBlock => true
+            | _ => self.retire(actor)
+    },
+
+    ready = (self: MutPtr<Connection>, actor: Actor) bool {
+        client = Socket(fd: self.owner.view_unchecked());
+        self.progress.phase ?
+            | .Reading => self.readable(client, actor)
+            | .Writing => self.writable(client, actor)
+            | .Draining => self.drain(client, actor)
+            | .Idle => false
+    },
+
+    expire = (self: MutPtr<Connection>, actor: Actor, now: usize) bool {
+        self.remaining(now) != 0 ? true
+        self.progress.phase ?
+            | .Reading => self.respond(actor, true)
+            | _ => self.retire(actor)
+    },
+}
+
+idle_progress = () Progress { Progress(phase: Phase.Idle(), offset: 0, deadline: 0) }
+
+connection = () Connection {
+    mem = system_allocator();
+    Connection(owner: vacant_descriptor(), progress: idle_progress(),
+        input: dyn_vec<SystemAllocator>(mem), output: dyn_vec<SystemAllocator>(mem))
+}
+
+assign = (left: MutPtr<Connection>, right: MutPtr<Connection>, owner: OwnedDescriptor) bool {
+    left.idle() ? left.start(owner)
+    right.idle() ? right.start(owner)
+    owner.close();
+    false
+}
+
+receive = (left: MutPtr<Connection>, right: MutPtr<Connection>, actor: Actor) bool {
+    actor.inbox.receive_descriptor() ? .Some(owner) => assign(left, right, owner)
+    false
+}
+
+turn = (left: MutPtr<Connection>, right: MutPtr<Connection>, actor: Actor, event: ActorEvent) bool {
+    event ?
+        | .Message => receive(left, right, actor)
+        | .Ready(slot) => service(left, right, actor, slot)
+        | .Timeout => true
+        | .Failed => false
+}
+
+service = (left: MutPtr<Connection>, right: MutPtr<Connection>, actor: Actor, slot: usize) bool {
+    slot == 0 ? left.ready(actor)
+    right.ready(actor)
+}
+
+poll = (loop: MutPtr<Reactor<SystemAllocator>>, left: MutPtr<Connection>, right: MutPtr<Connection>, actor: Actor) bool {
+    now = monotonic_ms();
+    (!left.expire(actor, now) || !right.expire(actor, now)) ? false
+    !loop.listen(actor.inbox) || !loop.monitor(left.owner.view_unchecked(), left.interest()) ||
+        !loop.monitor(right.owner.view_unchecked(), right.interest()) ? false
+    start = monotonic_ms();
+    a = left.remaining(start);
+    b = right.remaining(start);
+    timeout = a < b ? | true => a | false => b;
+    turn(left, right, actor, loop.next_event(timeout))
+}
+
+serve_connections* = (actor: Actor) void {
+    left ::= connection();
+    right ::= connection();
+    loop ::= reactor<SystemAllocator>(system_allocator());
+    active = actor.parent.send_address(actor.inbox.address) && actor.parent.send_address(actor.inbox.address);
+    while(active && poll(loop, left, right, actor), {});
+    left.release();
+    right.release();
+    loop.release()
+}

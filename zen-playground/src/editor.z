@@ -1,4 +1,6 @@
 {token, position, location, source_line} = @pkg.local.browser
+{equal_range} = @pkg.std.bytes
+{AsciiTrait, between, parse_decimal} = @pkg.std.ascii
 
 Style = {
     | comment = "comment"
@@ -10,10 +12,7 @@ Style = {
     | operator = "op"
 }
 
-between = (c: u8, first: u8, last: u8) bool { !(c < first || last < c) }
-digit = (c: u8) bool { between(c, '0', '9') }
-upper = (c: u8) bool { between(c, 'A', 'Z') }
-word = (c: u8) bool { digit(c) || upper(c) || between(c, 'a', 'z') || c == '_' }
+word = (c: u8) bool { c.is_ascii_alphanumeric() || c == '_' }
 operator = (c: u8) bool {
     c == '?' || c == '*' || c == '|' || c == '=' || c == '<' || c == '>' ||
     c == '!' || c == '&' || c == '+' || c == '-'
@@ -27,21 +26,12 @@ word_end = (text: Slice<u8>, start: usize) usize {
     i
 }
 
-matches = (text: Slice<u8>, start: usize, end: usize, name: Slice<u8>) bool {
-    end - start != name.len() ? false
-    i :: usize = 0;
-    while(i < name.len(), {
-        text[start + i] != name[i] ? false
-        i = i + 1;
-    });
-    true
-}
-
 digits = (text: Slice<u8>, start: usize, end: usize, hex: bool) bool {
     i ::= start;
     while(i < end, {
         c = text[i];
-        !(digit(c) || (hex && (between(c, 'A', 'F') || between(c, 'a', 'f')))) ? false
+        valid = hex ? | true => c.is_ascii_hex_digit() | false => c.is_ascii_digit();
+        !valid ? false
         i = i + 1;
     });
     start < end
@@ -83,17 +73,20 @@ paint = (style: Slice<u8>, start: usize, end: usize) usize {
 highlight_word = (text: Slice<u8>, start: usize) usize {
     end = word_end(text, start);
     c = text[start];
-    digit(c) && digits(text, start, end, false) ? paint(Style.number, start, end)
+    c.is_ascii_digit() && digits(text, start, end, false) ? paint(Style.number, start, end)
     c == '0' && at(text, start + 1, 'x') && digits(text, start + 2, end, true) ?
         paint(Style.number, start, end)
-    digit(c) ? end
-    upper(c) || matches(text, start, end, "usize") || matches(text, start, end, "bool") ||
+    c.is_ascii_digit() ? end
+    c.is_ascii_upper() || text.equal_range(start, end, "usize") || text.equal_range(start, end, "bool") ||
+        text.equal_range(start, end, "void") ||
         ((c == 'u' || c == 'i' || c == 'f') && digits(text, start + 1, end, false)) ?
         paint(Style.ty, start, end)
-    matches(text, start, end, "while") || matches(text, start, end, "true") || matches(text, start, end, "false") ?
+    text.equal_range(start, end, "while") || text.equal_range(start, end, "true") || text.equal_range(start, end, "false") ||
+        text.equal_range(start, end, "comptime") || text.equal_range(start, end, "ffi") ?
         paint(Style.keyword, start, end)
     next = skip_space(text, end + at(text, end, '*').as_usize());
-    at(text, next, '(') || (at(text, next, '=') && at(text, skip_space(text, next + 1), '(')) ?
+    declaration = at(text, next, '=') || at(text, next, ':');
+    at(text, next, '(') || (declaration && at(text, skip_space(text, next + 1), '(')) ?
         paint(Style.function, start, end)
     end
 }
@@ -144,10 +137,9 @@ unquoted = (text: Slice<u8>, start: usize, end: usize) usize {
     i
 }
 
-highlight* = (text: Slice<u8>) () {
+highlight* = (text: Slice<u8>) void {
     i :: usize = 0;
     while(i < text.len(), { i = scan(text, i); });
-    ()
 }
 
 // Count UTF-16 units on lead bytes. A truncated prefix decodes as one replacement character.
@@ -180,7 +172,7 @@ point = (text: Slice<u8>, end: usize, pos: usize) Point {
 utf16* = (text: Slice<u8>, end: usize) usize { point(text, end, text.len()).units }
 line_at* = (text: Slice<u8>, end: usize) usize { point(text, end, text.len()).line }
 
-cursor* = (text: Slice<u8>, pos: usize) () {
+cursor* = (text: Slice<u8>, pos: usize) void {
     p = point(text, text.len(), pos);
     position(p.line, p.column)
 }
@@ -193,8 +185,8 @@ Source = {
 
 // Diagnostics use UTF-8 offsets. Count display columns independently of
 // the UTF-16 positions used to select the error in the textarea.
-excerpt* = (text: Slice<u8>, offset: usize) () {
-    text.len() < offset ? ()
+excerpt* = (text: Slice<u8>, offset: usize) void {
+    text.len() < offset ? void
     start ::= offset;
     while(start != 0 && text[start - 1] != '\n', { start = start - 1; });
     end ::= start;
@@ -211,24 +203,20 @@ excerpt* = (text: Slice<u8>, offset: usize) () {
 
 read_offset = (text: Slice<u8>, start: usize, delimiter: u8) Offset {
     i ::= start;
-    value :: usize = 0;
-    while(i < text.len() && digit(text[i]), {
-        n = (text[i] - '0').as_usize();
-        (Source.max_offset - n) / 10 < value ? Offset(value: 0, next: 0)
-        value = value * 10 + n;
-        i = i + 1;
-    });
-    i == start || !at(text, i, delimiter) ? Offset(value: 0, next: 0)
-    Offset(value: value, next: i + 1)
+    while(i < text.len() && text[i].is_ascii_digit(), { i = i + 1; });
+    !at(text, i, delimiter) ? Offset(value: 0, next: 0)
+    text.parse_decimal(start, i, Source.max_offset) ?
+        | .Some(n) => Offset(value: n, next: i + 1)
+        | .None => Offset(value: 0, next: 0)
 }
 
 // The compiler reports "file.z:begin-end: details" using byte offsets.
-diagnostic* = (message: Slice<u8>) () {
+diagnostic* = (message: Slice<u8>) void {
     dot = word_end(message, 0);
-    dot == 0 || !at(message, dot, '.') || !at(message, dot + 1, 'z') || !at(message, dot + 2, ':') ? ()
+    dot == 0 || !at(message, dot, '.') || !at(message, dot + 1, 'z') || !at(message, dot + 2, ':') ? void
     start = read_offset(message, dot + 3, '-');
-    start.next == 0 ? ()
+    start.next == 0 ? void
     end = read_offset(message, start.next, ':');
-    end.next == 0 || end.value < start.value ? ()
+    end.next == 0 || end.value < start.value ? void
     location(message, dot + 2, start.value, end.value, end.next)
 }

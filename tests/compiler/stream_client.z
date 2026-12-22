@@ -1,0 +1,95 @@
+{Actor, spawn} = @pkg.std.actor
+{Arena, ArenaAllocator, arena} = @pkg.std.arena
+{Address, Mailbox, mailbox} = @pkg.std.mailbox
+{Allocation, Layout} = @pkg.std.mem
+{FileDescriptor, OwnedDescriptor, StandardDescriptor, standard_descriptor, adopt_descriptor_unchecked} = @pkg.std.os
+{CopyEvent, CopyStep, copy} = @pkg.std.stream
+{Writer, WriterTarget} = @pkg.std.writer
+
+duplicate: (fd: i32) i32 = ffi(c.symbol("unistd.h", "dup"))
+
+copied = (event: CopyEvent) bool { event ? | .Copied(count) => count == 4 | _ => false }
+eof = (event: CopyEvent) bool { event ? | .Eof => true | _ => false }
+
+finish = (mem: MutPtr<ArenaAllocator>, ok: bool, storage: Allocation) bool {
+    mem.free(storage);
+    ok
+}
+
+// A short regular file fits in the first read. Reuse its storage to observe EOF.
+check_eof = (file: FileDescriptor, writer: Writer, mem: MutPtr<ArenaAllocator>, data: CopyStep) bool {
+    ok = copied(data.event);
+    file.copy(writer, data.take_storage()) ?
+        | .Ok(last) => finish(mem, ok && eof(last.event), last.take_storage())
+        | .Err(original) => finish(mem, false, original)
+}
+
+transfer = (file: FileDescriptor, mem: MutPtr<ArenaAllocator>, storage: Allocation) bool {
+    writer = Writer(target: WriterTarget.File(standard_descriptor(StandardDescriptor.Stdout())));
+    file.copy(writer, storage) ?
+        | .Ok(data) => check_eof(file, writer, mem, data)
+        | .Err(original) => finish(mem, false, original)
+}
+
+check_transfer = (file: FileDescriptor, arena_owner: Arena, issuer: ArenaAllocator, storage: Allocation) bool {
+    owner ::= arena_owner;
+    mem ::= issuer;
+    pinned = !owner.reset();
+    copied = transfer(file, mem, storage);
+    ok = pinned && copied && owner.reset();
+    owner.release();
+    ok
+}
+
+run = (file: FileDescriptor, owner: Arena) bool {
+    mem ::= owner.allocator();
+    mem.allocate(Layout(size: 8, align: 1)) ? .Some(storage) => check_transfer(file, owner, mem, storage)
+    owner.release();
+    false
+}
+
+copy_input = (file: FileDescriptor) bool {
+    arena(8) ? .Some(owner) => run(file, owner)
+    false
+}
+
+copy_owned = (file: OwnedDescriptor) bool {
+    copied = copy_input(file.view_unchecked());
+    file.close() && copied
+}
+
+receive_input = (inbox: Mailbox) bool {
+    inbox.receive_descriptor() ? .Some(file) => copy_owned(file)
+    false
+}
+
+actor_main* = (actor: Actor) void {
+    !actor.parent.send_address(actor.inbox.address) ? void
+    done :: i32 = receive_input(actor.inbox) ? | true => 1 | false => 0;
+    actor.parent.send(done);
+}
+
+failed = (input: OwnedDescriptor) bool {
+    input.close();
+    false
+}
+
+handoff = (replies: Mailbox) bool {
+    !spawn(replies.address, 0, 0) ? false
+    worker = replies.receive_address();
+    input = standard_descriptor(StandardDescriptor.Stdin());
+    copy = FileDescriptor(handle: duplicate(input.handle));
+    !copy.valid() ? false
+    worker.send_descriptor(adopt_descriptor_unchecked(copy)) ?
+        | .Ok(_) => replies.receive() == 1
+        | .Err(returned) => failed(returned)
+}
+
+main* = () u8 {
+    replies = mailbox();
+    !replies.valid() ? 1
+    ok = handoff(replies);
+    replies.close();
+    ok ? 0
+    1
+}

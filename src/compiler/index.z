@@ -65,7 +65,7 @@ Index* = {
 
     at* = (self: Ptr<Index>, position: usize) IndexEntry { self.values.at(position) },
     len* = (self: Ptr<Index>) usize { self.values.len() },
-    release* = (self: Index) () { self.values.release() },
+    release* = (self: Index) void { self.values.release() },
 }
 
 view_index* = (bytes: Slice<u8>) IndexView {
@@ -78,6 +78,12 @@ IndexView* = {
     bytes*: Slice<u8>, count*: usize,
 
     at* = (self: Ptr<IndexView>, position: usize) IndexEntry { record_at<IndexEntry>(self.bytes, position) },
+
+    preceding* = (self: Ptr<IndexView>, key: usize, fallback: usize) usize {
+        after = self.lower_bound(key);
+        after == 0 ? fallback
+        self.at(after - 1).value
+    },
 
     lower_bound* = (self: Ptr<IndexView>, key: usize) usize {
         // Keep the search bounds in scalars on the catalog lookup path.

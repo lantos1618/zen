@@ -1,0 +1,6 @@
+write_slice: (fd: usize, bytes: Slice<u8>) bool = ffi(c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+main* = () usize {
+    write_slice(1, "Hello, world!\n") ? 0
+    1
+}

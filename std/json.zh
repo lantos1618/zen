@@ -14,7 +14,7 @@ json_reader*: (data: Slice<u8>, begin: usize, count: usize) Res<JsonReader>
 
 JsonReaderTrait*<T> = {
     next: (self: MutPtr<T>) u8,
-    skip_space: (self: MutPtr<T>) (),
+    skip_space: (self: MutPtr<T>) void,
     take: (self: MutPtr<T>, c: u8) bool,
     escaped_codepoint: (self: MutPtr<T>) Res<usize>,
     done: (self: MutPtr<T>) bool
@@ -23,7 +23,7 @@ JsonReaderTrait*<T> = {
 JsonReader.impl(JsonReaderTrait, {
     // next returns zero at end of input. done skips trailing whitespace.
     next*: (self: MutPtr<JsonReader>) u8,
-    skip_space*: (self: MutPtr<JsonReader>) (),
+    skip_space*: (self: MutPtr<JsonReader>) void,
     // Consume one punctuation byte after optional whitespace.
     take*: (self: MutPtr<JsonReader>, c: u8) bool,
     // Consume the bytes after a backslash, including a UTF-16 pair if present.

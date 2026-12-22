@@ -3,6 +3,8 @@
 read*: (fd: i32, address: usize, length: usize) Res<usize>
 // Write the suffix beginning at start. Advance by the returned count.
 write*: (fd: i32, bytes: Slice<u8>, start: usize) Res<usize>
+// Invalid ranges fail and empty ranges succeed without entering the kernel.
+write_range*: (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize>
 
 // Open a NUL-terminated path read-only and close-on-exec. Negative means failure.
 open*: (path: Slice<u8>) i32

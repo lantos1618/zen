@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+// Only the C++ bootstrap uses this implementation. See zen_host_tools.z.
 #include "zen_host_tools.h"
 
 #include <ctype.h>
@@ -19,14 +20,14 @@ static const char error_flags[] = "invalid pkg-config output for %s\n";
 static const char error_name[] = "invalid system library name: %s\n";
 static const char package_chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+.-";
 
-char *host_tool(const char *key, char *fallback) {
+static char *host_tool(const char *key, char *fallback) {
     char *value = getenv(key);
     return value && *value ? value : fallback;
 }
 
 // Use argument vectors throughout. A temporary stream avoids pipe backpressure
 // and allows concurrent imports to run without fixed filenames.
-FILE *capture_tool(char **args, FILE *input) {
+static FILE *capture_tool(char **args, FILE *input) {
     FILE *output = tmpfile();
     if (!output) { perror("tmpfile"); return NULL; }
     posix_spawn_file_actions_t actions;

@@ -1,4 +1,4 @@
-{environment, launch, monotonic_ns, print_text} = @pkg.local.os
+{environment, launch, monotonic_ns, print_text} = @pkg.local.runner
 {Index, new_index} = @pkg.local.index
 {system_allocator} = @pkg.local.mem
 {save, report} = @pkg.local.samples

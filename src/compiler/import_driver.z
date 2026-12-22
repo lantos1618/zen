@@ -1,0 +1,273 @@
+{BuildOptions, compiler_build} = @pkg.local.build
+{valid_name} = @pkg.local.build_graph
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{c_import_text} = @pkg.local.import_c
+{system_allocator} = @pkg.local.mem
+{prepare_output, open_output, close_output, publish_output, discard_output} = @pkg.local.output_file
+{compile_one} = @pkg.local.file_driver
+{read_source, release_source} = @pkg.local.package_host
+{ProcessArgs, arguments, stream, stream_descriptor, descriptor, temporary_stream, close_stream, rewind_stream,
+ message, matches, prefix, output_file, compilation, source_file, package_file_text, unknown_file} = @pkg.local.package_io
+{Span, Ascii, ascii_letter, ascii_digit} = @pkg.local.syntax
+{write_output} = @pkg.local.zen_host_file
+{raw_address, raw_string, raw_slice, raw_alloc, raw_free, load_word} = @pkg.local.zen_host_memory
+{host_tool, capture_tool, discover_c_packages, release_c_package} = @pkg.local.zen_host_tools
+
+Import = {
+    | usage = "usage: zen import-c <header> <symbol>... -o <module.z> [--pkg=<name>] [-- CFLAGS...]\n"
+    | probe = """
+#if __CHAR_BIT__ != 8 || __SIZEOF_SHORT__ != 2 || __SIZEOF_INT__ != 4 || __SIZEOF_LONG__ != 8 || __SIZEOF_LONG_LONG__ != 8 || __SIZEOF_POINTER__ != 8
+#error zen import-c requires an LP64 target
+#endif
+"""
+    | package = "--pkg="
+    | error = "zen import-c: cannot generate bindings for "
+}
+
+Request = { header: usize, source: usize, library: usize, symbols: usize, count: usize, flags: usize }
+
+valid_header = (name: Slice<u8>) bool {
+    i :: usize = 0;
+    while(i < name.len(), {
+        c = name[i];
+        !(ascii_letter(c) || ascii_digit(c) || c == '_' || c == '.' || c == '/' || c == '-') ? false
+        i = i + 1;
+    });
+    i != 0
+}
+
+append_symbol = (symbols: MutPtr<ProcessArgs>, address: usize, name: Slice<u8>) bool {
+    !valid_name(name, Span(begin: 0, end: name.len())) ? false
+    i :: usize = 0;
+    while(i < symbols.count(), {
+        matches(name, raw_string(load_word(symbols.address(), i))) ? false
+        i = i + 1;
+    });
+    symbols.add(address)
+}
+
+parse_request = (symbols: MutPtr<ProcessArgs>, argc: usize, argv: usize) Res<Request> {
+    argc < 5 || !valid_header(raw_string(load_word(argv, 2))) ? Res.None()
+    source :: usize = 0;
+    library :: usize = 0;
+    flags :: usize = 0;
+    i :: usize = 3;
+    while(i < argc, {
+        address = load_word(argv, i);
+        word = raw_string(address);
+        i = i + 1;
+        separator = matches(word, "--");
+        output = matches(word, "-o") && source == 0 && i < argc;
+        package = prefix(word, Import.package) && library == 0;
+        !(separator || output || package || append_symbol(symbols, address, word)) ? Res.None()
+        flags = separator ? | true => argv + i * 8 | false => flags;
+        source = output ? | true => load_word(argv, i) | false => source;
+        library = package ? | true => address + Import.package.len() | false => library;
+        i = separator ? | true => argc | false => i + output.as_usize();
+    });
+    path = raw_string(source);
+    end = path.len();
+    (symbols.count() == 0 || end < 3 || !Span(begin: end - 2, end: end).matches(path, ".z")) ? Res.None()
+    Res.Some(Request(header: load_word(argv, 2), source: source, library: library,
+        symbols: symbols.address(), count: symbols.count(), flags: flags))
+}
+
+clang_args = (args: MutPtr<ProcessArgs>, req: Request, includes: usize, dump: bool, path: usize) bool {
+    args.add(host_tool(raw_address("CLANG\0"), raw_address("clang\0"))) &&
+        args.list(includes) && args.list(req.flags) && args.add(raw_address("-x\0")) &&
+        args.add(raw_address("c\0")) && args.add(raw_address("-std=c11\0")) &&
+        args.add(raw_address("-fsyntax-only\0")) && args.add(raw_address("-fno-color-diagnostics\0")) &&
+        (!dump || (args.add(raw_address("-Xclang\0")) && args.add(raw_address("-fdump-record-layouts-complete\0")) &&
+                   args.add(raw_address("-Xclang\0")) && args.add(raw_address("-ast-dump\0")))) &&
+        args.add(path) && args.add(0)
+}
+
+clang = (req: Request, includes: usize, input: usize, path: usize) usize {
+    args ::= arguments();
+    result :: usize = clang_args(args, req, includes, input != 0, path) ?
+        | true => capture_tool(args.address(), input) | false => 0;
+    args.release();
+    result
+}
+
+// Only macros need synthetic declarations. Angle brackets keep a manifest's
+// include directories ahead of the caller's working directory.
+inspect = (req: Request, includes: usize) usize {
+    input = temporary_stream();
+    input == 0 ? 0
+    out ::= compiler_text_buffer(system_allocator()).append_choice(req.source != 0, "#include \"", "#include <")
+        .append_text(raw_string(req.header)).append_choice(req.source != 0, "\"", ">").append_text(Import.probe);
+    i :: usize = 0;
+    while(i < req.count, {
+        name = raw_string(load_word(req.symbols, i));
+        out = out.append_text("#ifdef ").append_text(name).append_text("\nextern __typeof__(")
+            .append_text(name).append_text(") __zen_import_").append_text(name).append_text(";\n#endif\n");
+        i = i + 1;
+    });
+    valid = !out.failed;
+    probe = out.into_bytes();
+    ok = valid && write_output(stream_descriptor(input), probe.slice()) && rewind_stream(input);
+    probe.release();
+    ast :: usize = ok ? | true => clang(req, includes, input, raw_address("-\0")) | false => 0;
+    close_stream(input);
+    ast
+}
+
+begins = (text: Slice<u8>, at: usize, end: usize, token: Slice<u8>) bool {
+    !(end < at + token.len()) && Span(begin: at, end: at + token.len()).matches(text, token)
+}
+
+branch = (text: Slice<u8>, at: usize, end: usize) bool {
+    at + 1 < end && (text[at] == '|' || text[at] == 96) && text[at + 1] == '-'
+}
+
+// Keep file-scope declarations and record subtrees, preserving depth without
+// Clang's tree art. Union size and alignment come from the same target dump.
+declarations = (text: Slice<u8>) CompilerTextBuffer {
+    out ::= compiler_text_buffer(system_allocator());
+    record ::= false;
+    layout ::= false;
+    line :: usize = 0;
+    while(line < text.len(), {
+        end ::= line;
+        while(end < text.len() && text[end] != 10, {
+            text[end] == 0 ? out.fail()
+            end = end + 1;
+        });
+        end == text.len() ? out
+        bar ::= line;
+        while(bar < end && text[bar] == ' ', { bar = bar + 1; });
+        bar = bar + (bar < end && text[bar] == '0').as_usize();
+        while(bar < end && text[bar] == ' ', { bar = bar + 1; });
+        union = begins(text, bar, end, "| union ");
+        size = layout && begins(text, bar, end, "| [sizeof=");
+        layout = union || (layout && !size);
+        root = branch(text, line, end);
+        record = root ? | true => begins(text, line + 2, end, "RecordDecl ") | false => record;
+        top = root && (record || begins(text, line + 2, end, "FunctionDecl ") || begins(text, line + 2, end, "TypedefDecl "));
+        child = record && !root && !union && !size;
+        node ::= line + 2;
+        while(child && node < end && !branch(text, node, end), { node = node + 2; });
+        field = child && (begins(text, node + 2, end, "FieldDecl ") || begins(text, node + 2, end, "RecordDecl "));
+        depth ::= line;
+        while(field && depth < node, { out = out.append_text("+"); depth = depth + 2; });
+        at = field ? | true => node | false => line;
+        start = (size || union) ? | true => bar | false => at;
+        out = (union || size || field || top) ?
+            | true => out.append_range(text, start + 2, end - start - 2).append_choice(union, " ", "\n")
+            | false => out;
+        line = end + 1;
+    });
+    out
+}
+
+binding_error = (header: Slice<u8>) bool { message(Import.error); message(header); message("\n") }
+
+emit = (header: Slice<u8>, selected: Slice<u8>, ast: Slice<u8>, public: bool, fd: usize) bool {
+    output = c_import_text(header, selected, ast, public);
+    ok = write_binding(header, output.slice(), fd);
+    output.release();
+    ok
+}
+
+write_binding = (header: Slice<u8>, text: Slice<u8>, fd: usize) bool {
+    text.len() != 0 && text[0] != '!' ? write_output(fd, text)
+    text.len() < 2 ? binding_error(header)
+    message("zen import-c: ");
+    message(raw_slice(raw_address(text) + 1, text.len() - 1));
+    message(" in ");
+    message(header);
+    message(" is missing or has an unsupported C type\n")
+}
+
+generate = (req: Request, ast: usize, source: usize, header: usize) bool {
+    dump ::= source_file(unknown_file());
+    read = read_source(ast, dump.buffer) && dump.buffer.length != 0;
+    types = declarations(package_file_text(dump));
+    release_source(dump);
+    list ::= compiler_text_buffer(system_allocator());
+    i :: usize = 0;
+    while(i < req.count, {
+        list = list.append_text(raw_string(load_word(req.symbols, i))).newline();
+        i = i + 1;
+    });
+    valid = read && !types.failed && !list.failed;
+    names = list.into_bytes();
+    rows = types.into_bytes();
+    name = raw_string(req.header);
+    ok = valid ? | true => emit(name, names.slice(), rows.slice(), false, source) &&
+                           emit(name, names.slice(), rows.slice(), true, header)
+                 | false => binding_error(name);
+    names.release();
+    rows.release();
+    ok
+}
+
+// Rewrite the same interface inode for a library shared by several targets.
+import_c_bindings* = (binding_header: usize, source: usize, header: usize, generated: usize,
+                      symbols: usize, count: usize, includes: usize, build: BuildOptions) bool {
+    req = Request(header: binding_header, source: 0, library: 0, symbols: symbols, count: count, flags: 0);
+    ast = inspect(req, includes);
+    ast == 0 ? false
+    body = stream(source, "w\0");
+    api = stream(header, "w\0");
+    ok = body != 0 && api != 0 && generate(req, ast, stream_descriptor(body), stream_descriptor(api));
+    written = close_stream(body);
+    complete = close_stream(api);
+    close_stream(ast);
+    ok && written && complete && compile_one(compilation(build, source, header, generated)) == 0
+}
+
+// Check the generated pair with Zen and Clang before either file is visible.
+validate = (req: Request, flags: usize, source: usize, header: usize) bool {
+    c ::= output_file(req.source);
+    fd = open_output(c);
+    fd < 0 ? false
+    ok = close_output(c, fd) && compile_one(compilation(compiler_build(), source, header, c.temporary_path)) == 0 &&
+        close_stream(clang(req, flags, 0, c.temporary_path));
+    discard_output(c, false);
+    ok
+}
+
+publish = (req: Request, path: usize, pkg: usize) bool {
+    source ::= output_file(req.source);
+    header ::= output_file(path);
+    names ::= arguments();
+    ready = prepare_output(source, true) && prepare_output(header, true) &&
+        names.add(req.library) && names.add(0) && discover_c_packages(pkg, names.address());
+    names.release();
+    flags = load_word(pkg, 0);
+    ast :: usize = ready ? | true => inspect(req, flags) | false => 0;
+    a :: i32 = ast != 0 ? | true => open_output(source) | false => -1;
+    b :: i32 = ast != 0 ? | true => open_output(header) | false => -1;
+    ok = !(a < 0 || b < 0) && generate(req, ast, descriptor(a), descriptor(b));
+    body = a < 0 || close_output(source, a);
+    api = b < 0 || close_output(header, b);
+    close_stream(ast);
+    done = ok && body && api && validate(req, flags, source.temporary_path, header.temporary_path) &&
+        publish_output(source) && publish_output(header);
+    discard_output(source, !done);
+    discard_output(header, !done);
+    done
+}
+
+run_import = (req: Request) bool {
+    pkg = raw_alloc(16);
+    pkg == 0 ? false
+    out = compiler_text_buffer(system_allocator()).append_text(raw_string(req.source)).append_text("h\0");
+    valid = !out.failed;
+    path = out.into_bytes();
+    ok = valid && publish(req, raw_address(path.slice()), pkg);
+    path.release();
+    release_c_package(pkg);
+    raw_free(pkg);
+    ok
+}
+
+cli_import* = (argc: usize, argv: usize) i32 {
+    symbols ::= arguments();
+    ok = parse_request(symbols, argc, argv) ? | .Some(req) => run_import(req) | .None => message(Import.usage);
+    symbols.release();
+    ok ? 0
+    1
+}

@@ -1,4 +1,4 @@
-{DynVec, GrowFailure, SystemAllocator, dyn_vec} = @pkg.local.mem
+{DynVec, SystemAllocator, dyn_vec} = @pkg.local.mem
 
 // A read-only view of the initialized bytes in a Records<T> buffer.
 Rows*<T> = { bytes*: Slice<u8> }
@@ -9,7 +9,7 @@ row* = <T>(self: Ptr<Rows<T>>, index: usize) T { record_at<T>(self.bytes, index)
 RecordCount* = { value: usize }
 Records*<T> = { storage:: DynVec<SystemAllocator>, count:: RecordCount }
 
-write_record_bytes*: (bytes: DynVec<SystemAllocator>, index: usize, source: Slice<u8>) Res<DynVec<SystemAllocator>, GrowFailure<SystemAllocator>>
+write_record_bytes*: (bytes: MutPtr<DynVec<SystemAllocator>>, index: usize, source: Slice<u8>) bool
 
 records* = <T>(allocator: SystemAllocator) Records<T> {
     Records<T>(storage: dyn_vec(allocator), count: RecordCount(value: 0))
@@ -33,7 +33,7 @@ get* = <T>(self: Ptr<Records<T>>, index: usize) Res<T> {
     Res.None()
 }
 
-release* = <T>(self: Records<T>) () { self.storage.release() }
+release* = <T>(self: Records<T>) void { self.storage.release() }
 
 push_mut* = <T>(self: MutPtr<Records<T>>, element: T) bool {
     self.storage.append(record_bytes<T>(element)) ? .Some(_) => false
@@ -50,22 +50,13 @@ fill_to_mut* = <T>(self: MutPtr<Records<T>>, count: usize, value: T) bool {
 
 set_mut* = <T>(self: MutPtr<Records<T>>, index: usize, element: T) bool {
     !(index < self.count.value) ? false
-    original = self.storage.replace(self.storage.empty_like());
-    write_record_bytes(original, index, record_bytes<T>(element)) ?
-        | .Ok(storage) => restore_write<T>(self, storage, true)
-        | .Err(failure) => restore_write<T>(self, failure.recover(), false)
+    write_record_bytes(self.storage, index, record_bytes<T>(element))
 }
 
-restore_write = <T>(self: MutPtr<Records<T>>, storage: DynVec<SystemAllocator>, success: bool) bool {
-    self.storage.replace(storage).release();
-    success
-}
-
-truncate_mut* = <T>(self: MutPtr<Records<T>>, count: usize) () {
-    !(count < self.count.value) ? ()
+truncate_mut* = <T>(self: MutPtr<Records<T>>, count: usize) void {
+    !(count < self.count.value) ? void
     previous = self.storage.replace(self.storage.empty_like());
     width = previous.len() / self.count.value;
     self.storage.replace(previous.truncate_bytes(count * width)).release();
     self.count.replace(RecordCount(value: count));
-    ()
 }

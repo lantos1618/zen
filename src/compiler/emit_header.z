@@ -1,5 +1,11 @@
+{SystemAllocator} = @pkg.local.mem
+{ImplSource} = @pkg.local.impls
+{Artifact} = @pkg.local.artifact
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{SignatureTable} = @pkg.local.signature_table
+{LoweredBody} = @pkg.local.ir
+{BackendTrait, Dependencies} = @pkg.local.backend
 {CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
-{DiagnosticCode, error_at} = @pkg.local.diagnostic
 {Records, records, at, len, push_mut, release} = @pkg.local.storage
 {ModuleAst} = @pkg.local.ast_module
 {Index, IndexEntry, new_index} = @pkg.local.index
@@ -54,7 +60,7 @@ schedule = (order: MutPtr<Index>, tree: Ptr<ModuleAst>, key: usize) bool {
     record = tree.is_record(body);
     record && !order.add(Section.methods, position) ? false
     !publishes(tree, key) ? !(record || tree.is_variant(body)) || order.add(Section.private_types, position)
-    tree.is_constant_group(body) ? order.add(Section.constants, position)
+    tree.is_constant_value(body) ? order.add(Section.constants, position)
     tree.is_variant(body) ? order.add(Section.variants, position)
     (tree.is_function(body) || tree.is_signature(body)) ? order.add(Section.functions, position)
     !record ? true
@@ -68,18 +74,37 @@ Header = {
     types:: Records<Span>,
     order:: Index,
 
-    release = (self: Header) () { self.types.release(); self.order.release() },
+    release = (self: Header) void { self.types.release(); self.order.release() },
 
-    annotation = (self: MutPtr<Header>, out: CompilerTextBuffer, node: usize) CompilerTextBuffer {
+    track_type = (self: MutPtr<Header>, node: usize) bool {
         tree = self.file.ast;
         end = tree.after(node);
         key ::= node;
         while(key < end, {
             tree.is_identifier(key) && !self.file.bound_parameter(key) &&
-                !self.types.push_mut(tree.span(key)) ? out.fail()
+                !self.types.push_mut(tree.span(key)) ? false
             key = key + 1;
         });
-        out.append_span(self.file.text, tree.span(node))
+        true
+    },
+
+    annotation = (self: MutPtr<Header>, out: CompilerTextBuffer, node: usize) CompilerTextBuffer {
+        !self.track_type(node) ? out.fail()
+        out.append_span(self.file.text, self.file.ast.span(node))
+    },
+
+    // Preserve the binding as authored, tracking just property, parameter and
+    // result types for imports and private-interface diagnostics.
+    foreign = (self: MutPtr<Header>, out: CompilerTextBuffer, key: usize, body: usize) CompilerTextBuffer {
+        tree = self.file.ast;
+        row ::= body;
+        end = tree.after(body);
+        while(row < end, {
+            annotation = tree.is_type_reference(row) && !tree.is_signature(row);
+            annotation && !self.track_type(row) ? out.fail()
+            row = annotation ? | true => tree.after(row) | false => row + 1;
+        });
+        out.append_span(self.file.text, tree.span(key)).append_text(HeaderText.blank_line)
     },
 
     reference = (self: Ptr<Header>, name: Span) Span {
@@ -282,6 +307,7 @@ Header = {
         body = tree.value(key);
         item.key == Section.methods ? self.methods(out, key, body)
         item.key == Section.constants ? self.constants(out, key)
+        tree.is_record(body) && tree.initializer(key) != tree.len() ? self.foreign(out, key, body)
         declared = tree.name(key);
         prefix = out.append_span(self.file.text, tree.span(tree.name(declared))).append_text(HeaderText.exported);
         item.key == Section.functions ? self.signature(prefix.colon_space(), body).newline()
@@ -311,7 +337,7 @@ Header = {
     },
 }
 
-emit_header = (mem: SystemAllocator, local: ImplSource, authored: ImplSource) Res<Artifact, CompileError> {
+emit_header* = (mem: SystemAllocator, local: ImplSource, authored: ImplSource) Res<Artifact, CompileError> {
     authored.ast.len() != 0 ? compiler_text_buffer(mem).append_text(authored.text).finish()
     header ::= Header(file: local, types: records<Span>(mem), order: new_index(mem));
     out = header.declarations(compiler_text_buffer(mem));
@@ -328,3 +354,19 @@ reject_header = (header: Header, out: CompilerTextBuffer, error: CompileError) R
     out.release();
     Res.Err(error)
 }
+
+// Headers validate the same reachable definitions as a regular emission.
+// Only the declarations are written, once all bodies have passed.
+CheckedHeader* = { mem*: SystemAllocator }
+CheckedHeader.impl(BackendTrait, {
+    include_callees* = (self: Ptr<CheckedHeader>) bool { true },
+    supports* = (self: Ptr<CheckedHeader>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+    emit* = (self: MutPtr<CheckedHeader>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        Res.None()
+    },
+    finish* = (self: CheckedHeader, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        sources = table.sources();
+        emit_header(self.mem, sources.local, sources.header)
+    },
+    release* = (self: CheckedHeader) void {}
+})

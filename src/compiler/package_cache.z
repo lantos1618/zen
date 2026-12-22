@@ -1,0 +1,132 @@
+{link, unlink} = @pkg.local.posix
+{compiler_path} = @pkg.local.zen_host_std
+{host_tool} = @pkg.local.zen_host_tools
+{Optimization, TargetOs} = @pkg.local.build
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{system_allocator} = @pkg.local.mem
+{build_hash} = @pkg.local.native_driver
+{native_stat, ObjectCache} = @pkg.local.native_host
+{prepare_output} = @pkg.local.output_file
+{CompileOutput} = @pkg.local.outputs
+{emit_loaded} = @pkg.local.file_driver
+{CompilerOptions, ModuleInput} = @pkg.local.package_host
+{output_file, path_start, finish_path, package_file_text, package_file_rows} = @pkg.local.package_io
+{load_word, store_word, raw_address, raw_string, raw_free} = @pkg.local.zen_host_memory
+
+// The first seven words belong to the driver's parse cache.
+Cache* = {
+    | directory: usize = 7
+    | owner: usize = 8
+    | compiler: usize = 9
+    | built: usize = 10
+    | reused: usize = 11
+    | words: usize = 12
+    | basis: usize = 14695981039346656037
+}
+
+Stamp = { device: usize, inode: usize, size: usize, seconds: usize, nseconds: usize }
+
+no_cache* = () ObjectCache { ObjectCache(directory: 0, owner: 0, compiler: 0) }
+
+// The fresh workspace establishes ownership. Never use a symlink or a
+// directory writable by another user as a source of executable code.
+compiler_cache* = (base: usize, workspace: usize) ObjectCache {
+    cache = host_tool(raw_address("ZEN_BUILD_CACHE\0"), base);
+    own = native_stat(-1, workspace);
+    info = native_stat(-2, cache);
+    (!own.ok || !info.directory || info.owner != own.owner || info.writable) ? no_cache()
+    path = compiler_path();
+    path == 0 ? no_cache()
+    compiler = native_stat(-1, path);
+    !compiler.ok ? no_cache()
+    stamp = Stamp(device: compiler.device, inode: compiler.inode, size: compiler.size,
+                  seconds: compiler.changed_seconds, nseconds: compiler.changed_nseconds);
+    ObjectCache(directory: cache, owner: own.owner.as_usize(),
+        compiler: build_hash(Cache.basis, record_bytes<Stamp>(stamp)))
+}
+
+Hex = { | digits = "0123456789abcdef" }
+
+cached_path* = (dir: usize, prefix: Slice<u8>, key: usize) usize {
+    out ::= path_start(dir).append_text(prefix);
+    divisor :: usize = 0x1000000000000000;
+    while(divisor != 0, {
+        out = out.append_range(Hex.digits, (key / divisor) & 15, 1);
+        divisor = divisor / 16;
+    });
+    finish_path(out)
+}
+
+Length = { value: usize }
+Flags = { output: CompileOutput, os: TargetOs, level: Optimization, debug: u32, own_header: u32 }
+
+part = (key: usize, bytes: Slice<u8>) usize {
+    length = Length(value: bytes.len());
+    build_hash(build_hash(key, record_bytes<Length>(length)), bytes)
+}
+
+// Length-prefix each input. The catalog snapshot keeps transitive interface
+// boundaries distinct even for identical concatenated source text.
+module_key = (key: usize, name: usize, options: CompilerOptions, input: Ptr<ModuleInput>) usize {
+    debug: u32 = options.build.debug ? | true => 1 | false => 0;
+    own: u32 = options.header.address == 0 ? | true => 0 | false => 1;
+    flags = Flags(output: options.output, os: options.build.target_os, level: options.build.optimization,
+                  debug: debug, own_header: own);
+    start = build_hash(key, record_bytes<Flags>(flags));
+    base = part(part(start, raw_string(name)), options.preamble);
+    module = part(part(base, package_file_text(input.source)), package_file_text(input.header));
+    part(part(module, package_file_text(input.catalog)), package_file_rows(input.catalog))
+}
+
+restore = (cached: usize, path: usize, owner: usize) bool {
+    info = native_stat(-2, cached);
+    info.ok && info.regular && !info.writable && info.owner.as_usize() == owner && link(cached, path) == 0
+}
+
+emit_outputs = (options: CompilerOptions, input: Ptr<ModuleInput>, header: usize) bool {
+    !emit_loaded(options, input) ? false
+    header == 0 ? true
+    output ::= output_file(header);
+    !prepare_output(output, true) ? false
+    api = CompilerOptions(output: options.output, build: options.build, extract_header: true,
+        web_executable: options.web_executable, bindings: options.bindings, inspect: options.inspect,
+        package: options.package, preamble: options.preamble, destination: output, input: options.input,
+        header: options.header, directory: options.directory, source_root: options.source_root, cache: options.cache);
+    emit_loaded(api, input)
+}
+
+increment = (host: usize, slot: usize) void { store_word(host, slot, load_word(host, slot) + 1) }
+
+emit_cached = (host: usize, options: CompilerOptions, input: Ptr<ModuleInput>, header: usize,
+               code: usize, api: usize) bool {
+    output = options.destination.path;
+    owner = load_word(host, Cache.owner);
+    cache = code != 0 && (header == 0 || api != 0);
+    restored = cache && restore(code, output, owner);
+    restored && (header == 0 || restore(api, header, owner)) ? { increment(host, Cache.reused); true }
+    // Remove a partial hit before rebuilding. Never overwrite a cache inode.
+    restored && unlink(output) != 0 ? false
+    increment(host, Cache.built);
+    !emit_outputs(options, input, header) ? false
+    !cache ? true
+    // Publish only complete workspace files. A concurrent winner or a cache
+    // on a different filesystem need not affect this build.
+    header != 0 ? { link(header, api); link(output, code); true }
+    link(output, code);
+    true
+}
+
+emit_package_outputs* = (host: usize, name: usize, options: CompilerOptions, input: Ptr<ModuleInput>, header: usize) bool {
+    host == 0 ? emit_outputs(options, input, header)
+    dir = load_word(host, Cache.directory);
+    dir == 0 ? { increment(host, Cache.built); emit_outputs(options, input, header) }
+    key = module_key(load_word(host, Cache.compiler), name, options, input);
+    code = cached_path(dir, ".build-", key);
+    api: usize = code != 0 && header != 0 ?
+        | true => finish_path(compiler_text_buffer(system_allocator()).append_text(raw_string(code)).append_text(".zh"))
+        | false => 0;
+    ok = emit_cached(host, options, input, header, code, api);
+    raw_free(code);
+    raw_free(api);
+    ok
+}

@@ -13,8 +13,6 @@ struct c_package {
 // Each successful query returns two NULL-terminated argument vectors.
 bool discover_c_packages(struct c_package *out, char **names);
 void release_c_package(struct c_package *pkg);
-char *host_tool(const char *key, char *fallback);
-FILE *capture_tool(char **args, FILE *input);
 
 #ifdef __cplusplus
 }

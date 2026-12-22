@@ -59,7 +59,13 @@ size_t sock_bound_port(int32_t fd) {
     return 0;
 }
 
-int32_t sock_accept(int32_t fd) {
+static bool would_block(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
+struct zen_record_SocketAccept { int32_t field_handle; bool field_retry; };
+
+struct zen_record_SocketAccept zen_sock_accept(int32_t fd) {
     int client;
     do {
 #ifdef __APPLE__
@@ -68,7 +74,7 @@ int32_t sock_accept(int32_t fd) {
         client = accept4(fd, NULL, NULL, creation_flags);
 #endif
     } while (client < 0 && (errno == EINTR || errno == ECONNABORTED));
-    return client;
+    return (struct zen_record_SocketAccept){ client, client < 0 && would_block() };
 }
 
 bool sock_timeout(int32_t fd, int32_t seconds) {
@@ -82,20 +88,34 @@ bool sock_readable(int32_t fd, int32_t timeout_ms) {
     return poll(&interest, 1, timeout_ms) > 0 && (interest.revents & POLLIN);
 }
 
-size_t sock_send_range(int32_t fd, const uint8_t *bytes, size_t size, size_t start, size_t length) {
-    if (!bytes || start > size || length > size - start) return 0;
-    ssize_t sent;
-    do {
-        sent = send(fd, bytes + start, length, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
-    return sent > 0 ? (size_t)sent : 0;
+struct zen_slice_u8 { const uint8_t *bytes; size_t len; };
+struct zen_record_SocketAttempt { size_t field_count; bool field_blocked, field_failed; };
+
+static struct zen_record_SocketAttempt progress(ssize_t count) {
+    if (count >= 0) return (struct zen_record_SocketAttempt){ .field_count = (size_t)count };
+    if (would_block()) return (struct zen_record_SocketAttempt){ .field_blocked = true };
+    return (struct zen_record_SocketAttempt){ .field_failed = true };
 }
 
-// A caller's allocator may read another socket while appending this chunk.
-// Only nested reads need additional storage, returned in reverse call order.
-struct zen_slice_u8 { const uint8_t *bytes; size_t len; };
-struct receive_buffer { struct receive_buffer *previous; uint8_t bytes[8192]; };
+struct zen_record_SocketAttempt zen_sock_send(int32_t fd, struct zen_slice_u8 text, size_t start,
+                                              size_t length, bool wait) {
+    if (start > text.len || length > text.len - start || (length && !text.bytes))
+        return (struct zen_record_SocketAttempt){ .field_failed = true };
+    if (!length) return progress(0);
+    const int flags = MSG_NOSIGNAL | (wait ? 0 : MSG_DONTWAIT);
+    ssize_t sent;
+    do sent = send(fd, text.bytes + start, length, flags); while (sent < 0 && errno == EINTR);
+    return progress(sent);
+}
+
+// Nested reads during allocator callbacks keep the outer bytes live.
+struct receive_buffer { struct receive_buffer *previous; size_t count; uint8_t bytes[8192]; };
 static _Thread_local struct receive_buffer first, *active;
+
+struct zen_slice_u8 zen_sock_received(void) {
+    if (!active) return (struct zen_slice_u8){0};
+    return (struct zen_slice_u8){active->bytes, active->count};
+}
 
 void sock_release_receive(void) {
     if (!active) return;
@@ -104,17 +124,17 @@ void sock_release_receive(void) {
     if (done != &first) free(done);
 }
 
-struct zen_slice_u8 zen_sock_receive(int32_t fd, size_t limit, bool wait) {
+struct zen_record_SocketAttempt zen_sock_receive(int32_t fd, size_t limit, bool wait) {
     struct receive_buffer *chunk = active ? malloc(sizeof *chunk) : &first;
-    if (!chunk) return (struct zen_slice_u8){0};
-    chunk->previous = active;
-    active = chunk;
+    if (!chunk) return (struct zen_record_SocketAttempt){ .field_failed = true };
     if (limit > sizeof chunk->bytes) limit = sizeof chunk->bytes;
     ssize_t n;
-    do {
-        n = recv(fd, chunk->bytes, limit, wait ? 0 : MSG_DONTWAIT);
-    } while (n < 0 && errno == EINTR);
-    if (n > 0) return (struct zen_slice_u8){chunk->bytes, (size_t)n};
-    sock_release_receive();
-    return (struct zen_slice_u8){0};
+    do n = recv(fd, chunk->bytes, limit, wait ? 0 : MSG_DONTWAIT); while (n < 0 && errno == EINTR);
+    const struct zen_record_SocketAttempt result = progress(n);
+    if (n > 0) {
+        chunk->count = (size_t)n;
+        chunk->previous = active;
+        active = chunk;
+    } else if (chunk != &first) free(chunk);
+    return result;
 }

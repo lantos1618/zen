@@ -1,0 +1,28 @@
+{Artifact, Build, Os} = @pkg.std.build
+
+// The bootstrap and the self-build share the same ordered module set.
+// Only the generated registry paths are virtual. The batch keeps them in memory.
+build* = (b: Build) Artifact {
+    compiler = b.batch("zen", ".", "./src/compiler/modules", "./src/compiler")
+        .registry("./src/registry/imports.z", "./src/compiler/outputs.zh", "./src/compiler/registry.z");
+
+    b.target.os ?
+        | .MacOS => macos(host(compiler))
+        | _ => host(compiler)
+}
+
+macos = (compiler: Artifact) Artifact {
+    compiler.source("./src/compiler/sha256_macos.z")
+        .include_dir("./build/mac-arm64/tree-sitter-0.27.2/lib/include")
+        .object("./build/mac-arm64/tree-sitter.o")
+}
+
+host = (compiler: Artifact) Artifact {
+    compiler.include_dir("./src/host")
+        .native("./src/compiler/driver.c")
+        .native("./src/compiler/batch_driver.c")
+        .native("./src/compiler/native_driver.c")
+        .native("./src/host/zen_host_parse.c")
+        .native("./src/host/tree_sitter_error.c")
+        .native("./src/parser.c")
+}

@@ -1,0 +1,37 @@
+poll_key: (fd: i32, writing: bool) usize = ffi(c.symbol("events.h", "events_key"))
+poll_once: (interests: Slice<u8>, timeout_ms: usize, first: usize) usize = ffi(c.symbol("events.h", "events_poll"))
+clock_ms: () usize = ffi(c.symbol("events.h", "events_clock_ms"))
+set_nonblocking: (fd: i32) bool = ffi(c.symbol("events.h", "events_nonblocking"))
+
+// Native poll reports a one-based slot or one of these status words.
+Poll = {
+    | timeout: usize = 0
+    | failed: usize = 0xffffffffffffffff
+    | interrupted: usize = 0xfffffffffffffffe
+}
+
+registration = (fd: FileDescriptor, mode: Interest) Registration {
+    mode ?
+        | .Read => Registration(key: poll_key(fd.handle, false))
+        | .Write => Registration(key: poll_key(fd.handle, true))
+        | .Disabled => Registration(key: 0)
+}
+
+nonblocking = (fd: FileDescriptor) bool { set_nonblocking(fd.handle) }
+monotonic_ms = () usize { clock_ms() }
+
+wait = (interests: Slice<u8>, timeout_ms: usize, first: usize) Event {
+    start = monotonic_ms();
+    start == Poll.failed ? Event.Failed()
+    result ::= poll_once(interests, timeout_ms, first);
+    while(result == Poll.interrupted, {
+        now = monotonic_ms();
+        (now == Poll.failed || now < start) ? Event.Failed()
+        elapsed = now - start;
+        !(elapsed < timeout_ms) ? Event.Timeout()
+        result = poll_once(interests, timeout_ms - elapsed, first);
+    });
+    result == Poll.failed ? Event.Failed()
+    result == Poll.timeout ? Event.Timeout()
+    Event.Ready(result - 1)
+}

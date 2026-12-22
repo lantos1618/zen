@@ -1,6 +1,10 @@
 // Built for both the native server and the web editor.
-Project* = { | main = "main.z" | max_files: usize = 8 | max_stem: usize = 64 }
-same*: (data: Slice<u8>, text: Slice<u8>) bool
-lower*: (c: u8) u8
+Project* = {
+    | main = "main.z"
+    | build = "build.z"
+    | index = "index.z"
+    | max_files: usize = 8
+    | max_stem: usize = 64
+}
 // A list of validated names concatenated in order. The .z suffix ends each name.
 available*: (names: Slice<u8>, name: Slice<u8>) bool

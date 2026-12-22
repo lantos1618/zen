@@ -1,8 +1,7 @@
 {target, Module} = @pkg.builtin
 {platform_digest} = crypto_provider()
 
-free: (hash: OwnedPtr<u8>) ()
-ffi.bind(free, c.symbol("stdlib.h", "free"))
+free: (hash: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
 
 crypto_provider = () Module {
     target.os ?
@@ -13,9 +12,8 @@ crypto_provider = () Module {
 
 Digest = {
     address: Res<OwnedPtr<u8>>,
-    release = (self: Digest) () {
+    release = (self: Digest) void {
         self.address ? .Some(address) => free(address)
-        ()
     },
     bytes = (self: Ptr<Digest>) Slice<u8> { self.address.slice_unchecked(HashSize.sha256) },
 }

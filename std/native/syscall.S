@@ -2,7 +2,7 @@
 #include <asm/unistd.h>
 
 // Use the selected target's kernel numbers. Slice arguments arrive as
-// (address, length). Zen checked the write offset and the path terminator.
+// (address, length). Zen checked the write range and the path terminator.
 .text
 .macro entry name, number
     .globl zen_linux_\name
@@ -11,7 +11,7 @@ zen_linux_\name:
 #if defined(__aarch64__)
     .ifc \name, write
         add x1, x1, x3
-        sub x2, x2, x3
+        mov x2, x4
     .endif
     .ifc \name, openat
         mov x2, x3
@@ -22,7 +22,7 @@ zen_linux_\name:
 #elif defined(__x86_64__)
     .ifc \name, write
         addq %rcx, %rsi
-        subq %rcx, %rdx
+        movq %r8, %rdx
     .endif
     .ifc \name, openat
         movl %ecx, %edx

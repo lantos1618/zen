@@ -1,1 +1,5 @@
-chart = StaticLibrary(source: "vendor/bar.z")
+{Packages, local} = @pkg.std.dependency
+
+packages* = () Packages {
+    [local("chart", "vendor/bar.z")]
+}

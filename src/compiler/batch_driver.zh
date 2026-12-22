@@ -1,0 +1,7 @@
+{CompilerOptions} = @pkg.local.package_host
+{BatchImage} = @pkg.local.batch_host
+
+// Batch work borrows argv and the output transaction until all workers join.
+run_batch*: (options: CompilerOptions, paths: usize, count: usize, workers: usize, registry: usize,
+             image: MutPtr<BatchImage>, paired: bool) i32
+batch_worker*: (queue: usize, batch: usize, emit: bool) void

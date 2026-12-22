@@ -1,9 +1,11 @@
-sdl = NativeLibrary(
-    root: "../SDL2",
-    include_dirs: ["include"],
-    library_dirs: ["lib"],
-    libraries: ["SDL2"],
-    headers: ["SDL.h"]
-)
+{Build, Artifact} = @pkg.std.build
 
-game = Executable(source: "src/main.z", dependencies: [sdl])
+build* = (b: Build) Artifact {
+    sdl = b.native_library("sdl", "../SDL2")
+        .include_dir("include")
+        .library_dir("lib")
+        .link("SDL2")
+        .header("SDL.h");
+
+    b.executable("game", "src/main.z").depends_on(sdl)
+}

@@ -1,0 +1,7 @@
+{BodyData, ComptimeRequest} = @pkg.local.sema_checked_body
+{SignatureTable} = @pkg.local.signature_table
+{EmitScope} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+
+evaluate_comptime*: (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, index: usize,
+                     request: ComptimeRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError>

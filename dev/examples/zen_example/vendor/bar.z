@@ -1,5 +1,4 @@
-put: (byte: u8) usize
-ffi.bind(put, c.symbol("stdio.h", "putchar"))
+put: (byte: u8) usize = ffi(c.symbol("stdio.h", "putchar"))
 
 write_byte = (byte: u8) bool { put(byte) == byte.as_usize() }
 

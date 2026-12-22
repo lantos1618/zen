@@ -1,0 +1,67 @@
+{Allocation, Layout, SystemAllocator, system_allocator} = @pkg.std.mem
+{WriterTrait, WriteError, write_all, write_range_all} = @pkg.std.io
+{FileDescriptor, StandardDescriptor, standard_descriptor} = @pkg.std.os
+{Socket} = @pkg.std.sock
+{Writer, WriterTarget} = @pkg.std.writer
+{CopyStep, CopyEvent, copy} = @pkg.std.stream
+
+// A custom writer accepts one byte per attempt, then stops at a known offset.
+Prefix* = { stop: usize, report: usize }
+Prefix.impl(WriterTrait, {
+    write_some* = (self: Prefix, text: Slice<u8>, start: usize, length: usize) Res<usize> {
+        start < self.stop ? Res.Some(1)
+        Res.Some(self.report)
+    }
+})
+
+accepted = (result: Res<void, WriteError>, expected: usize) bool {
+    result ? | .Ok(_) => false | .Err(error) => error.accepted == expected
+}
+
+check_writer* = () bool {
+    short = Prefix(stop: 3, report: 0);
+    excessive = Prefix(stop: 1, report: 8);
+    !accepted(short.write_range_all("abcdef", 1, 4), 2) ? false
+    !accepted(write_all<Prefix>(excessive, "abc"), 1) ? false
+    !accepted(short.write_range_all("abc", 4, 0), 0) ? false
+    !accepted(short.write_range_all("abc", 1, 0xffffffffffffffff), 0) ? false
+    short.write_all("") ? | .Ok(_) => true | .Err(_) => false
+}
+
+finish = (storage: Allocation, ok: bool) bool {
+    allocator ::= system_allocator();
+    allocator.free(storage);
+    ok
+}
+
+short_write = (event: CopyEvent) bool { event ? | .WriteFailed(n) => n == 1 | _ => false }
+complete = (event: CopyEvent) bool { event ? | .Copied(n) => n == 3 | _ => false }
+
+retry = (step: CopyStep, socket: Socket) bool {
+    failed = short_write(step.event);
+    next = step.resume(Writer(target: WriterTarget.Network(socket)));
+    copied = complete(next.event);
+    finish(next.take_storage(), failed && copied)
+}
+
+transfer = (socket: Socket, storage: Allocation) bool {
+    out = standard_descriptor(StandardDescriptor.Stdout());
+    socket.copy(Writer(target: WriterTarget.File(out)), storage) ?
+        | .Ok(step) => retry(step, socket)
+        | .Err(original) => finish(original, false)
+}
+
+// A failed read must return the same allocation for the next attempt.
+recover = (socket: Socket, storage: Allocation) bool {
+    invalid = FileDescriptor(handle: -1);
+    invalid.copy(Writer(target: WriterTarget.Network(socket)), storage) ?
+        | .Ok(step) => finish(step.take_storage(), false)
+        | .Err(original) => transfer(socket, original)
+}
+
+check_stream* = (handle: i32) bool {
+    owner ::= system_allocator();
+    owner.allocate(Layout(size: 8, align: 1)) ? .Some(storage) =>
+        recover(Socket(fd: FileDescriptor(handle: handle)), storage)
+    false
+}

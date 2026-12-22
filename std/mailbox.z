@@ -1,16 +1,21 @@
-{close_fd} = @pkg.std.os
+{adopt_descriptor_unchecked} = @pkg.std.os
 
-open_pipe: () u64
-pipe_reader: (pair: u64) i32
-pipe_writer: (pair: u64) i32
-send_word: (writer: i32, value: i32) bool
-read_word: (reader: i32) i32
+// A single pipe write carries the kind and value atomically.
+WireKind = {
+    | failure: usize = 0xffffffff
+    | word: usize = 0
+    | address: usize = 1
+    | descriptor: usize = 2
+}
 
-ffi.bind(open_pipe, c.symbol("mailbox.h", "mailbox_open"))
-ffi.bind(pipe_reader, c.symbol("mailbox.h", "mailbox_reader"))
-ffi.bind(pipe_writer, c.symbol("mailbox.h", "mailbox_writer"))
-ffi.bind(send_word, c.symbol("mailbox.h", "mailbox_send"))
-ffi.bind(read_word, c.symbol("mailbox.h", "mailbox_read"))
+open_pipe: () u64 = ffi(c.symbol("mailbox.h", "mailbox_open"))
+pipe_reader: (pair: u64) i32 = ffi(c.symbol("mailbox.h", "mailbox_reader"))
+pipe_writer: (pair: u64) i32 = ffi(c.symbol("mailbox.h", "mailbox_writer"))
+send_message: (writer: i32, tag: usize, value: i32) bool = ffi(c.symbol("mailbox.h", "mailbox_send"))
+read_message: (reader: i32) u64 = ffi(c.symbol("mailbox.h", "mailbox_read"))
+message_kind: (message: u64) usize = ffi(c.symbol("mailbox.h", "mailbox_kind"))
+message_value: (message: u64) i32 = ffi(c.symbol("mailbox.h", "mailbox_value"))
+start_drain: (reader: i32) bool = ffi(c.symbol("mailbox.h", "mailbox_start_drain"))
 
 mailbox = () Mailbox {
     pair = open_pipe();
@@ -18,21 +23,61 @@ mailbox = () Mailbox {
 }
 
 Address.impl(MessageSenderTrait, {
-    valid = (self: Address) bool { !(self.id < 0) },
+    valid = (self: Address) bool { FileDescriptor(handle: self.id).valid() },
     send = (self: Address, value: i32) bool {
-        self.valid() && !(value < 0) && send_word(self.id, value)
+        self.valid() && !(value < 0) && send_message(self.id, WireKind.word, value)
     },
-    send_address = (self: Address, address: Address) bool { self.send(address.id) }
+    send_descriptor = (self: Address, descriptor: OwnedDescriptor) Res<void, OwnedDescriptor> {
+        fd = descriptor.view_unchecked();
+        (!self.valid() || !fd.valid() ||
+            !send_message(self.id, WireKind.descriptor, fd.handle)) ? Res.Err(descriptor)
+        descriptor.detach_unchecked();
+        Res.Ok(void)
+    },
+    send_address = (self: Address, address: Address) bool {
+        self.valid() && address.valid() && send_message(self.id, WireKind.address, address.id)
+    }
 })
 
+// A mismatched receive still consumes the message. Reclaim a descriptor
+// that the receiver did not take ownership of.
+other = (message: u64, wanted: usize) i32 {
+    message_kind(message) == wanted ? message_value(message)
+    message_kind(message) == WireKind.descriptor ? close_unclaimed(message_value(message))
+    -1
+}
+
+close_unclaimed = (handle: i32) i32 {
+    FileDescriptor(handle: handle).close();
+    -1
+}
+drain = (reader: i32) void {
+    !start_drain(reader) ? void
+    message ::= read_message(reader);
+    while(message_kind(message) != WireKind.failure, {
+        other(message, WireKind.failure);
+        message = read_message(reader);
+    });
+}
+
 Mailbox.impl(MessageReceiverTrait, {
-    valid = (self: Mailbox) bool { !(self.reader < 0) },
-    receive = (self: Mailbox) i32 { read_word(self.reader) },
-    receive_address = (self: Mailbox) Address { Address(id: self.receive()) },
-    close = (self: Mailbox) () {
-        !self.valid() ? ()
-        close_fd(self.reader);
-        close_fd(self.address.id);
-        ()
+    valid = (self: Mailbox) bool { FileDescriptor(handle: self.reader).valid() },
+    receive = (self: Mailbox) i32 { other(read_message(self.reader), WireKind.word) },
+    receive_descriptor = (self: Mailbox) Res<OwnedDescriptor> {
+        message = read_message(self.reader);
+        message_kind(message) == WireKind.descriptor ?
+            Res.Some(adopt_descriptor_unchecked(FileDescriptor(handle: message_value(message))))
+        other(message, WireKind.descriptor);
+        Res.None()
+    },
+    input_unchecked = (self: Mailbox) FileDescriptor { FileDescriptor(handle: self.reader) },
+    receive_address = (self: Mailbox) Address {
+        Address(id: other(read_message(self.reader), WireKind.address))
+    },
+    close = (self: Mailbox) void {
+        !self.valid() ? void
+        FileDescriptor(handle: self.address.id).close();
+        drain(self.reader);
+        self.input_unchecked().close();
     }
 })

@@ -24,6 +24,8 @@ enum {
     ZEN_CST_MAX_BYTES = (UINT16_MAX + 1) * ZEN_CST_ROW_BYTES,
     /* The driver adds this row between independently parsed interfaces. */
     ZEN_CST_INTERFACE_BOUNDARY = 60,
+    /* Field tag on a boundary whose declarations came from a sibling .z. */
+    ZEN_CST_SOURCE_BOUNDARY_FIELD = 42,
 };
 
 /* Borrow bytes for this call. The shim frees both the parser and the tree before returning. */

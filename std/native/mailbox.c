@@ -34,15 +34,29 @@ uint64_t mailbox_open(void) {
 }
 
 // A single pipe write keeps concurrent senders' words intact.
-bool mailbox_send(int32_t writer, int32_t value) {
+bool mailbox_send(int32_t writer, size_t tag, int32_t value) {
+    const uint64_t message = ((uint64_t)(uint32_t)tag << 32) | (uint32_t)value;
     ssize_t n;
-    do n = write(writer, &value, sizeof value); while (n < 0 && errno == EINTR);
-    return n == sizeof value;
+    do n = write(writer, &message, sizeof message); while (n < 0 && errno == EINTR);
+    return n == sizeof message;
 }
 
-int32_t mailbox_read(int32_t reader) {
-    int32_t value;
+uint64_t mailbox_read(int32_t reader) {
+    uint64_t message;
     ssize_t n;
-    do n = read(reader, &value, sizeof value); while (n < 0 && errno == EINTR);
-    return n == sizeof value ? value : -1;
+    do n = read(reader, &message, sizeof message); while (n < 0 && errno == EINTR);
+    return n == sizeof message ? message : UINT64_MAX;
+}
+
+size_t mailbox_kind(uint64_t message) { return (size_t)(message >> 32); }
+int32_t mailbox_value(uint64_t message) { return (int32_t)(uint32_t)message; }
+
+// Teardown must not wait for EOF if another process still has the writer.
+bool mailbox_start_drain(int32_t reader) {
+    int flags;
+    do flags = fcntl(reader, F_GETFL); while (flags < 0 && errno == EINTR);
+    if (flags < 0) return false;
+    int result;
+    do result = fcntl(reader, F_SETFL, flags | O_NONBLOCK); while (result < 0 && errno == EINTR);
+    return result == 0;
 }

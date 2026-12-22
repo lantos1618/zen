@@ -4,14 +4,13 @@
 {DynVec} = @pkg.local.mem
 {function_symbol} = @pkg.local.link_name
 {TypeCode, TypeId, no_type, read_scalar_type, BinaryOp, negative_magnitude} = @pkg.local.primitives
-{BranchWhen, IrBranch, IrCallPlan, IrCallTarget, IrOperand, IrOperands, IrReplace, IrSelection, IrTry,
+{BranchWhen, IrBranch, IrCallPlan, IrCallTarget, IrOperand, IrOperands, IrReplace, IrSelection, IrTry, IrNode,
  IrTemporarySlot, IrOrder, LoweredBody, IrArm, IrFlowId, IrFlowStep, IrLoop, IrMatchArm, IrMatch, IrGuard,
- IrTest, IrCapture, LiteralBytes, array_bytes} = @pkg.local.ir
-{Span, empty_span, StringByte} = @pkg.local.syntax
+ IrTest, IrCapture, Constants, ConstantId} = @pkg.local.ir
+{Span, empty_span} = @pkg.local.syntax
 {Arguments, ExprId, Shift, FieldRef, Assignment, Tagged, MemoryOp, ResultSlot, PayloadBinding} = @pkg.local.operands
-{CBinding, CheckedSignature, FunctionId, NativeBinding, Parameters, CheckedRecordField, ResultCases, ModuleSources, SignatureTable} = @pkg.local.signature_table
-{argument_spelling} = @pkg.local.signature_types
-{compiler_text_buffer, CompilerTextBuffer, choose_text} = @pkg.local.compiler_text
+{argument_spelling, CBinding, CheckedSignature, FunctionId, NativeAbi, NativeBinding, Parameters, CheckedRecordField, ResultCases, ModuleSources, SignatureTable} = @pkg.local.signature_table
+{compiler_text_buffer, CompilerTextBuffer, choose_text, infix_operator} = @pkg.local.compiler_text
 
 CRuntimeHelper = { result_type: TypeId, name: Slice<u8>, body: Slice<u8> }
 CInteger = {
@@ -28,6 +27,7 @@ CText = {
     | copy_include = "#include <string.h>\n"
     | optional_word_c_type = "struct zen_res_u16"
     | optional_usize_c_type = "struct zen_res_usize"
+    | optional_unit_c_type = "struct zen_res_void"
     | optional_record_prefix = "struct zen_res_record_"
     | result_type_prefix = "struct zen_result_"
     | result_temp_prefix = "zen_result_tmp_"
@@ -38,9 +38,16 @@ CText = {
     | value_access = ".value"
     | variant_check_end = "(void)0) : (void)0), "
     | invalid_variant = "default: abort();\n"
-    | byte_string_open = "((struct zen_slice_u8){ (const uint8_t*)\""
-    | octal_escape = "\\"
-    | octal_digits = "01234567"
+    | byte_string_open = "((struct zen_slice_u8){ zlit_"
+    | constant = "static const uint8_t zlit_"
+    | constant_init = "[] = \""
+    | constant_end = "\";\n"
+    | slice_table_open = "static const struct zen_slice_u8 zmatch[] = {\n"
+    | slice_entry_index = "["
+    | slice_entry_open = "] = { zlit_"
+    | slice_entry_end = " },\n"
+    | slice_lookup_open = "return zmatch["
+    | slice_lookup_end = ".tag];\n"
     | result_payload = ".value."
     | result_ok = "ok"
     | result_error = "error"
@@ -48,20 +55,15 @@ CText = {
     | result_is_ok = ".present == ZEN_RESULT_OK"
     | result_is_error = ".present == ZEN_RESULT_ERR"
     | result_ok_initializer = "{ .present = ZEN_RESULT_OK, .value.ok = "
+    | unit_ok = "{ .present = ZEN_RESULT_OK }"
+    | unit_some = "{ .present = 1 }"
     | result_error_initializer = "{ .present = ZEN_RESULT_ERR, .value.error = "
     | result_union_open = " {\n    _Bool present;\n    union {\n"
 
-    | indent = "    "
-    | open_paren = "("
     | close_paren = ")"
-    | close_pair = "))"
-    | comma_space = ", "
-    | space = " "
-    | newline = "\n"
-    | end_statement = ";\n"
-    | assignment = " = "
 
     | internal_linkage = "static inline "
+    | external_linkage = "extern "
     | parameter_prefix = "r"
     | symbol_separator = "_"
     | local_prefix = "local_"
@@ -88,6 +90,16 @@ CText = {
     | some_value_open = "{ .present = 1, .value = "
 
     | native_signature_check_tail = ": 1, default: 0), \"Zen C import signature mismatch\");\n"
+    | slice_io_signature = ": 1, ptrdiff_t (*)(int32_t, const void*, size_t)"
+    | range_signature = "ptrdiff_t (*)(int32_t, const void*, size_t)"
+    | buffer_signature = "ptrdiff_t (*)(int32_t, void*, size_t)"
+    | load_signature = "int32_t* (*)(void)"
+    | scalar_check_open = "_Static_assert(_Generic("
+    | scalar_signature = "int32_t"
+    | guard_range = "if (r2 > r1.len || r3 > r1.len - r2) abort();\n"
+    | range_call = "((int32_t)r0, r2 ? r1.bytes + r2 : r1.bytes, r3)"
+    | buffer_call = "((int32_t)r0, (void*)(uintptr_t)r1, r2)"
+    | no_arguments = "()"
     | byte_io_signature = ": 1, int (*)(int)"
     | digest_signature = ": 1, uint8_t* (*)(const void*, uint32_t, uint8_t*)"
     | native_slice_type = "const uint8_t*, size_t"
@@ -103,9 +115,6 @@ CText = {
 
     | empty = ""
     | block_open = "{\n"
-    | block_end = "}\n"
-    | body_open = " {\n"
-    | function_end = "}\n\n"
     | type_end = "};\n\n"
 
     | release_signature = ": 1, void (*)(void*)"
@@ -122,20 +131,11 @@ CText = {
     | result_type_end = "    } value;\n};\n\n"
 
     | shift_left = " << "
-    | equal = " == "
-    | not_equal = " != "
-    | less = " < "
-    | bit_and = " & "
-    | bit_or = " | "
     | logical_not = "!"
     | minus_open = "(-("
     | minimum_i64 = "INT64_MIN"
     | float_suffix = "f"
-    | plus = " + "
-    | minus = " - "
     | negative = "-"
-    | times = " * "
-    | divide = " / "
     | no_contraction = "#if defined(__clang__)\n#pragma clang fp contract(off)\n#elif defined(__GNUC__)\n#pragma GCC optimize (\"fp-contract=off\")\n#endif\n"
     | dereference = "*"
     | address_open = "&("
@@ -152,7 +152,7 @@ CText = {
     | payload_initializer = ", .value"
     | member = "."
     | slice_end = ") })"
-    | byte_string_end = "\", "
+    | byte_string_end = ", "
     | byte_slice_end = " })"
     | initializer_statement_end = " };\n"
 
@@ -162,7 +162,6 @@ CText = {
     | return_void = "return;\n"
     | if_keyword = "if "
     | if_open = "if ("
-    | condition_end = ") {\n"
     | else_open = "} else {\n"
     | loop_open = "for (;;) {\n"
     | until_open = "if (!("
@@ -211,7 +210,6 @@ CImportText = {
     | string_type = "const char*"
     | string_local = "char* "
     | string_copy = " = zenrt_c_string("
-    | end_call = ");\n"
     | release = "free("
     | string_helper = "static inline char* zenrt_c_string(struct zen_slice_u8 text) {\n    if (text.len == SIZE_MAX) abort();\n    char* copy = malloc(text.len + 1);\n    if (!copy) abort();\n    if (text.len) memcpy(copy, text.bytes, text.len);\n    copy[text.len] = 0;\n    return copy;\n}\n\n"
 }
@@ -259,6 +257,7 @@ RuntimeRequirements = {
     | validate_tags: usize = 4194304
     | c_string: usize = 8388608
     | c_layout: usize = 16777216
+    | optional_unit: usize = 33554432
 }
 
 memory_runtime_helper = (op: MemoryOp) usize {
@@ -330,6 +329,24 @@ nominal_name_length = (signatures: Ptr<SignatureTable>, record: CheckedSignature
 
 ParameterList = | Declaration | NativeTypes | NativeArguments | ImportTypes | ImportArguments
 
+StorageCall = { prototype: Slice<u8>, args: Slice<u8>, guard: bool, deref: bool }
+
+storage_call = (abi: NativeAbi) Res<StorageCall> {
+    abi ?
+        | .Buffer => Res.Some(StorageCall(prototype: CText.buffer_signature, args: CText.buffer_call, guard: false, deref: false))
+        | .ByteRange => Res.Some(StorageCall(prototype: CText.range_signature, args: CText.range_call, guard: true, deref: false))
+        | .Load => Res.Some(StorageCall(prototype: CText.load_signature, args: CText.no_arguments, guard: false, deref: true))
+        | .Value => Res.Some(StorageCall(prototype: CText.scalar_signature, args: "", guard: false, deref: false))
+        | _ => Res.None()
+}
+
+// Record bindings are local even when the record is declared in a header.
+// Function bindings live alongside their declarations, including in siblings.
+native_source = (table: Ptr<SignatureTable>, signature: CheckedSignature) Slice<u8> {
+    signature.is_nominal() ? table.sources().local.text
+    table.declaration_source(signature)
+}
+
 const_pointer = (record: CheckedSignature) bool {
     record.native.abi ? | .ConstOpaque => true | .ConstOpaqueTag => true | _ => false
 }
@@ -359,13 +376,46 @@ result_initializer = (tag: usize) Slice<u8> {
     CText.result_error_initializer
 }
 
+// A unit local has no storage. Try and selection already emitted their
+// control flow in prepare_value. Calls still need to run at the use site.
+unit_reference = (node: IrNode) bool {
+    node ? | .Unit => true | .Local(_) => true | .Try(_) => true | .Select(_) => true | _ => false
+}
+
 variant_uses_present = (signatures: Ptr<SignatureTable>, variant: CheckedSignature) bool {
     signatures.compact_variant_tag(variant) < variant.constants.count
 }
 
-verbatim_byte = (byte: u8) bool {
-    // Escape question marks so C11 cannot interpret Zen bytes as a trigraph.
-    !(byte < 0x20 || 0x7e < byte || byte == 0x22 || byte == 0x5c || byte == 0x3f)
+// Keep small switches and shared wildcard arms. For a dense table every
+// tag must have its own constant result, with no payload to unpack.
+use_slice_table = (body: Ptr<LoweredBody>, arms: Arguments, variant: Ptr<CheckedSignature>) bool {
+    (variant.record.count != 0 || arms.count < 4 || arms.count != variant.constants.count) ? false
+    index :: usize = 0;
+    while(index < arms.count, {
+        arm = body.match_arm(arms, index);
+        (arm.tags.count != 1 || !slice_constant(body.expr(arm.exit.result).node)) ? false
+        index = index + 1;
+    });
+    true
+}
+
+slice_constant = (node: IrNode) bool { node ? | .Constant(_) => true | _ => false }
+
+// A literal needs neither a payload binding nor preparation statements.
+literal_return = (node: IrNode) bool {
+    node ? | .Integer(_) => true | .Decimal(_) => true | .Constant(_) => true | _ => false
+}
+
+write_constants = (writer: CompilerTextBuffer, pool: Constants) CompilerTextBuffer {
+    out ::= writer;
+    index :: usize = 0;
+    while(index < pool.len() && !out.failed, {
+        range = pool.span(ConstantId(index: index));
+        out = out.append_number(CText.constant, index).append_text(CText.constant_init)
+            .append_octal(pool.data, range).append_text(CText.constant_end);
+        index = index + 1;
+    });
+    out
 }
 
 VariantAccess = { tag: usize, compact: bool }
@@ -374,49 +424,25 @@ PayloadAccess = | Optional | Result: usize | Variant: VariantAccess
 native_arguments = (mode: ParameterList) bool { mode ? | .NativeArguments => true | .ImportArguments => true | _ => false }
 branch_tests_false = (when: BranchWhen) bool { when ? | .True => false | .False => true }
 
-empty_writer = (table: Ptr<SignatureTable>) CWriter { CWriter(buffer: compiler_text_buffer(table.mem())) }
-
-// C formatting is private to this backend. Only the byte buffer crosses its boundary.
-CWriter = {
-    buffer: CompilerTextBuffer,
-
-    text = (writer: CWriter, text: Slice<u8>) CWriter { CWriter(buffer: writer.buffer.append_text(text)) },
-    text_if = (writer: CWriter, text: Slice<u8>, include: bool) CWriter {
-        CWriter(buffer: writer.buffer.append_if(text, include))
-    },
-    span = (writer: CWriter, source: Slice<u8>, name: Span) CWriter {
-        CWriter(buffer: writer.buffer.append_span(source, name))
-    },
-    unsigned = (writer: CWriter, value: usize) CWriter { CWriter(buffer: writer.buffer.append_unsigned(value)) },
-    numbered = (writer: CWriter, prefix: Slice<u8>, value: usize) CWriter {
-        CWriter(buffer: writer.buffer.append_number(prefix, value))
-    },
-    uses = (writer: CWriter, flags: usize) CWriter { CWriter(buffer: writer.buffer.uses(flags)) },
-    fail = (writer: CWriter) CWriter { CWriter(buffer: writer.buffer.fail()) },
-
-    indent = (writer: CWriter, depth: usize) CWriter {
-        (depth == 0) ? writer
-        writer.text(CText.indent).indent(depth - 1)
-    },
-
-    write_body = (writer: CWriter, signature: CheckedSignature, body: Ptr<LoweredBody>, exported: bool) CWriter {
-        opening = writer.signature(body.table, signature, exported).text(CText.body_open);
+CompilerTextBuffer.impl({
+    write_body = (writer: CompilerTextBuffer, signature: CheckedSignature, body: Ptr<LoweredBody>, exported: bool) CompilerTextBuffer {
+        opening = writer.signature(body.table, signature, exported).open_block();
         start = opening.unused_parameters(signature.parameters, body);
-        start.write_statements(body, body.entry(), 1).text(CText.function_end)
+        start.write_statements(body, body.entry(), 1).close_block().newline()
     },
 
-    record_type_name = (writer: CWriter, signatures: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
-        writer.text(choose_text(record.is_variant(), CText.variant_type_prefix, CText.record_type_prefix))
+    record_type_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
+        writer.append_choice(record.is_variant(), CText.variant_type_prefix, CText.record_type_prefix)
             .nominal_name(signatures, record)
     },
 
-    nominal_name = (writer: CWriter, signatures: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
+    nominal_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
         names = signatures.declaration_source(record);
         argument = record_argument_span(signatures, record);
         (record.argument_type.index != 0 && argument.end == 0) ? writer.fail()
-        (argument.end == 0) ? writer.span(names, record.name)
-        generic = writer.text(CText.generic_name_prefix).name_segment(names, record.name);
-        prefix = generic.text(CText.record_argument_prefix);
+        (argument.end == 0) ? writer.append_span(names, record.name)
+        generic = writer.append_text(CText.generic_name_prefix).name_segment(names, record.name);
+        prefix = generic.append_text(CText.record_argument_prefix);
         (record.argument_type.index == 0) ?
             prefix.name_segment(argument_spelling(signatures.sources(), signatures.specialization()), argument)
         signatures.record_for(record.argument_type) ? .Some(concrete) =>
@@ -424,121 +450,155 @@ CWriter = {
         prefix.fail()
     },
 
-    name_segment = (writer: CWriter, source: Slice<u8>, name: Span) CWriter {
-        writer.unsigned(name.end - name.begin).text(CText.symbol_separator).span(source, name)
+    name_segment = (writer: CompilerTextBuffer, source: Slice<u8>, name: Span) CompilerTextBuffer {
+        writer.append_unsigned(name.end - name.begin).append_text(CText.symbol_separator).append_span(source, name)
     },
 
-    c_type = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) CWriter {
+    c_type = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
         signatures.result_cases(type_id) ? .Some(cases) =>
-            writer.result_type_name(signatures, cases).text(CText.space)
+            writer.result_type_name(signatures, cases).space()
         (type_id.index != TypeCode.optional_address && signatures.optional_payload_type(type_id).index != 0) ?
-            writer.optional_type_name(signatures, type_id).text(CText.space)
-        (type_id.index == TypeCode.slice) ? writer.uses(RuntimeRequirements.slice).text(CText.slice_type).text(CText.space)
-        (type_id.index < TypeCode.first_record) ? writer.text(c_result_type(type_id)).text(CText.space)
+            writer.optional_type_name(signatures, type_id).space()
+        (type_id.index == TypeCode.slice) ? writer.use_text(RuntimeRequirements.slice, CText.slice_type).space()
+        (type_id.index < TypeCode.first_record) ? writer.append_text(c_result_type(type_id)).space()
         signatures.record_for(signatures.record_value_type(type_id)) ? .Some(record) =>
             writer.record_c_type(signatures, record, type_id)
         writer.fail()
     },
 
-    result_type_name = (writer: CWriter, signatures: Ptr<SignatureTable>, cases: ResultCases) CWriter {
-        signatures.record_for(cases.ok) ? .Some(ok) => writer.result_name_with_ok(signatures, ok, cases.error)
+    result_type_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, cases: ResultCases) CompilerTextBuffer {
+        signatures.record_for(cases.error) ? .Some(error) => writer.result_name_with_error(signatures, cases.ok, error)
         writer.fail()
     },
 
-    result_name_with_ok = (writer: CWriter, signatures: Ptr<SignatureTable>, ok: CheckedSignature, error_type: TypeId) CWriter {
-        signatures.record_for(error_type) ? .Some(error) => writer.result_name(signatures, ok, error)
+    result_name_with_error = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                              success: TypeId, error: CheckedSignature) CompilerTextBuffer {
+        success.index == TypeCode.unit ? (writer.append_text(CText.result_type_prefix).append_text(CText.void_type)
+            .append_text(CText.symbol_separator).append_choice(error.is_variant(), CText.result_variant_marker, CText.result_record_marker)
+            .append_text(CText.symbol_separator).nominal_name(signatures, error))
+        signatures.record_for(success) ? .Some(ok) => writer.result_name(signatures, ok, error)
         writer.fail()
     },
 
-    result_name = (writer: CWriter, signatures: Ptr<SignatureTable>, ok: CheckedSignature, error: CheckedSignature) CWriter {
-        writer.result_prefix(ok, error).unsigned(nominal_name_length(signatures, ok))
-            .text(CText.symbol_separator).nominal_name(signatures, ok)
-            .text(CText.symbol_separator).nominal_name(signatures, error)
+    result_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                   ok: CheckedSignature, error: CheckedSignature) CompilerTextBuffer {
+        writer.result_prefix(ok, error).append_unsigned(nominal_name_length(signatures, ok))
+            .append_text(CText.symbol_separator).nominal_name(signatures, ok)
+            .append_text(CText.symbol_separator).nominal_name(signatures, error)
     },
 
-    result_prefix = (writer: CWriter, ok: CheckedSignature, error: CheckedSignature) CWriter {
-        prefix = writer.text(CText.result_type_prefix);
+    result_prefix = (writer: CompilerTextBuffer, ok: CheckedSignature, error: CheckedSignature) CompilerTextBuffer {
+        prefix = writer.append_text(CText.result_type_prefix);
         !(ok.is_variant() || error.is_variant()) ? prefix
-        prefix.text(choose_text(ok.is_variant(), CText.result_variant_marker, CText.result_record_marker))
-            .text(choose_text(error.is_variant(), CText.result_variant_marker, CText.result_record_marker))
-            .text(CText.symbol_separator)
+        prefix.append_choice(ok.is_variant(), CText.result_variant_marker, CText.result_record_marker)
+            .append_choice(error.is_variant(), CText.result_variant_marker, CText.result_record_marker)
+            .append_text(CText.symbol_separator)
     },
 
-    record_c_type = (writer: CWriter, signatures: Ptr<SignatureTable>, record: CheckedSignature, type_id: TypeId) CWriter {
+    record_c_type = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, record: CheckedSignature, type_id: TypeId) CompilerTextBuffer {
         shared = signatures.is_shared_record(type_id);
-        prefix = writer.text_if(CText.borrowed_type_prefix, shared);
+        prefix = writer.append_if(CText.borrowed_type_prefix, shared);
         typed = prefix.record_type_name(signatures, record);
-        signatures.is_record_borrow(type_id) ? typed.text(CText.pointer_space)
-        typed.text(CText.space)
+        signatures.is_record_borrow(type_id) ? typed.append_text(CText.pointer_space)
+        typed.space()
     },
 
-    parameter_list = (writer: CWriter, signatures: Ptr<SignatureTable>, parameters: Parameters, mode: ParameterList) CWriter {
-        (parameters.count == 0 && !native_arguments(mode)) ? writer.text(CText.void_type)
+    parameter_list = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                      parameters: Parameters, mode: ParameterList) CompilerTextBuffer {
+        (parameters.count == 0 && !native_arguments(mode)) ? writer.append_text(CText.void_type)
         output ::= writer;
         index :: usize = 0;
         while(index < parameters.count, {
             type_id = signatures.parameter(parameters, index).type_id;
-            output = output.text_if(CText.comma_space, index != 0).parameter_item(signatures, index, type_id, mode);
+            output = output.comma(index).parameter_item(signatures, index, type_id, mode);
             index = index + 1;
         });
         output
     },
 
-    parameter_item = (writer: CWriter, signatures: Ptr<SignatureTable>, index: usize,
-                      type_id: TypeId, mode: ParameterList) CWriter {
+    parameter_item = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, index: usize,
+                      type_id: TypeId, mode: ParameterList) CompilerTextBuffer {
         mode ?
             | .Declaration => writer.c_type(signatures, type_id).parameter(index)
-            | .NativeTypes => writer.text(choose_text(type_id.index == TypeCode.slice, CText.native_slice_type, c_result_type(type_id)))
+            | .NativeTypes => writer.append_choice(type_id.index == TypeCode.slice, CText.native_slice_type, c_result_type(type_id))
             | .NativeArguments => writer.native_argument(index, type_id)
             | .ImportTypes => writer.import_type(signatures, type_id)
             | .ImportArguments => writer.import_argument(signatures, index, type_id)
     },
 
-    signature = (writer: CWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature, exported: bool) CWriter {
-        linkage = writer.text_if(CText.internal_linkage, !exported);
+    signature = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature, exported: bool) CompilerTextBuffer {
+        linkage = writer.append_if(CText.internal_linkage, !exported);
         typed = linkage.c_type(signatures, signature.result_type);
-        named = CWriter(buffer: function_symbol(typed.buffer, signatures, signature));
-        named.text(CText.open_paren).parameter_list(signatures, signature.parameters, ParameterList.Declaration()).text(CText.close_paren)
+        named = function_symbol(typed, signatures, signature);
+        named.open_paren().parameter_list(signatures, signature.parameters, ParameterList.Declaration()).close_paren()
     },
 
     // Additional C prototypes for byte I/O, opaque storage and one-shot digests.
-    native_abi_alternatives = (writer: CWriter, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CWriter {
+    native_abi_alternatives = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
         signature.native.abi ?
-            | .ByteIO => writer.text(CText.byte_io_signature)
-            | .Digest32 => writer.text(CText.digest_signature)
-            | .Release => writer.text(CText.release_signature)
-            | .Allocation => writer.text(CText.allocation_signature).parameter_list(signatures, signature.parameters, ParameterList.NativeTypes()).text(CText.close_paren)
+            | .ByteIO => writer.append_choice(signature.parameters.count == 1, CText.byte_io_signature, CText.slice_io_signature)
+            | .Digest32 => writer.append_text(CText.digest_signature)
+            | .Release => writer.append_text(CText.release_signature)
+            | .Allocation => writer.append_text(CText.allocation_signature)
+                .parameter_list(signatures, signature.parameters, ParameterList.NativeTypes()).close_paren()
             | _ => writer
     },
 
-    native_adapter = (writer: CWriter, source: Slice<u8>, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CWriter {
-        signature.native.union_member() ? writer.union_adapter(signatures, signature)
-        signature.native.c_import() ? writer.import_adapter(signatures, signature)
-        symbol = signature.native.symbol.quoted_content();
-        check = writer.text(CText.native_check_open).span(source, symbol);
-        result = check.text(CText.comma_space).text(c_result_type(signature.result_type));
-        pointer = result.text(CText.function_pointer);
-        parameters = pointer.parameter_list(signatures, signature.parameters, ParameterList.NativeTypes());
-        checked = parameters.text(CText.close_paren).native_abi_alternatives(signatures, signature).text(CText.native_signature_check_tail);
-        line = checked.signature(signatures, signature, false).text(CText.body_open).indent(1);
-        start = line.text_if(CText.return_value, signature.result_type.index != TypeCode.unit);
-        call = start.span(source, symbol).text(CText.open_paren);
-        arguments = call.parameter_list(signatures, signature.parameters, ParameterList.NativeArguments());
-        arguments.text(CText.adapter_end)
+    // Without a header the Zen signature supplies the C prototype. Spell all
+    // parameter types to prevent default argument promotions at the call.
+    native_declaration = (writer: CompilerTextBuffer, source: Slice<u8>, symbol: Span, signatures: Ptr<SignatureTable>,
+                          signature: CheckedSignature) CompilerTextBuffer {
+        result = c_result_type(signature.result_type);
+        headerless = signature.native.header.end == 0;
+        start = headerless ?
+            | true => writer.append_text(CText.external_linkage).append_text(result).space().append_span(source, symbol).open_paren()
+            | false => writer.append_text(CText.native_check_open).append_span(source, symbol).comma_space()
+                .append_text(result).append_text(CText.function_pointer);
+        typed = start.parameter_list(signatures, signature.parameters, ParameterList.NativeTypes()).close_paren();
+        headerless ? typed.end_statement()
+        typed.native_abi_alternatives(signatures, signature).append_text(CText.native_signature_check_tail)
     },
 
-    native_argument = (writer: CWriter, index: usize, type_id: TypeId) CWriter {
+    native_adapter = (writer: CompilerTextBuffer, source: Slice<u8>, signatures: Ptr<SignatureTable>,
+                      signature: CheckedSignature, exported: bool) CompilerTextBuffer {
+        signature.native.union_member() ? writer.union_adapter(source, signatures, signature)
+        signature.native.c_import() ? writer.import_adapter(source, signatures, signature)
+        symbol = signature.native.symbol.quoted_content();
+        storage_call(signature.native.abi) ? .Some(storage) =>
+            writer.storage_adapter(source, signatures, signature, exported, symbol, storage)
+        declared = writer.native_declaration(source, symbol, signatures, signature);
+        line = declared.signature(signatures, signature, exported).open_block().indent(1);
+        start = line.append_if(CText.return_value, signature.result_type.index != TypeCode.unit);
+        call = start.append_span(source, symbol).open_paren();
+        arguments = call.parameter_list(signatures, signature.parameters, ParameterList.NativeArguments());
+        arguments.append_text(CText.adapter_end)
+    },
+
+    storage_adapter = (writer: CompilerTextBuffer, source: Slice<u8>, table: Ptr<SignatureTable>, fn: CheckedSignature,
+                       exported: bool, symbol: Span, storage: StorageCall) CompilerTextBuffer {
+        check = choose_text(fn.native.variable(), CText.scalar_check_open, CText.native_check_open);
+        declared = writer.append_text(check).append_span(source, symbol).comma_space()
+            .append_text(storage.prototype).append_text(CText.native_signature_check_tail);
+        start = declared.signature(table, fn, exported).open_block().indent(1);
+        guarded = storage.guard ?
+            | true => start.use_text(RuntimeRequirements.abort, CText.guard_range).indent(1)
+            | false => start;
+        guarded.append_text(CText.return_value).append_if(CText.dereference, storage.deref).append_span(source, symbol)
+            .append_text(storage.args).end_statement().close_block()
+    },
+
+    native_argument = (writer: CompilerTextBuffer, index: usize, type_id: TypeId) CompilerTextBuffer {
         parameter = writer.parameter(index);
         (type_id.index != TypeCode.slice) ? parameter
-        parameter.text(CText.slice_bytes_member).text(CText.comma_space).parameter(index).text(CText.slice_length_member)
+        parameter.append_text(CText.slice_bytes_member).comma_space().parameter(index).append_text(CText.slice_length_member)
     },
 
-    callback_type = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
+    callback_type = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
         source = table.declaration_source(record);
         name = record.name;
         start = name.begin + CBinding.inline_callback.len();
         (!(start < name.end) || !Span(begin: name.begin, end: start).matches(source, CBinding.inline_callback)) ?
-            writer.span(source, name)
+            writer.append_span(source, name)
         // Inline declarators lack a typedef. Reconstruct only scalar C types
         // and void, and still check the prototype against the real header.
         out ::= writer;
@@ -549,154 +609,153 @@ CWriter = {
             part = Span(begin: at, end: end);
             scalar = read_scalar_type(source, part);
             scalar.index == 0 && !part.matches(source, CText.void_type) ? out.fail()
-            out = out.text(choose_text(scalar.index == 0, CText.void_type, scalar.scalar_c_type()));
-            out = at == start ?
-                | true => out.text(CText.function_pointer)
-                | false => out.text_if(CText.comma_space, end < name.end);
+            out = out.append_choice(scalar.index == 0, CText.void_type, scalar.scalar_c_type());
+            out = out.append_if(CText.function_pointer, at == start);
+            out = (at != start && end < name.end) ? | true => out.comma_space() | false => out;
             at = end + 1;
         });
-        out.text(CText.close_paren)
+        out.close_paren()
     },
 
-    callback_adapter = (writer: CWriter, table: Ptr<SignatureTable>, fn: CheckedSignature) CWriter {
+    callback_adapter = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, fn: CheckedSignature) CompilerTextBuffer {
         table.callback_target(fn.native) ? .Some(id) => writer.callback_function(table, fn, table.at(id.index))
         writer.fail()
     },
 
-    callback_function = (writer: CWriter, table: Ptr<SignatureTable>, fn: CheckedSignature, target: CheckedSignature) CWriter {
+    callback_function = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>,
+                         fn: CheckedSignature, target: CheckedSignature) CompilerTextBuffer {
         table.record_for(fn.result_type) ? .Some(record) => writer.callback_binding(table, fn, target, record)
         writer.fail()
     },
 
-    callback_binding = (writer: CWriter, table: Ptr<SignatureTable>, fn: CheckedSignature, target: CheckedSignature,
-                        record: CheckedSignature) CWriter {
-        before = writer.text(CText.native_check_open);
-        check = CWriter(buffer: function_symbol(before.buffer, table, target)).text(CText.comma_space)
-            .callback_type(table, record).text(CText.native_signature_check_tail);
-        result = check.signature(table, fn, false).text(CText.body_open).indent(1).text(CText.return_value)
-            .text(CText.open_paren).record_type_name(table, record).text(CImportText.callback_start);
-        CWriter(buffer: function_symbol(result.buffer, table, target)).text(CImportText.callback_end).text(CText.block_end)
+    callback_binding = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, fn: CheckedSignature, target: CheckedSignature,
+                        record: CheckedSignature) CompilerTextBuffer {
+        before = writer.append_text(CText.native_check_open);
+        check = function_symbol(before, table, target).comma_space()
+            .callback_type(table, record).append_text(CText.native_signature_check_tail);
+        result = check.signature(table, fn, false).open_block().indent(1).append_text(CText.return_value)
+            .open_paren().record_type_name(table, record).append_text(CImportText.callback_start);
+        function_symbol(result, table, target).append_text(CImportText.callback_end).close_block()
     },
 
     // The header owns C names and layout. A Zen borrow only lasts for this
     // call. Copy into actual C objects so the ABI and aliasing rules hold.
-    import_record_type = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
+    import_record_type = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
         record.native.callback_type() ? writer.callback_type(table, record)
-        scalar_cell(record) ? writer.text(c_result_type(table.field(record.record, 0).type_id))
-        writer.text_if(CText.borrowed_type_prefix, const_pointer(record)).text_if(CImportText.tag, struct_tag(record))
-            .text_if(CImportText.union_tag, union_tag(record))
-            .span(table.sources().local.text, record.native.symbol.quoted_content())
-            .text_if(CText.dereference, opaque_pointer(record))
+        scalar_cell(record) ? writer.append_text(c_result_type(table.field(record.record, 0).type_id))
+        writer.append_if(CText.borrowed_type_prefix, const_pointer(record)).append_if(CImportText.tag, struct_tag(record))
+            .append_if(CImportText.union_tag, union_tag(record))
+            .append_span(native_source(table, record), record.native.symbol.quoted_content())
+            .append_if(CText.dereference, opaque_pointer(record))
     },
 
-    import_type = (writer: CWriter, table: Ptr<SignatureTable>, ty: TypeId) CWriter {
-        (ty.index == TypeCode.slice) ? writer.text(CImportText.string_type)
+    import_type = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+        (ty.index == TypeCode.slice) ? writer.append_text(CImportText.string_type)
         table.record_for(table.record_value_type(ty)) ? .Some(record) =>
-            (writer.text_if(CText.borrowed_type_prefix, table.is_shared_record(ty) && !opaque_pointer(record))
+            (writer.append_if(CText.borrowed_type_prefix, table.is_shared_record(ty) && !opaque_pointer(record))
                 .import_record_type(table, record)
-                .text_if(CText.borrowed_type_prefix, table.is_shared_record(ty) && opaque_pointer(record))
-                .text_if(CText.dereference, table.is_record_borrow(ty)))
-        writer.text(c_result_type(ty))
+                .append_if(CText.borrowed_type_prefix, table.is_shared_record(ty) && opaque_pointer(record))
+                .append_if(CText.dereference, table.is_record_borrow(ty)))
+        writer.append_text(c_result_type(ty))
     },
 
-    import_argument = (writer: CWriter, table: Ptr<SignatureTable>, index: usize, ty: TypeId) CWriter {
+    import_argument = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, index: usize, ty: TypeId) CompilerTextBuffer {
         (ty.index < TypeCode.slice) ? writer.parameter(index)
-        (ty.index == TypeCode.slice) ? writer.numbered(CImportText.argument, index)
+        (ty.index == TypeCode.slice) ? writer.append_number(CImportText.argument, index)
         table.record_for(table.record_value_type(ty)) ? .Some(record) =>
             writer.import_record_argument(table, record, index, table.is_record_borrow(ty))
         writer.fail()
     },
 
-    import_record_argument = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature,
-                              index: usize, borrowed: bool) CWriter {
-        opaque_pointer(record) && !borrowed ? (writer.text(CText.open_paren).import_record_type(table, record)
-            .text(CImportText.opaque_cast).parameter(index).text(CImportText.opaque_address))
-        scalar_cell(record) ? writer.text(CImportText.address).parameter(index).text(CImportText.cell_value)
-        writer.text_if(CImportText.address, borrowed).numbered(CImportText.argument, index)
+    import_record_argument = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature,
+                              index: usize, borrowed: bool) CompilerTextBuffer {
+        opaque_pointer(record) && !borrowed ? (writer.open_paren().import_record_type(table, record)
+            .append_text(CImportText.opaque_cast).parameter(index).append_text(CImportText.opaque_address))
+        scalar_cell(record) ? writer.append_text(CImportText.address).parameter(index).append_text(CImportText.cell_value)
+        writer.append_if(CImportText.address, borrowed).append_number(CImportText.argument, index)
     },
 
-    layout_types = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
-        writer.record_type_name(table, record).text(CText.comma_space).import_record_type(table, record)
+    layout_types = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
+        writer.record_type_name(table, record).comma_space().import_record_type(table, record)
     },
 
-    check_scalar_field = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature,
-                          field: CheckedRecordField) CWriter {
+    check_scalar_field = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature,
+                          field: CheckedRecordField) CompilerTextBuffer {
         ty = field.type_id;
         // Address fields hold untyped pointer bits. C enums may use either
         // signedness, and plain char is distinct from unsigned char.
         (!(ty.index < TypeCode.slice) || ty.index == TypeCode.usize) ? writer
-        writer.text(CText.native_check_open).text(CImportText.field_start).import_record_type(table, record)
-            .text(CImportText.field_end).span(table.declaration_source(record), field.name).text(CText.comma_space)
-            .text(c_result_type(ty)).text(CText.dereference).text_if(CImportText.enum_alt, ty.index == TypeCode.i32)
-            .text_if(CImportText.char_alt, ty.index == TypeCode.byte).text(CText.native_signature_check_tail)
+        writer.append_text(CText.native_check_open).append_text(CImportText.field_start).import_record_type(table, record)
+            .append_text(CImportText.field_end).append_span(table.declaration_source(record), field.name).comma_space()
+            .append_text(c_result_type(ty)).append_text(CText.dereference).append_if(CImportText.enum_alt, ty.index == TypeCode.i32)
+            .append_if(CImportText.char_alt, ty.index == TypeCode.byte).append_text(CText.native_signature_check_tail)
     },
 
-    check_layout = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
+    check_layout = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
         bound = layout_bound(record);
         !bound ? writer
-        out ::= writer.uses(RuntimeRequirements.c_layout).text(CImportText.layout)
-            .layout_types(table, record).text(CImportText.end_call);
+        out ::= writer.use_text(RuntimeRequirements.c_layout, CImportText.layout)
+            .layout_types(table, record).end_call();
         record.native.union_type() ? out
         i :: usize = 0;
         while(i < record.record.count, {
             field = table.field(record.record, i);
-            out = out.text(CImportText.field).layout_types(table, record).text(CText.comma_space)
-                .span(table.declaration_source(record), field.name).text(CImportText.end_call)
+            out = out.append_text(CImportText.field).layout_types(table, record).comma_space()
+                .append_span(table.declaration_source(record), field.name).end_call()
                 .check_scalar_field(table, record, field);
             i = i + 1;
         });
         out
     },
 
-    union_adapter = (writer: CWriter, table: Ptr<SignatureTable>, fn: CheckedSignature) CWriter {
+    union_adapter = (writer: CompilerTextBuffer, source: Slice<u8>, table: Ptr<SignatureTable>, fn: CheckedSignature) CompilerTextBuffer {
         write = union_write(fn);
         ty = write ? | true => fn.result_type | false => table.parameter(fn.parameters, 0).type_id;
-        source = table.sources().local.text;
         field = fn.native.symbol.quoted_content();
-        body = writer.uses(RuntimeRequirements.c_layout).signature(table, fn, false).text(CText.body_open)
-            .indent(1).import_type(table, ty).text(CImportText.raw)
-            .indent(1).c_type(table, fn.result_type).text(CImportText.value);
-        write ? (body.text(CImportText.store_raw).span(source, field).text(CText.comma_space)
-            .parameter(0).text(CImportText.end_call).text(CImportText.store_value)
-            .text(CImportText.done).text(CText.block_end))
-        body.text(CImportText.load_raw).parameter(0).text(CImportText.end_call).text(CImportText.load_value)
-            .span(source, field).text(CImportText.end_call).text(CImportText.done).text(CText.block_end)
+        body = writer.uses(RuntimeRequirements.c_layout).signature(table, fn, false).open_block()
+            .indent(1).import_type(table, ty).append_text(CImportText.raw)
+            .indent(1).c_type(table, fn.result_type).append_text(CImportText.value);
+        write ? (body.append_text(CImportText.store_raw).append_span(source, field).comma_space()
+            .parameter(0).end_call().append_text(CImportText.store_value)
+            .append_text(CImportText.done).close_block())
+        body.append_text(CImportText.load_raw).parameter(0).end_call().append_text(CImportText.load_value)
+            .append_span(source, field).end_call().append_text(CImportText.done).close_block()
     },
 
-    import_handle = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature,
-                     index: usize, after: bool) CWriter {
-        after ? (writer.indent(1).parameter(index).text(CImportText.borrowed_address).text(CImportText.store_address)
-            .numbered(CImportText.argument, index).text(CText.end_statement))
-        writer.indent(1).import_record_type(table, record).text(CText.space).numbered(CImportText.argument, index)
-            .text(CText.assignment).text(CText.open_paren).import_record_type(table, record)
-            .text(CImportText.opaque_cast).parameter(index).text(CImportText.borrowed_address).text(CText.end_statement)
+    import_handle = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature,
+                     index: usize, after: bool) CompilerTextBuffer {
+        after ? (writer.indent(1).parameter(index).append_text(CImportText.borrowed_address).append_text(CImportText.store_address)
+            .append_number(CImportText.argument, index).end_statement())
+        writer.indent(1).import_record_type(table, record).space().append_number(CImportText.argument, index)
+            .assignment().open_paren().import_record_type(table, record)
+            .append_text(CImportText.opaque_cast).parameter(index).append_text(CImportText.borrowed_address).end_statement()
     },
 
-    import_object = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature,
-                     index: usize, ty: TypeId, after: bool) CWriter {
+    import_object = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature,
+                     index: usize, ty: TypeId, after: bool) CompilerTextBuffer {
         after && !table.is_mutable_record(ty) ? writer
         opaque_pointer(record) && table.is_record_borrow(ty) ? writer.import_handle(table, record, index, after)
         (opaque_pointer(record) || scalar_cell(record)) ? writer
-        after ? (writer.indent(1).text(CImportText.copy).text(CText.dereference).parameter(index)
-            .text(CText.comma_space).numbered(CImportText.argument, index).text(CImportText.end_call))
-        writer.indent(1).import_record_type(table, record).text(CText.space).numbered(CImportText.argument, index)
-            .text(CText.end_statement).indent(1).text(CImportText.copy).numbered(CImportText.argument, index)
-            .text(CText.comma_space).text_if(CText.dereference, table.is_record_borrow(ty))
-            .parameter(index).text(CImportText.end_call)
+        after ? (writer.indent(1).append_text(CImportText.copy).append_text(CText.dereference).parameter(index)
+            .comma_space().append_number(CImportText.argument, index).end_call())
+        writer.indent(1).import_record_type(table, record).space().append_number(CImportText.argument, index)
+            .end_statement().indent(1).append_text(CImportText.copy).append_number(CImportText.argument, index)
+            .comma_space().append_if(CText.dereference, table.is_record_borrow(ty))
+            .parameter(index).end_call()
     },
 
-    import_local = (writer: CWriter, table: Ptr<SignatureTable>, index: usize, ty: TypeId, after: bool) CWriter {
+    import_local = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, index: usize, ty: TypeId, after: bool) CompilerTextBuffer {
         (ty.index < TypeCode.slice) ? writer
-        (ty.index == TypeCode.slice && after) ? (writer.indent(1).text(CImportText.release)
-            .numbered(CImportText.argument, index).text(CImportText.end_call))
+        (ty.index == TypeCode.slice && after) ? (writer.indent(1).append_text(CImportText.release)
+            .append_number(CImportText.argument, index).end_call())
         (ty.index == TypeCode.slice) ? (writer.uses(RuntimeRequirements.c_string | RuntimeRequirements.abort)
-            .indent(1).text(CImportText.string_local).numbered(CImportText.argument, index)
-            .text(CImportText.string_copy).parameter(index).text(CImportText.end_call))
+            .indent(1).append_text(CImportText.string_local).append_number(CImportText.argument, index)
+            .append_text(CImportText.string_copy).parameter(index).end_call())
         table.record_for(table.record_value_type(ty)) ? .Some(record) => writer.import_object(table, record, index, ty, after)
         writer.fail()
     },
 
-    import_locals = (writer: CWriter, table: Ptr<SignatureTable>, parameters: Parameters, after: bool) CWriter {
+    import_locals = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, parameters: Parameters, after: bool) CompilerTextBuffer {
         out ::= writer;
         i :: usize = 0;
         while(i < parameters.count, {
@@ -706,40 +765,39 @@ CWriter = {
         out
     },
 
-    import_result = (writer: CWriter, table: Ptr<SignatureTable>, ty: TypeId) CWriter {
+    import_result = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
         (ty.index == TypeCode.unit) ? writer
         table.record_for(ty) ? .Some(record) => writer.import_record_result(table, record)
-        writer.indent(1).text(CText.return_value).text(CImportText.result).text(CText.end_statement)
+        writer.indent(1).append_text(CText.return_value).append_text(CImportText.result).end_statement()
     },
 
-    import_record_result = (writer: CWriter, table: Ptr<SignatureTable>, record: CheckedSignature) CWriter {
-        opaque_pointer(record) ? (writer.indent(1).text(CText.return_value).text(CText.open_paren)
-            .record_type_name(table, record).text(CImportText.opaque_result).text(CText.end_statement))
-        writer.indent(1).record_type_name(table, record).text(CImportText.returned)
+    import_record_result = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
+        opaque_pointer(record) ? (writer.indent(1).append_text(CText.return_value).open_paren()
+            .record_type_name(table, record).append_text(CImportText.opaque_result).end_statement())
+        writer.indent(1).record_type_name(table, record).append_text(CImportText.returned)
     },
 
-    import_adapter = (writer: CWriter, table: Ptr<SignatureTable>, signature: CheckedSignature) CWriter {
-        source = table.sources().local.text;
+    import_adapter = (writer: CompilerTextBuffer, source: Slice<u8>, table: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
         symbol = signature.native.symbol.quoted_content();
         ty = signature.result_type;
         params = signature.parameters;
-        checked = writer.text(CText.native_check_open).span(source, symbol).text(CText.comma_space)
-            .import_type(table, ty).text(CText.function_pointer).parameter_list(table, params, ParameterList.ImportTypes())
-            .text(CText.close_paren).text(CText.native_signature_check_tail);
-        body = checked.signature(table, signature, false).text(CText.body_open).import_locals(table, params, false).indent(1);
+        checked = writer.append_text(CText.native_check_open).append_span(source, symbol).comma_space()
+            .import_type(table, ty).append_text(CText.function_pointer).parameter_list(table, params, ParameterList.ImportTypes())
+            .close_paren().append_text(CText.native_signature_check_tail);
+        body = checked.signature(table, signature, false).open_block().import_locals(table, params, false).indent(1);
         start = ty.index == TypeCode.unit ?
             | true => body
-            | false => body.import_type(table, ty).text(CText.space).text(CImportText.result).text(CText.assignment);
-        start.span(source, symbol).text(CText.open_paren).parameter_list(table, params, ParameterList.ImportArguments())
-            .text(CImportText.end_call).import_locals(table, params, true).import_result(table, ty).text(CText.block_end)
+            | false => body.import_type(table, ty).space().append_text(CImportText.result).assignment();
+        start.append_span(source, symbol).open_paren().parameter_list(table, params, ParameterList.ImportArguments())
+            .end_call().import_locals(table, params, true).import_result(table, ty).close_block()
     },
 
-    prototypes = (writer: CWriter, signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CWriter {
+    prototypes = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CompilerTextBuffer {
         output ::= writer;
         slot :: usize = 0;
         count = deps.count(signatures);
         callbacks ::= false;
-        while(slot < count && !output.buffer.failed, {
+        while(slot < count && !output.failed, {
             index = deps.index(slot);
             fn = signatures.at(index);
             callbacks = callbacks || fn.native.callback();
@@ -750,31 +808,31 @@ CWriter = {
         });
         // All local function declarations must precede callback factories.
         slot = 0;
-        while(callbacks && slot < count && !output.buffer.failed, {
+        while(callbacks && slot < count && !output.failed, {
             fn = signatures.at(deps.index(slot));
             output = fn.native.callback() ? | true => output.callback_adapter(signatures, fn) | false => output;
             slot = slot + 1;
         });
-        output.text(CText.newline)
+        output.newline()
     },
 
-    prototype = (writer: CWriter, signatures: Ptr<SignatureTable>, fn: CheckedSignature, exported: bool) CWriter {
-        (fn.native.symbol.end != 0) ? writer.native_adapter(signatures.sources().local.text, signatures, fn)
-        writer.signature(signatures, fn, exported || fn.body == 0).text(CText.end_statement)
+    prototype = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, fn: CheckedSignature, exported: bool) CompilerTextBuffer {
+        (fn.native.symbol.end != 0) ? writer.native_adapter(native_source(signatures, fn), signatures, fn, exported)
+        writer.signature(signatures, fn, exported || fn.body == 0).end_statement()
     },
 
-    record_field_name = (writer: CWriter, source: Slice<u8>, name: Span) CWriter {
-        writer.text(CText.record_field_access).span(source, name)
+    record_field_name = (writer: CompilerTextBuffer, source: Slice<u8>, name: Span) CompilerTextBuffer {
+        writer.append_text(CText.record_field_access).append_span(source, name)
     },
 
-    record_definition = (writer: CWriter, signatures: Ptr<SignatureTable>,
-                         record: CheckedSignature) CWriter {
+    record_definition = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                         record: CheckedSignature) CompilerTextBuffer {
         named = writer.record_type_name(signatures, record);
         variant = record.is_variant();
         compact = signatures.compact_variant_tag(record);
         (variant && compact < record.constants.count) ?
             named.presence_definition(signatures, signatures.variant_payload_type(record, compact))
-        output ::= named.text(choose_text(variant, CText.variant_open, CText.body_open));
+        output ::= variant ? | true => named.append_text(CText.variant_open) | false => named.open_block();
         names = signatures.declaration_source(record);
         union_open ::= false;
         index :: usize = 0;
@@ -783,164 +841,163 @@ CWriter = {
             output = variant ?
                 | true => output.variant_case_field(signatures, field.type_id, index, union_open)
                 | false => output.indent(1).c_type(signatures, field.type_id)
-                    .text(CText.field_prefix).span(names, field.name).text(CText.end_statement);
+                    .append_text(CText.field_prefix).append_span(names, field.name).end_statement();
             union_open = union_open || (variant && field.type_id.index != 0);
             index = index + 1;
         });
-        output.text_if(CText.union_end, union_open).text(CText.type_end).check_layout(signatures, record)
+        output.append_if(CText.union_end, union_open).append_text(CText.type_end).check_layout(signatures, record)
     },
 
-    variant_case_field = (writer: CWriter, signatures: Ptr<SignatureTable>,
-                          type_id: TypeId, tag: usize, union_open: bool) CWriter {
+    variant_case_field = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                          type_id: TypeId, tag: usize, union_open: bool) CompilerTextBuffer {
         (type_id.index == 0) ? writer
-        writer.text_if(CText.union_open, !union_open).indent(2)
-            .c_type(signatures, type_id).numbered(CText.variant_case_member, tag).text(CText.end_statement)
+        writer.append_if(CText.union_open, !union_open).indent(2)
+            .c_type(signatures, type_id).append_number(CText.variant_case_member, tag).end_statement()
     },
 
-    presence_definition = (writer: CWriter, signatures: Ptr<SignatureTable>, payload: TypeId) CWriter {
-        open = writer.text(CText.presence_field);
+    presence_definition = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, payload: TypeId) CompilerTextBuffer {
+        open = writer.append_text(CText.presence_field);
+        payload.index == TypeCode.unit ? open.append_text(CText.type_end)
         typed = open.indent(1).c_type(signatures, payload);
-        typed.text(CText.value_member).text(CText.field_and_type_end)
+        typed.append_text(CText.value_member).append_text(CText.field_and_type_end)
     },
 
-    record_definitions = (writer: CWriter, signatures: Ptr<SignatureTable>) CWriter {
+    record_definitions = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>) CompilerTextBuffer {
         output ::= writer;
         index :: usize = 0;
         while(index < signatures.record_count(), {
             record = signatures.ordered_record(index);
-            defined = output.record_definition(signatures, record);
-            output = defined.optional_definition(signatures, signatures.optional_record_type(record.result_type));
+            output = signatures.contains_js_object(record.result_type) ?
+                | true => output
+                | false => output.record_definition(signatures, record)
+                    .optional_definition(signatures, signatures.optional_type(record.result_type));
             index = index + 1;
         });
         output
     },
 
-    local_name = (writer: CWriter, body: Ptr<LoweredBody>, name: Span) CWriter {
+    local_name = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, name: Span) CompilerTextBuffer {
         // The declaration offset keeps a shadowing local distinct in its C initializer.
-        identity = writer.numbered(CText.local_prefix, body.local_id(name));
-        identity.text(CText.symbol_separator).span(body.source, name)
+        identity = writer.append_number(CText.local_prefix, body.local_id(name));
+        identity.append_text(CText.symbol_separator).append_span(body.source, name)
     },
 
-    integer = (writer: CWriter, value: usize, ty: TypeId) CWriter {
+    integer = (writer: CompilerTextBuffer, value: usize, ty: TypeId) CompilerTextBuffer {
         ty.is_signed() ? writer.signed_integer(negative_magnitude(value), value)
         (ty.index == TypeCode.u32 || ty.index == TypeCode.u64) ?
-            writer.unsigned(value).text(CText.unsigned_suffix)
-        (ty.index != TypeCode.usize || !(CInteger.portable_int_max < value)) ? writer.unsigned(value)
-        writer.numbered(CText.usize_cast, value).text(CText.unsigned_suffix)
+            writer.append_unsigned(value).append_text(CText.unsigned_suffix)
+        (ty.index != TypeCode.usize || !(CInteger.portable_int_max < value)) ? writer.append_unsigned(value)
+        writer.append_number(CText.usize_cast, value).append_text(CText.unsigned_suffix)
     },
 
-    signed_integer = (writer: CWriter, magnitude: usize, value: usize) CWriter {
-        (magnitude == 0) ? writer.unsigned(value)
-        (TypeId(index: TypeCode.i64).integer_limit() < magnitude) ? writer.text(CText.minimum_i64)
-        writer.numbered(CText.negative, magnitude)
+    signed_integer = (writer: CompilerTextBuffer, magnitude: usize, value: usize) CompilerTextBuffer {
+        (magnitude == 0) ? writer.append_unsigned(value)
+        (TypeId(index: TypeCode.i64).integer_limit() < magnitude) ? writer.append_text(CText.minimum_i64)
+        writer.append_number(CText.negative, magnitude)
     },
 
-    negate = (writer: CWriter, body: Ptr<LoweredBody>, value: ExprId, ty: TypeId) CWriter {
-        ty.is_float() ? writer.text(CText.minus_open).expression(body, value).text(CText.close_pair)
-        start = writer.runtime_name(RuntimeHelper.signed_negate).text(CText.open_paren).expression(body, value);
-        start.text(CText.comma_space).unsigned(ty.integer_limit()).text(CText.close_paren)
+    negate = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId, ty: TypeId) CompilerTextBuffer {
+        ty.is_float() ? writer.append_text(CText.minus_open).expression(body, value).close_pair()
+        start = writer.runtime_name(RuntimeHelper.signed_negate).open_paren().expression(body, value);
+        start.comma_space().append_unsigned(ty.integer_limit()).close_paren()
     },
 
-    operand_temp_name = (writer: CWriter, id: ExprId, slot: usize) CWriter {
-        writer.numbered(CText.operand_temporary_prefix, id.index).numbered(CText.symbol_separator, slot)
+    operand_temp_name = (writer: CompilerTextBuffer, id: ExprId, slot: usize) CompilerTextBuffer {
+        writer.append_number(CText.operand_temporary_prefix, id.index).append_number(CText.symbol_separator, slot)
     },
 
-    prepare_call = (writer: CWriter, body: Ptr<LoweredBody>, id: ExprId, plan: IrCallPlan, depth: usize) CWriter {
+    prepare_call = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId, plan: IrCallPlan, depth: usize) CompilerTextBuffer {
         output ::= writer;
         index :: usize = 0;
-        while(index < plan.arguments.count && !output.buffer.failed, {
+        while(index < plan.arguments.count && !output.failed, {
             output = output.write_operand_plan(body, id, depth, index, body.call_operand(plan, index));
             index = index + 1;
         });
         output
     },
 
-    call_target = (writer: CWriter, signatures: Ptr<SignatureTable>, target: IrCallTarget) CWriter {
+    call_target = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, target: IrCallTarget) CompilerTextBuffer {
         target ?
-            | .Function(id) => CWriter(buffer: function_symbol(writer.buffer, signatures, signatures.at(id.index)))
+            | .Function(fn) => function_symbol(writer, signatures, signatures.at(fn.id.index))
             | .Memory(memory) => writer.runtime_name(memory_runtime_helper(memory.op))
     },
 
-    call = (writer: CWriter, body: Ptr<LoweredBody>, id: ExprId, plan: IrCallPlan) CWriter {
+    call = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId, plan: IrCallPlan) CompilerTextBuffer {
         named = writer.call_target(body.table, plan.target);
-        output ::= named.text(CText.open_paren);
+        output ::= named.open_paren();
         index :: usize = 0;
-        while(index < plan.arguments.count && !output.buffer.failed, {
-            separated = output.text_if(CText.comma_space, index != 0);
+        while(index < plan.arguments.count && !output.failed, {
+            separated = output.comma(index);
             operand = body.call_operand(plan, index);
             output = (operand.temporary_type.index != 0) ?
                 | true => separated.operand_temp_name(id, index)
                 | false => separated.expression(body, operand.value);
             index = index + 1;
         });
-        output.text(CText.close_paren)
+        output.close_paren()
     },
 
-    write_widen = (writer: CWriter, body: Ptr<LoweredBody>,
-                   operand: ExprId, type_id: TypeId) CWriter {
-        writer.text(CText.cast_open).text(type_id.scalar_c_type()).text(CText.close_paren)
-            .expression(body, operand).text(CText.close_paren)
+    write_widen = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   operand: ExprId, type_id: TypeId) CompilerTextBuffer {
+        writer.append_text(CText.cast_open).append_text(type_id.scalar_c_type()).close_paren()
+            .expression(body, operand).close_paren()
     },
 
-    write_shift = (writer: CWriter, body: Ptr<LoweredBody>,
-                   shift: Shift, type_id: TypeId) CWriter {
-        writer.text(CText.cast_open).text(type_id.scalar_c_type()).text(CText.shift_operand)
-            .expression(body, shift.value).numbered(CText.shift_left, shift.count).text(CText.close_pair)
+    write_shift = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   shift: Shift, type_id: TypeId) CompilerTextBuffer {
+        writer.append_text(CText.cast_open).append_text(type_id.scalar_c_type()).append_text(CText.shift_operand)
+            .expression(body, shift.value).append_number(CText.shift_left, shift.count).close_pair()
     },
 
-    open_runtime_pair = (writer: CWriter, helper: usize, id: ExprId) CWriter {
-        writer.runtime_name(helper).text(CText.open_paren).operand_temp_name(id, IrTemporarySlot.first)
-            .text(CText.comma_space).operand_temp_name(id, IrTemporarySlot.second)
+    open_runtime_pair = (writer: CompilerTextBuffer, helper: usize, id: ExprId) CompilerTextBuffer {
+        writer.runtime_name(helper).open_paren().operand_temp_name(id, IrTemporarySlot.first)
+            .comma_space().operand_temp_name(id, IrTemporarySlot.second)
     },
 
-    binary = (writer: CWriter, id: ExprId, op: BinaryOp, input_type: TypeId) CWriter {
+    binary = (writer: CompilerTextBuffer, id: ExprId, op: BinaryOp, input_type: TypeId) CompilerTextBuffer {
         op ?
-            | .Equal => writer.infix(id, CText.equal)
-            | .NotEqual => writer.infix(id, CText.not_equal)
-            | .LessThan => writer.infix(id, CText.less)
-            | .BitAnd => writer.infix(id, CText.bit_and)
-            | .BitOr => writer.infix(id, CText.bit_or)
-            | .Add => writer.arithmetic(id, input_type, RuntimeHelper.unsigned_add, RuntimeHelper.signed_add, CText.plus)
-            | .Subtract => writer.arithmetic(id, input_type, RuntimeHelper.usize_subtract, RuntimeHelper.signed_sub, CText.minus)
-            | .Multiply => writer.arithmetic(id, input_type, RuntimeHelper.usize_multiply, RuntimeHelper.signed_mul, CText.times)
-            | .Divide => writer.arithmetic(id, input_type, RuntimeHelper.unsigned_divide, RuntimeHelper.signed_div, CText.divide)
-            | .Remainder => writer.arithmetic(id, input_type, RuntimeHelper.usize_remainder, RuntimeHelper.signed_rem, CText.empty)
+            | .Add => writer.arithmetic(id, input_type, RuntimeHelper.unsigned_add, RuntimeHelper.signed_add, op)
+            | .Subtract => writer.arithmetic(id, input_type, RuntimeHelper.usize_subtract, RuntimeHelper.signed_sub, op)
+            | .Multiply => writer.arithmetic(id, input_type, RuntimeHelper.usize_multiply, RuntimeHelper.signed_mul, op)
+            | .Divide => writer.arithmetic(id, input_type, RuntimeHelper.unsigned_divide, RuntimeHelper.signed_div, op)
+            | .Remainder => writer.arithmetic(id, input_type, RuntimeHelper.usize_remainder, RuntimeHelper.signed_rem, op)
+            | _ => writer.infix(id, infix_operator(op))
     },
 
-    arithmetic = (writer: CWriter, id: ExprId, ty: TypeId, unsigned: usize, signed: usize,
-                  operator: Slice<u8>) CWriter {
-        ty.is_float() ? writer.uses(RuntimeRequirements.floating).infix(id, operator)
+    arithmetic = (writer: CompilerTextBuffer, id: ExprId, ty: TypeId, unsigned: usize, signed: usize,
+                  op: BinaryOp) CompilerTextBuffer {
+        ty.is_float() ? writer.uses(RuntimeRequirements.floating).infix(id, infix_operator(op))
         helper = ty.is_signed() ? | true => signed | false => unsigned;
         pair = writer.open_runtime_pair(helper, id);
         (helper == RuntimeHelper.unsigned_add || helper == RuntimeHelper.usize_multiply) ?
-            pair.text(CText.comma_space).text(unsigned_limit(ty)).text(CText.close_paren)
+            pair.comma_space().append_text(unsigned_limit(ty)).close_paren()
         ty.is_signed() && helper != RuntimeHelper.signed_rem ?
-            pair.text(CText.comma_space).unsigned(ty.integer_limit()).text(CText.close_paren)
-        pair.text(CText.close_paren)
+            pair.comma_space().append_unsigned(ty.integer_limit()).close_paren()
+        pair.close_paren()
     },
 
-    infix = (writer: CWriter, id: ExprId, operator: Slice<u8>) CWriter {
-        left = writer.text(CText.open_paren).operand_temp_name(id, IrTemporarySlot.first);
-        left.text(operator).operand_temp_name(id, IrTemporarySlot.second).text(CText.close_paren)
+    infix = (writer: CompilerTextBuffer, id: ExprId, operator: Slice<u8>) CompilerTextBuffer {
+        left = writer.open_paren().operand_temp_name(id, IrTemporarySlot.first);
+        left.append_text(operator).operand_temp_name(id, IrTemporarySlot.second).close_paren()
     },
 
-    record_temp_name = (writer: CWriter, id: ExprId) CWriter {
-        writer.numbered(CText.record_temporary_prefix, id.index)
+    record_temp_name = (writer: CompilerTextBuffer, id: ExprId) CompilerTextBuffer {
+        writer.append_number(CText.record_temporary_prefix, id.index)
     },
 
-    prepare_record = (writer: CWriter, body: Ptr<LoweredBody>,
-                      id: ExprId, type_id: TypeId, arguments: Arguments, depth: usize) CWriter {
+    prepare_record = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                      id: ExprId, type_id: TypeId, arguments: Arguments, depth: usize) CompilerTextBuffer {
         body.table.record_for(type_id) ? .Some(record) =>
             writer.declare_record(body.table, type_id, id, depth).record_fields(body, id, arguments, record, depth)
         writer.fail()
     },
 
-    record_fields = (writer: CWriter, body: Ptr<LoweredBody>,
-                     id: ExprId, arguments: Arguments, record: CheckedSignature, depth: usize) CWriter {
+    record_fields = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     id: ExprId, arguments: Arguments, record: CheckedSignature, depth: usize) CompilerTextBuffer {
         names = body.table.sources().declaration_source(record);
         output ::= writer;
         index :: usize = 0;
-        while(index < arguments.count && !output.buffer.failed, {
+        while(index < arguments.count && !output.failed, {
             argument = body.argument(arguments, index);
             field = body.table.field(record.record, argument.slot);
             ready = output.prepare_value(body, argument.value, depth);
@@ -951,78 +1008,79 @@ CWriter = {
         output
     },
 
-    field = (writer: CWriter, body: Ptr<LoweredBody>,
-             field: FieldRef) CWriter {
+    field = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+             field: FieldRef) CompilerTextBuffer {
         body.table.record_for(body.table.record_value_type(field.receiver_type)) ? .Some(record) =>
             writer.record_projection(body, field, record)
         writer.fail()
     },
 
-    record_projection = (writer: CWriter, body: Ptr<LoweredBody>, field: FieldRef, record: CheckedSignature) CWriter {
+    record_projection = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, field: FieldRef, record: CheckedSignature) CompilerTextBuffer {
         name = body.table.field(record.record, field.slot).name;
-        receiver = writer.text(CText.open_paren).expression(body, field.receiver);
+        receiver = writer.open_paren().expression(body, field.receiver);
         borrowed = body.table.is_record_borrow(field.receiver_type);
-        receiver.text(CText.close_paren).text(choose_text(borrowed, CText.borrowed_field_access, CText.record_field_access))
-            .span(body.table.sources().declaration_source(record), name)
+        receiver.close_paren().append_choice(borrowed, CText.borrowed_field_access, CText.record_field_access)
+            .append_span(body.table.declaration_source(record), name)
     },
 
-    parameter = (writer: CWriter, index: usize) CWriter {
-        writer.numbered(CText.parameter_prefix, index)
+    parameter = (writer: CompilerTextBuffer, index: usize) CompilerTextBuffer {
+        writer.append_number(CText.parameter_prefix, index)
     },
 
-    optional_type_name = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) CWriter {
-        (type_id.index == TypeCode.optional_word) ? writer.uses(RuntimeRequirements.optional_word).text(CText.optional_word_c_type)
-        (type_id.index == TypeCode.optional_usize) ? writer.uses(RuntimeRequirements.optional_usize).text(CText.optional_usize_c_type)
+    optional_type_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
+        (type_id.index == TypeCode.optional_unit) ? writer.use_text(RuntimeRequirements.optional_unit, CText.optional_unit_c_type)
+        (type_id.index == TypeCode.optional_word) ? writer.use_text(RuntimeRequirements.optional_word, CText.optional_word_c_type)
+        (type_id.index == TypeCode.optional_usize) ? writer.use_text(RuntimeRequirements.optional_usize, CText.optional_usize_c_type)
         signatures.record_for(signatures.record_value_type(type_id)) ? .Some(record) =>
-            writer.text(CText.optional_record_prefix).nominal_name(signatures, record)
+            writer.append_text(CText.optional_record_prefix).nominal_name(signatures, record)
         writer.fail()
     },
 
-    optional_value = (writer: CWriter, body: Ptr<LoweredBody>,
-                      payload: ExprId, type_id: TypeId) CWriter {
+    optional_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                      payload: ExprId, type_id: TypeId) CompilerTextBuffer {
         present = payload.index != 0;
         address = type_id.index == TypeCode.optional_address;
         address && present ? writer.expression(body, payload)
-        address ? writer.text(CText.null)
-        cast = writer.text(CText.open_paren).optional_type_name(body.table, type_id).text(CText.close_paren);
-        !present ? cast.text(CText.zero_initializer)
-        cast.text(CText.some_value_open).expression(body, payload).text(CText.initializer_end)
+        address ? writer.append_text(CText.null)
+        cast = writer.open_paren().optional_type_name(body.table, type_id).close_paren();
+        !present ? cast.append_text(CText.zero_initializer)
+        cast.append_text(CText.some_value_open).expression(body, payload).append_text(CText.initializer_end)
     },
 
-    begin_result_value = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId, tag: usize) CWriter {
+    begin_result_value = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId, tag: usize) CompilerTextBuffer {
         signatures.result_cases(type_id) ? .Some(cases) => writer.begin_result_constructor(signatures, cases, tag)
         writer.fail()
     },
 
-    begin_result_constructor = (writer: CWriter, signatures: Ptr<SignatureTable>, cases: ResultCases, tag: usize) CWriter {
-        writer.text(CText.open_paren).result_type_name(signatures, cases).text(CText.close_paren).text(result_initializer(tag))
+    begin_result_constructor = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, cases: ResultCases, tag: usize) CompilerTextBuffer {
+        writer.open_paren().result_type_name(signatures, cases).close_paren().append_text(result_initializer(tag))
     },
 
-    write_record_bytes = (writer: CWriter, body: Ptr<LoweredBody>,
-                          value: ExprId) CWriter {
-        writer.uses(RuntimeRequirements.slice).text(CText.record_bytes_open).expression(body, value)
-            .text(CText.address_sizeof).expression(body, value).text(CText.slice_end)
+    write_record_bytes = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                          value: ExprId) CompilerTextBuffer {
+        writer.use_text(RuntimeRequirements.slice, CText.record_bytes_open).expression(body, value)
+            .append_text(CText.address_sizeof).expression(body, value).append_text(CText.slice_end)
     },
 
-    write_record_at = (writer: CWriter, signatures: Ptr<SignatureTable>,
-                       id: ExprId, type_id: TypeId) CWriter {
-        copied = writer.text(CText.open_paren).runtime_name(RuntimeHelper.record_at)
-            .text(CText.pointer_argument).record_temp_name(id).text(CText.close_paren)
-            .text(CText.sizeof_argument).record_temp_name(id).text(CText.close_paren)
-            .text(CText.comma_space).operand_temp_name(id, IrTemporarySlot.first)
-            .text(CText.comma_space).operand_temp_name(id, IrTemporarySlot.second).text(CText.argument_end);
+    write_record_at = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                       id: ExprId, type_id: TypeId) CompilerTextBuffer {
+        copied = writer.open_paren().runtime_name(RuntimeHelper.record_at)
+            .append_text(CText.pointer_argument).record_temp_name(id).close_paren()
+            .append_text(CText.sizeof_argument).record_temp_name(id).close_paren()
+            .comma_space().operand_temp_name(id, IrTemporarySlot.first)
+            .comma_space().operand_temp_name(id, IrTemporarySlot.second).append_text(CText.argument_end);
         signatures.needs_tag_validation(type_id) ? copied.checked_record_at(signatures, id, type_id)
-        copied.record_temp_name(id).text(CText.close_paren)
+        copied.record_temp_name(id).close_paren()
     },
 
-    checked_record_at = (writer: CWriter, signatures: Ptr<SignatureTable>, id: ExprId, type_id: TypeId) CWriter {
-        path = empty_writer(signatures).record_temp_name(id);
-        writer.record_checks(signatures, path, type_id).record_temp_name(id).text(CText.close_paren)
+    checked_record_at = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, id: ExprId, type_id: TypeId) CompilerTextBuffer {
+        path = compiler_text_buffer(signatures.mem()).record_temp_name(id);
+        writer.record_checks(signatures, path, type_id).record_temp_name(id).close_paren()
     },
 
-    record_checks = (writer: CWriter, signatures: Ptr<SignatureTable>, path: CWriter, type_id: TypeId) CWriter {
-        failed = path.buffer.failed;
-        bytes = path.buffer.into_bytes();
+    record_checks = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, path: CompilerTextBuffer, type_id: TypeId) CompilerTextBuffer {
+        failed = path.failed;
+        bytes = path.into_bytes();
         result = failed ?
             | true => writer.fail()
             | false => writer.value_checks(signatures, bytes.slice(), type_id);
@@ -1030,17 +1088,17 @@ CWriter = {
         result
     },
 
-    value_checks = (writer: CWriter, signatures: Ptr<SignatureTable>, path: Slice<u8>, type_id: TypeId) CWriter {
+    value_checks = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, path: Slice<u8>, type_id: TypeId) CompilerTextBuffer {
         signatures.record_for(type_id) ? .Some(record) => writer.nominal_checks(signatures, path, record)
         writer
     },
 
-    nominal_checks = (writer: CWriter, signatures: Ptr<SignatureTable>, path: Slice<u8>,
-                      record: CheckedSignature) CWriter {
+    nominal_checks = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, path: Slice<u8>,
+                      record: CheckedSignature) CompilerTextBuffer {
         variant = record.is_variant();
         output ::= variant ? | true => writer.tag_check(path, record.constants.count) | false => writer;
         index :: usize = 0;
-        while(index < record.record.count && !output.buffer.failed, {
+        while(index < record.record.count && !output.failed, {
             field = signatures.field(record.record, index);
             output = signatures.needs_tag_validation(field.type_id) ?
                 | true => output.member_checks(signatures, path, record, index, field)
@@ -1051,47 +1109,47 @@ CWriter = {
     },
 
     // Only read a union member after its parent tag has matched.
-    member_checks = (writer: CWriter, signatures: Ptr<SignatureTable>, path: Slice<u8>,
-                     record: CheckedSignature, tag: usize, field: CheckedRecordField) CWriter {
-        base = empty_writer(signatures).text(path);
+    member_checks = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, path: Slice<u8>,
+                     record: CheckedSignature, tag: usize, field: CheckedRecordField) CompilerTextBuffer {
+        base = compiler_text_buffer(signatures.mem()).append_text(path);
         !record.is_variant() ? writer.record_checks(signatures,
             base.record_field_name(signatures.declaration_source(record), field.name), field.type_id)
-        payload = base.text(CText.value_access).variant_payload_member(tag, false);
-        test = writer.text(CText.open_paren).text(path).numbered(CText.tag_equal, tag);
-        test.text(CText.conditional).record_checks(signatures, payload, field.type_id).text(CText.variant_check_end)
+        payload = base.append_text(CText.value_access).variant_payload_member(tag, false);
+        test = writer.open_paren().append_text(path).append_number(CText.tag_equal, tag);
+        test.append_text(CText.conditional).record_checks(signatures, payload, field.type_id).append_text(CText.variant_check_end)
     },
 
-    tag_check = (writer: CWriter, path: Slice<u8>, count: usize) CWriter {
-        writer.uses(RuntimeRequirements.validate_tags).text(CText.check_record_tag_open)
-            .text(path).text(CText.tag_member).text(CText.comma_space).unsigned(count).text(CText.argument_end)
+    tag_check = (writer: CompilerTextBuffer, path: Slice<u8>, count: usize) CompilerTextBuffer {
+        writer.use_text(RuntimeRequirements.validate_tags, CText.check_record_tag_open)
+            .append_text(path).append_text(CText.tag_member).comma_space().append_unsigned(count).append_text(CText.argument_end)
     },
 
-    prepare_replace = (writer: CWriter, body: Ptr<LoweredBody>,
-                       id: ExprId, op: IrReplace, depth: usize) CWriter {
+    prepare_replace = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       id: ExprId, op: IrReplace, depth: usize) CompilerTextBuffer {
         replacement = writer.write_operand_plan(body, id, depth, IrTemporarySlot.first, op.replacement);
         ready = replacement.prepare_value(body, op.place, depth);
-        saved = ready.c_type(body.table, op.replacement.temporary_type).record_temp_name(id).text(CText.assignment);
+        saved = ready.c_type(body.table, op.replacement.temporary_type).record_temp_name(id).assignment();
         old = saved.replace_place(body, op.place);
-        place = old.text(CText.end_statement).indent(depth).replace_place(body, op.place);
-        place.text(CText.assignment).operand_temp_name(id, IrTemporarySlot.first).text(CText.end_statement).indent(depth)
+        place = old.end_statement().indent(depth).replace_place(body, op.place);
+        place.assignment().operand_temp_name(id, IrTemporarySlot.first).end_statement().indent(depth)
     },
 
-    replace_place = (writer: CWriter, body: Ptr<LoweredBody>,
-                     receiver: ExprId) CWriter {
-        writer.text_if(CText.dereference, body.table.is_record_borrow(body.type_of(receiver))).expression(body, receiver)
+    replace_place = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     receiver: ExprId) CompilerTextBuffer {
+        writer.append_if(CText.dereference, body.table.is_record_borrow(body.type_of(receiver))).expression(body, receiver)
     },
 
-    expression = (writer: CWriter, body: Ptr<LoweredBody>, id: ExprId) CWriter {
+    expression = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
         expr = body.expr(id);
+        expr.type_id.index == TypeCode.unit && unit_reference(expr.node) ? writer.append_text(CText.unit)
         expr.node ?
             | .Parameter(index) => writer.parameter(index)
-            | .Decimal(literal) => writer.span(body.source, literal.span).text_if(CText.float_suffix, expr.type_id.index == TypeCode.f32)
+            | .Decimal(literal) => writer.append_span(body.source, literal.span).append_if(CText.float_suffix, expr.type_id.index == TypeCode.f32)
             | .Negate(value) => writer.negate(body, value, expr.type_id)
             | .Integer(value) => writer.integer(value, expr.type_id)
             | .Tagged(value) => writer.tagged_value(body, expr.type_id, value)
-            | .ByteArray(span) => writer.byte_literal(body, array_bytes(span))
             | .Consume(value) => writer.expression(body, value)
-            | .StaticBytes(bytes) => writer.byte_literal(body, body.string_bytes(bytes))
+            | .Constant(key) => writer.constant_value(body.constants, key, false)
             | .Local(local) => writer.local_name(body, local.name)
             | .Call(plan) => writer.call(body, id, plan)
             | .Replace(_) => writer.record_temp_name(id)
@@ -1100,245 +1158,244 @@ CWriter = {
             | .Record(_) => writer.record_temp_name(id)
             | .Field(field) => writer.field(body, field)
             | .Binary(binary) => writer.binary(id, binary.op, body.type_of(binary.left))
-            | .SliceLength(slice) => writer.expression(body, slice).text(CText.slice_length_member)
-            | .SliceIndex(_) => writer.open_runtime_pair(RuntimeHelper.slice_index, id).text(CText.close_paren)
+            | .SliceLength(slice) => writer.expression(body, slice).append_text(CText.slice_length_member)
+            | .SliceIndex(_) => writer.open_runtime_pair(RuntimeHelper.slice_index, id).close_paren()
             | .RecordAt(_) => writer.write_record_at(body.table, id, expr.type_id)
             | .RecordBytes(value) => writer.write_record_bytes(body, value)
             | .Try(attempt) => writer.result_temp_payload(attempt.operand.value, CText.result_ok)
             | .Select(_) => writer.operand_temp_name(id, IrTemporarySlot.first)
-            | .Borrow(value) => writer.text(CText.address_open).expression(body, value).text(CText.close_paren)
-            | .Unit => writer.text(CText.unit)
+            | .Borrow(value) => writer.append_text(CText.address_open).expression(body, value).close_paren()
+            | .Unit => writer.append_text(CText.unit)
             | .Branch(_) => writer.operand_temp_name(id, IrTemporarySlot.first)
-            | .Not(value) => writer.text(CText.logical_not).expression(body, value)
+            | .Not(value) => writer.append_text(CText.logical_not).expression(body, value)
     },
 
-    tagged_value = (writer: CWriter, body: Ptr<LoweredBody>,
-                    type_id: TypeId, value: Tagged) CWriter {
+    tagged_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                    type_id: TypeId, value: Tagged) CompilerTextBuffer {
+        value.payload.index != 0 && body.type_of(value.payload).index == TypeCode.unit ?
+            writer.unit_success(body, type_id, value.payload)
         value.family ?
             | .Optional => writer.optional_value(body, value.payload, type_id)
             | .Result => writer.begin_result_value(body.table, type_id, value.tag)
-                .expression(body, value.payload).text(CText.initializer_end)
+                .expression(body, value.payload).append_text(CText.initializer_end)
             | .Variant => writer.variant_value(body, type_id, value)
     },
 
-    variant_value = (writer: CWriter, body: Ptr<LoweredBody>, type_id: TypeId, variant: Tagged) CWriter {
+    unit_success = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, type_id: TypeId, payload: ExprId) CompilerTextBuffer {
+        evaluate = !unit_reference(body.expr(payload).node);
+        ready = evaluate ?
+            | true => writer.open_paren().expression(body, payload).comma_space()
+            | false => writer;
+        tag = choose_text(type_id.index == TypeCode.optional_unit, CText.unit_some, CText.unit_ok);
+        ready.open_paren().c_type(body.table, type_id).close_paren()
+            .append_text(tag).append_if(CText.close_paren, evaluate)
+    },
+
+    variant_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, type_id: TypeId, variant: Tagged) CompilerTextBuffer {
         body.table.record_for(type_id) ? .Some(record) =>
             writer.variant_literal(body, record, variant)
         writer.fail()
     },
 
-    variant_literal = (writer: CWriter, body: Ptr<LoweredBody>, variant: CheckedSignature, value: Tagged) CWriter {
-        type_name = writer.text(CText.open_paren).record_type_name(body.table, variant);
+    variant_literal = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, variant: CheckedSignature, value: Tagged) CompilerTextBuffer {
+        type_name = writer.open_paren().record_type_name(body.table, variant);
         compact = variant_uses_present(body.table, variant);
         prefix = choose_text(compact, CText.presence_initializer, CText.tag_initializer);
         has_payload = value.payload.index != 0;
         tag = compact ? | true => has_payload.as_usize() | false => value.tag;
-        tagged = type_name.numbered(prefix, tag);
-        !has_payload ? tagged.text(CText.initializer_end)
-        member = tagged.text(CText.payload_initializer).variant_payload_member(value.tag, compact);
-        payload = member.text(CText.assignment).expression(body, value.payload);
-        payload.text(CText.initializer_end)
+        tagged = type_name.append_number(prefix, tag);
+        !has_payload ? tagged.append_text(CText.initializer_end)
+        member = tagged.append_text(CText.payload_initializer).variant_payload_member(value.tag, compact);
+        payload = member.assignment().expression(body, value.payload);
+        payload.append_text(CText.initializer_end)
     },
 
-    variant_payload_member = (writer: CWriter, tag: usize, compact: bool) CWriter {
+    variant_payload_member = (writer: CompilerTextBuffer, tag: usize, compact: bool) CompilerTextBuffer {
         compact ? writer
-        writer.text(CText.member).numbered(CText.variant_case_member, tag)
+        writer.append_text(CText.member).append_number(CText.variant_case_member, tag)
     },
 
-    byte_literal = (writer: CWriter, body: Ptr<LoweredBody>, bytes: LiteralBytes) CWriter {
-        output ::= writer.uses(RuntimeRequirements.slice).text(CText.byte_string_open);
-        offset ::= bytes.span.begin;
-        while(offset < bytes.span.end && !output.buffer.failed, {
-            byte = bytes.read(body, offset);
-            (byte.width == 0) ? output.fail()
-            // Keep verbatim source runs intact. Array bytes always use octal.
-            plain = bytes.from_source && verbatim_byte(bytes.source[offset]);
-            start = offset;
-            offset = offset + byte.width;
-            while(plain && offset < bytes.span.end && verbatim_byte(bytes.source[offset]), { offset = offset + 1; });
-            output = plain ?
-                | true => CWriter(buffer: output.buffer.append_range(bytes.source, start, offset - start))
-                | false => output.byte_escape(byte.value);
-        });
-        output.numbered(CText.byte_string_end, bytes.length).text(CText.byte_slice_end)
+    constant_value = (writer: CompilerTextBuffer, pool: Ptr<Constants>, id: ConstantId, table_entry: bool) CompilerTextBuffer {
+        span = pool.span(id);
+        prefix = choose_text(table_entry, CText.slice_entry_open, CText.byte_string_open);
+        writer.uses(RuntimeRequirements.slice).append_number(prefix, id.index)
+            .append_number(CText.byte_string_end, span.end - span.begin)
+            .append_choice(table_entry, CText.slice_entry_end, CText.byte_slice_end)
     },
 
-    byte_escape = (writer: CWriter, byte: usize) CWriter {
-        escape = writer.buffer.append_text(CText.octal_escape);
-        digits = escape.append_range(CText.octal_digits, byte / 64, 1)
-            .append_range(CText.octal_digits, (byte / 8) % 8, 1).append_range(CText.octal_digits, byte % 8, 1);
-        CWriter(buffer: digits)
-    },
-
-    local_declaration = (writer: CWriter, body: Ptr<LoweredBody>, declaration: Assignment, depth: usize) CWriter {
+    local_declaration = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, declaration: Assignment, depth: usize) CompilerTextBuffer {
         prepared = writer.prepare_value(body, declaration.value, depth);
         prepared.c_type(body.table, declaration.type_id).write_assignment(body, declaration)
     },
 
-    boolean_test = (writer: CWriter, body: Ptr<LoweredBody>,
-                    subject: ExprId, depth: usize) CWriter {
+    boolean_test = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                    subject: ExprId, depth: usize) CompilerTextBuffer {
         prepared = writer.prepare_value(body, subject, depth);
         // Comparisons already provide the parentheses required by C's if.
         body.expr(subject).node ?
-            | .Binary(_) => prepared.text(CText.if_keyword).expression(body, subject).text(CText.body_open)
-            | _ => prepared.text(CText.if_open).expression(body, subject).text(CText.condition_end)
+            | .Binary(_) => prepared.append_text(CText.if_keyword).expression(body, subject).open_block()
+            | _ => prepared.append_text(CText.if_open).expression(body, subject).begin_body()
     },
 
-    match_binding = (writer: CWriter, body: Ptr<LoweredBody>,
-                     subject: ExprId, binding: PayloadBinding, access: PayloadAccess, depth: usize) CWriter {
-        (binding.name.end == 0 || !body.uses_local_after(binding.name, subject)) ? writer
+    match_binding = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     subject: ExprId, binding: PayloadBinding, access: PayloadAccess, depth: usize) CompilerTextBuffer {
+        (binding.type_id.index == TypeCode.unit || binding.name.end == 0 || !body.uses_local_after(binding.name, subject)) ? writer
         typed = writer.indent(depth).c_type(body.table, binding.type_id);
-        typed.local_name(body, binding.name).text(CText.assignment).result_temp(subject).payload_member(access).text(CText.end_statement)
+        typed.local_name(body, binding.name).assignment().result_temp(subject).payload_member(access).end_statement()
     },
 
-    payload_member = (writer: CWriter, access: PayloadAccess) CWriter {
+    payload_member = (writer: CompilerTextBuffer, access: PayloadAccess) CompilerTextBuffer {
         access ?
-            | .Optional => writer.text(CText.value_access)
-            | .Result(slot) => writer.text(CText.result_payload).text(choose_text(slot == ResultSlot.ok, CText.result_ok, CText.result_error))
-            | .Variant(field) => writer.text(CText.value_access).variant_payload_member(field.tag, field.compact)
+            | .Optional => writer.append_text(CText.value_access)
+            | .Result(slot) => writer.append_text(CText.result_payload).append_choice(slot == ResultSlot.ok, CText.result_ok, CText.result_error)
+            | .Variant(field) => writer.append_text(CText.value_access).variant_payload_member(field.tag, field.compact)
     },
 
-    address_guard = (writer: CWriter, body: Ptr<LoweredBody>,
-                     guard: IrGuard, depth: usize) CWriter {
-        scope = writer.text(CText.block_open);
+    address_guard = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     guard: IrGuard, depth: usize) CompilerTextBuffer {
+        scope = writer.append_text(CText.block_open);
         binding = guard.test.binding;
         declaration = Assignment(type_id: binding.type_id, name: binding.name, value: guard.test.subject.value, writable: 0);
         payload = scope.indent(depth + 1).local_declaration(body, declaration, depth + 1);
-        open = payload.indent(depth + 1).text(CText.if_open);
+        open = payload.indent(depth + 1).append_text(CText.if_open);
         condition = open.local_name(body, binding.name);
-        condition.text(CText.condition_end).guard_branch(body, guard, depth + 1).indent(depth).text(CText.block_end)
+        condition.begin_body().guard_branch(body, guard, depth + 1).indent(depth).close_block()
     },
 
-    guard_branch = (writer: CWriter, body: Ptr<LoweredBody>,
-                    guard: IrGuard, depth: usize) CWriter {
+    guard_branch = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                    guard: IrGuard, depth: usize) CompilerTextBuffer {
         returned = guard.block.index == 0 ?
             | true => writer.indent(depth + 1).write_prepared_return(body, guard.result, depth + 1)
             | false => writer.write_statements(body, guard.block, depth + 1);
-        returned.indent(depth).text(CText.block_end)
+        returned.indent(depth).close_block()
     },
 
-    result_temp = (writer: CWriter, subject: ExprId) CWriter {
-        writer.numbered(CText.result_temp_prefix, subject.index)
+    result_temp = (writer: CompilerTextBuffer, subject: ExprId) CompilerTextBuffer {
+        writer.append_number(CText.result_temp_prefix, subject.index)
     },
 
-    prepare_match_subject = (writer: CWriter, body: Ptr<LoweredBody>,
-                             subject: IrCapture, depth: usize) CWriter {
+    prepare_match_subject = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                             subject: IrCapture, depth: usize) CompilerTextBuffer {
         ready = writer.prepare_value(body, subject.value, depth);
         typed = ready.c_type(body.table, subject.type_id);
         typed.result_temp(subject.value).assign_value(body, subject.value).indent(depth)
     },
 
-    result_temp_payload = (writer: CWriter, subject: ExprId, member: Slice<u8>) CWriter {
-        writer.result_temp(subject).text(CText.result_payload).text(member)
+    result_temp_payload = (writer: CompilerTextBuffer, subject: ExprId, member: Slice<u8>) CompilerTextBuffer {
+        writer.result_temp(subject).append_text(CText.result_payload).append_text(member)
     },
 
-    selection_test = (writer: CWriter, body: Ptr<LoweredBody>,
-                      test: IrTest, depth: usize) CWriter {
+    selection_test = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                      test: IrTest, depth: usize) CompilerTextBuffer {
         test.kind ?
             | .Boolean => writer.boolean_test(body, test.subject.value, depth)
+            | .Result => writer.test_result(body, test.subject, depth, CText.result_is_ok)
             | _ => writer.test_result(body, test.subject, depth, CText.optional_present)
     },
 
-    test_result = (writer: CWriter, body: Ptr<LoweredBody>,
-                   subject: IrCapture, depth: usize, condition: Slice<u8>) CWriter {
+    test_result = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   subject: IrCapture, depth: usize, condition: Slice<u8>) CompilerTextBuffer {
         prepared = writer.prepare_match_subject(body, subject, depth);
-        prepared.text(CText.if_open).result_temp(subject.value).text(condition).text(CText.condition_end)
+        prepared.append_text(CText.if_open).result_temp(subject.value).append_text(condition).begin_body()
     },
 
-    write_operand_plan = (writer: CWriter, body: Ptr<LoweredBody>, id: ExprId, depth: usize, slot: usize, operand: IrOperand) CWriter {
+    write_operand_plan = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId, depth: usize,
+                          slot: usize, operand: IrOperand) CompilerTextBuffer {
         prepared = writer.prepare_value(body, operand.value, depth);
         (operand.temporary_type.index == 0) ? prepared
         typed = prepared.c_type(body.table, operand.temporary_type);
         typed.operand_temp_name(id, slot).assign_value(body, operand.value).indent(depth)
     },
 
-    compact_variant_tag = (writer: CWriter, present: usize) CWriter {
-        positive = writer.numbered(CText.optional_tag, present);
-        positive.numbered(CText.otherwise, 1 - present)
+    compact_variant_tag = (writer: CompilerTextBuffer, present: usize) CompilerTextBuffer {
+        positive = writer.append_number(CText.optional_tag, present);
+        positive.append_number(CText.otherwise, 1 - present)
     },
 
-    unused_parameters = (writer: CWriter, parameters: Parameters, body: Ptr<LoweredBody>) CWriter {
+    unused_parameters = (writer: CompilerTextBuffer, parameters: Parameters, body: Ptr<LoweredBody>) CompilerTextBuffer {
         output ::= writer;
         index :: usize = 0;
         while(index < parameters.count, {
             output = body.uses_parameter(index) ?
                 | true => output
-                | false => output.indent(1).text(CText.discard).parameter(index).text(CText.end_statement);
+                | false => output.indent(1).append_text(CText.discard).parameter(index).end_statement();
             index = index + 1;
         });
         output
     },
 
-    declare_record = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId,
-                      id: ExprId, depth: usize) CWriter {
-        writer.c_type(signatures, type_id).record_temp_name(id).text(CText.end_statement).indent(depth)
+    declare_record = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId,
+                      id: ExprId, depth: usize) CompilerTextBuffer {
+        writer.c_type(signatures, type_id).record_temp_name(id).end_statement().indent(depth)
     },
 
-    runtime_name = (writer: CWriter, helper: usize) CWriter {
+    runtime_name = (writer: CompilerTextBuffer, helper: usize) CompilerTextBuffer {
         unchecked = RuntimeHelper.heap_view | RuntimeHelper.copy_bytes | RuntimeHelper.store_byte;
         flags = (helper & unchecked) == 0 ? | true => (helper | RuntimeRequirements.abort) | false => helper;
-        writer.uses(flags).text(c_runtime_helper(helper).name)
+        writer.use_text(flags, c_runtime_helper(helper).name)
     },
 
-    runtime_helpers = (writer: CWriter) CWriter {
+    runtime_helpers = (writer: CompilerTextBuffer) CompilerTextBuffer {
         output ::= writer;
         helper ::= RuntimeHelper.slice_index;
-        while(!(RuntimeHelper.signed_negate < helper) && !output.buffer.failed, {
+        while(!(RuntimeHelper.signed_negate < helper) && !output.failed, {
             output = output.runtime_helper(helper);
             helper = helper << 1;
         });
         output
     },
 
-    runtime_helper = (writer: CWriter, helper: usize) CWriter {
-        (writer.buffer.requirements & helper) == 0 ? writer
+    runtime_helper = (writer: CompilerTextBuffer, helper: usize) CompilerTextBuffer {
+        (writer.requirements & helper) == 0 ? writer
         definition = c_runtime_helper(helper);
-        typed = writer.text(CText.internal_linkage).text(c_result_type(definition.result_type));
-        named = typed.text(CText.space).text(definition.name);
+        typed = writer.append_text(CText.internal_linkage).append_text(c_result_type(definition.result_type));
+        named = typed.space().append_text(definition.name);
         (helper == RuntimeHelper.signed_add || helper == RuntimeHelper.signed_sub || helper == RuntimeHelper.signed_mul) ?
-            named.text(CArithmetic.checked_begin).text(definition.body).text(CArithmetic.checked_end)
-        named.text(definition.body)
+            named.append_text(CArithmetic.checked_begin).append_text(definition.body).append_text(CArithmetic.checked_end)
+        named.append_text(definition.body)
     },
 
-    native_includes = (writer: CWriter, signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CWriter {
-        source = signatures.sources().local.text;
+    native_includes = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>) CompilerTextBuffer {
         count = deps.count(signatures);
         output ::= writer;
         slot :: usize = 0;
-        while(slot < count && !output.buffer.failed, {
-            header = signatures.at(deps.index(slot)).native.header;
+        while(slot < count && !output.failed, {
+            signature = signatures.at(deps.index(slot));
+            source = native_source(signatures, signature);
+            header = signature.native.header;
             include = header.end != 0 && !native_header_seen(source, signatures, deps, header, slot);
             output = include ?
-                | true => output.text(CText.include).span(source, header).text(CText.newline)
+                | true => output.append_text(CText.include).append_span(source, header).newline()
                 | false => output;
             slot = slot + 1;
         });
-        output.text(CText.newline)
+        output.newline()
     },
 
-    optional_definition = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) CWriter {
+    optional_definition = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
         (type_id.index == 0) ? writer
         name = writer.optional_type_name(signatures, type_id);
         name.presence_definition(signatures, signatures.optional_payload_type(type_id))
     },
 
-    result_member = (writer: CWriter, signatures: Ptr<SignatureTable>,
-                     type_id: TypeId, name: Slice<u8>) CWriter {
-        writer.indent(2).c_type(signatures, type_id).text(name).text(CText.end_statement)
+    result_member = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>,
+                     type_id: TypeId, name: Slice<u8>) CompilerTextBuffer {
+        type_id.index == TypeCode.unit ? writer
+        writer.indent(2).c_type(signatures, type_id).append_text(name).end_statement()
     },
 
-    result_definition = (writer: CWriter, signatures: Ptr<SignatureTable>, cases: ResultCases) CWriter {
+    result_definition = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, cases: ResultCases) CompilerTextBuffer {
         writer.uses(RuntimeRequirements.result_status).result_type_name(signatures, cases)
-            .text(CText.result_union_open)
+            .append_text(CText.result_union_open)
             .result_member(signatures, cases.ok, CText.result_ok)
             .result_member(signatures, cases.error, CText.result_error)
-            .text(CText.result_type_end)
+            .append_text(CText.result_type_end)
     },
 
-    result_types = (writer: CWriter, signatures: Ptr<SignatureTable>) CWriter {
+    result_types = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>) CompilerTextBuffer {
         output ::= writer;
         index :: usize = 0;
-        while(index < signatures.type_slot_count() && !output.buffer.failed, {
+        while(index < signatures.type_slot_count() && !output.failed, {
             type_id = TypeId(index: TypeCode.first_arena_type + index);
             output = output.result_type_at(signatures, type_id);
             index = index + 1;
@@ -1346,52 +1403,53 @@ CWriter = {
         output
     },
 
-    result_type_at = (writer: CWriter, signatures: Ptr<SignatureTable>, type_id: TypeId) CWriter {
+    result_type_at = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
         signatures.result_cases(type_id) ? .Some(cases) => writer.result_definition(signatures, cases)
         writer
     },
 
-    optional_scalar = (writer: CWriter, signatures: Ptr<SignatureTable>, code: usize, flag: usize) CWriter {
-        (writer.buffer.requirements & flag) == 0 ? writer
+    optional_scalar = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, code: usize, flag: usize) CompilerTextBuffer {
+        (writer.requirements & flag) == 0 ? writer
         writer.optional_definition(signatures, TypeId(index: code))
     },
 
-    write_assignment = (writer: CWriter, body: Ptr<LoweredBody>,
-                        assignment: Assignment) CWriter {
+    write_assignment = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                        assignment: Assignment) CompilerTextBuffer {
+        assignment.type_id.index == TypeCode.unit ? writer.write_evaluation(body, assignment.value)
         writer.local_name(body, assignment.name).assign_value(body, assignment.value)
     },
 
-    assign_value = (writer: CWriter, body: Ptr<LoweredBody>, value: ExprId) CWriter {
-        writer.text(CText.assignment).expression(body, value).text(CText.end_statement)
+    assign_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+        writer.assignment().expression(body, value).end_statement()
     },
 
-    write_guard_return = (writer: CWriter, body: Ptr<LoweredBody>,
-                          guard: IrGuard, depth: usize) CWriter {
+    write_guard_return = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                          guard: IrGuard, depth: usize) CompilerTextBuffer {
         test = guard.test;
         test.kind ?
             | .Address => writer.address_guard(body, guard, depth)
             | _ => writer.value_guard(body, guard, depth)
     },
 
-    value_guard = (writer: CWriter, body: Ptr<LoweredBody>, guard: IrGuard, depth: usize) CWriter {
+    value_guard = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard, depth: usize) CompilerTextBuffer {
         test = guard.test;
         open = writer.selection_test(body, test, depth);
         bound = open.match_binding(body, test.subject.value, test.binding, PayloadAccess.Optional(), depth + 1);
         bound.guard_branch(body, guard, depth)
     },
 
-    write_loop = (writer: CWriter, body: Ptr<LoweredBody>,
-                  loop: IrLoop, depth: usize) CWriter {
+    write_loop = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                  loop: IrLoop, depth: usize) CompilerTextBuffer {
         inner = depth + 1;
-        open = writer.text(CText.loop_open);
+        open = writer.append_text(CText.loop_open);
         prepared = open.indent(inner).prepare_value(body, loop.condition, inner);
-        condition = prepared.text(CText.until_open).expression(body, loop.condition);
-        statements = condition.text(CText.until_end).write_statements(body, loop.body, inner);
-        statements.indent(depth).text(CText.block_end)
+        condition = prepared.append_text(CText.until_open).expression(body, loop.condition);
+        statements = condition.append_text(CText.until_end).write_statements(body, loop.body, inner);
+        statements.indent(depth).close_block()
     },
 
-    prepare_value = (writer: CWriter, body: Ptr<LoweredBody>,
-                     result: ExprId, depth: usize) CWriter {
+    prepare_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     result: ExprId, depth: usize) CompilerTextBuffer {
         expr = body.expr(result);
         expr.node ?
             | .Try(attempt) => writer.write_try_guard(body, depth, attempt)
@@ -1405,146 +1463,180 @@ CWriter = {
             | _ => writer.prepare_operands(body, result, depth, body.order(expr.node))
     },
 
-    prepare_operands = (writer: CWriter, body: Ptr<LoweredBody>,
-                        result: ExprId, depth: usize, order: IrOrder) CWriter {
+    prepare_operands = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                        result: ExprId, depth: usize, order: IrOrder) CompilerTextBuffer {
         order ?
             | .OrderedOperands(operands) => writer.write_ordered_pair(body, result, depth, operands)
             | .EvaluateFirst(value) => writer.prepare_value(body, value, depth)
             | .Direct => writer
     },
 
-    write_branch_value = (writer: CWriter, body: Ptr<LoweredBody>,
-                          result: ExprId, value: ExprId, depth: usize) CWriter {
+    write_branch_value = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                          result: ExprId, value: ExprId, depth: usize) CompilerTextBuffer {
         prepared = writer.indent(depth).prepare_value(body, value, depth);
+        body.type_of(value).index == TypeCode.unit ? prepared.write_evaluation(body, value)
         prepared.operand_temp_name(result, IrTemporarySlot.first).assign_value(body, value)
     },
 
-    write_selection = (writer: CWriter, body: Ptr<LoweredBody>,
-                       result: ExprId, matched: IrSelection, depth: usize) CWriter {
-        typed = writer.c_type(body.table, matched.result_type);
-        declared = typed.operand_temp_name(result, IrTemporarySlot.first).text(CText.end_statement);
-        open = declared.indent(depth).selection_test(body, matched.test, depth);
+    write_selection = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       result: ExprId, matched: IrSelection, depth: usize) CompilerTextBuffer {
+        ready = matched.result_type.index == TypeCode.unit ?
+            | true => writer
+            | false => writer.c_type(body.table, matched.result_type).operand_temp_name(result, IrTemporarySlot.first)
+                .end_statement().indent(depth);
+        open = ready.selection_test(body, matched.test, depth);
         inner = depth + 1;
-        bound = open.match_binding(body, matched.test.subject.value, matched.test.binding, PayloadAccess.Optional(), inner);
+        subject = matched.test.subject.value;
+        access = matched.is_result() ? | true => PayloadAccess.Result(ResultSlot.ok) | false => PayloadAccess.Optional();
+        bound = open.match_binding(body, subject, matched.test.binding, access, inner);
         when_true = bound.write_branch_value(body, result, matched.when_true, inner);
-        otherwise = when_true.indent(depth).text(CText.else_open);
-        when_false = otherwise.write_branch_value(body, result, matched.when_false, inner);
-        when_false.indent(depth).text(CText.block_end).indent(depth)
+        otherwise = when_true.indent(depth).append_text(CText.else_open);
+        fallback = otherwise.match_binding(body, subject, matched.error, PayloadAccess.Result(ResultSlot.error), inner);
+        when_false = fallback.write_branch_value(body, result, matched.when_false, inner);
+        when_false.indent(depth).close_block().indent(depth)
     },
 
-    write_branch = (writer: CWriter, body: Ptr<LoweredBody>,
-                    id: ExprId, depth: usize, branch: IrBranch) CWriter {
+    write_branch = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                    id: ExprId, depth: usize, branch: IrBranch) CompilerTextBuffer {
         saved = writer.write_operand_plan(body, id, depth, IrTemporarySlot.first, branch.condition);
-        open = saved.text(CText.if_open);
-        test = open.text_if(CText.logical_not, branch_tests_false(branch.when));
-        taken = test.operand_temp_name(id, IrTemporarySlot.first).text(CText.condition_end);
+        open = saved.append_text(CText.if_open);
+        test = open.append_if(CText.logical_not, branch_tests_false(branch.when));
+        taken = test.operand_temp_name(id, IrTemporarySlot.first).begin_body();
         assigned = taken.write_branch_value(body, id, branch.right, depth + 1);
-        assigned.indent(depth).text(CText.block_end).indent(depth)
+        assigned.indent(depth).close_block().indent(depth)
     },
 
-    write_ordered_pair = (writer: CWriter, body: Ptr<LoweredBody>, id: ExprId, depth: usize, operands: IrOperands) CWriter {
+    write_ordered_pair = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId, depth: usize, operands: IrOperands) CompilerTextBuffer {
         left = writer.write_operand_plan(body, id, depth, IrTemporarySlot.first, operands.left);
         left.write_operand_plan(body, id, depth, IrTemporarySlot.second, operands.right)
     },
 
-    write_try_guard = (writer: CWriter, body: Ptr<LoweredBody>,
-                       depth: usize, attempt: IrTry) CWriter {
+    write_try_guard = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       depth: usize, attempt: IrTry) CompilerTextBuffer {
         open = writer.test_result(body, attempt.operand, depth, CText.result_is_error);
-        returning = open.indent(depth + 1).text(CText.return_value);
+        returning = open.indent(depth + 1).append_text(CText.return_value);
         initializer = returning.begin_result_value(body.table, attempt.return_type, ResultSlot.error);
         payload = initializer.result_temp_payload(attempt.operand.value, CText.result_error);
-        line = payload.text(CText.initializer_statement_end);
-        line.indent(depth).text(CText.block_end).indent(depth)
+        line = payload.append_text(CText.initializer_statement_end);
+        line.indent(depth).close_block().indent(depth)
     },
 
-    write_result_match = (writer: CWriter, body: Ptr<LoweredBody>,
-                          matched: IrMatch, depth: usize) CWriter {
+    write_result_match = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                          matched: IrMatch, depth: usize) CompilerTextBuffer {
         open = writer.test_result(body, matched.subject, depth, CText.result_is_ok);
-        ok = open.write_match_arm(body, matched.subject.value, body.match_arm(matched.arms, ResultSlot.ok).exit, PayloadAccess.Result(ResultSlot.ok), depth + 1);
-        otherwise = ok.indent(depth).text(CText.else_open);
-        error = otherwise.write_match_arm(body, matched.subject.value, body.match_arm(matched.arms, ResultSlot.error).exit, PayloadAccess.Result(ResultSlot.error), depth + 1);
-        error.indent(depth).text(CText.block_end)
+        ok = open.write_match_arm(body, matched.subject.value, body.match_arm(matched.arms, ResultSlot.ok).exit,
+            PayloadAccess.Result(ResultSlot.ok), depth + 1);
+        otherwise = ok.indent(depth).append_text(CText.else_open);
+        error = otherwise.write_match_arm(body, matched.subject.value, body.match_arm(matched.arms, ResultSlot.error).exit,
+            PayloadAccess.Result(ResultSlot.error), depth + 1);
+        error.indent(depth).close_block()
     },
 
-    write_match = (writer: CWriter, body: Ptr<LoweredBody>,
-                   matched: IrMatch, depth: usize) CWriter {
+    write_match = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   matched: IrMatch, depth: usize) CompilerTextBuffer {
         (matched.is_result != 0) ? writer.write_result_match(body, matched, depth)
         type_id = matched.subject.type_id;
         body.table.record_for(type_id) ? .Some(variant) =>
-            writer.write_variant_switch(body, matched, depth, variant)
+            writer.write_variant_match(body, matched, depth, variant)
         writer.fail()
     },
 
-    write_variant_switch = (writer: CWriter, body: Ptr<LoweredBody>,
-                            matched: IrMatch, depth: usize, variant: CheckedSignature) CWriter {
-        prepared = writer.uses(RuntimeRequirements.abort).prepare_match_subject(body, matched.subject, depth);
-        open = prepared.text(CText.switch_open);
-        subject = open.result_temp(matched.subject.value);
-        compact = body.table.compact_variant_tag(variant);
-        tag = (compact < variant.constants.count) ?
-            | true => subject.compact_variant_tag(compact)
-            | false => subject.text(CText.tag_access);
-        output ::= tag.text(CText.condition_end);
+    write_slice_entry = (writer: CompilerTextBuffer, pool: Ptr<Constants>, node: IrNode) CompilerTextBuffer {
+        node ?
+            | .Constant(id) => writer.constant_value(pool, id, true)
+            | _ => writer.fail()
+    },
+
+    write_slice_table = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                         matched: IrMatch, depth: usize) CompilerTextBuffer {
+        output ::= writer.append_text(CText.slice_table_open);
         index :: usize = 0;
-        while(index < matched.arms.count, {
+        while(index < matched.arms.count && !output.failed, {
             arm = body.match_arm(matched.arms, index);
-            numbered = output.write_variant_labels(body, arm.tags, depth + 1);
-            output = numbered.write_variant_arm(body, matched.subject.value, variant, arm, depth + 2);
+            // Source order, variant tags and pooled literal IDs are independent.
+            tag = body.variant_tag(arm.tags, 0);
+            output = output.indent(depth + 1).append_number(CText.slice_entry_index, tag)
+                .write_slice_entry(body.constants, body.expr(arm.exit.result).node);
             index = index + 1;
         });
-        output.indent(depth + 1).text(CText.invalid_variant).indent(depth).text(CText.block_end)
+        subject = matched.subject.value;
+        output.indent(depth).append_text(CText.type_end)
+            .indent(depth).use_text(RuntimeRequirements.validate_tags, CText.check_record_tag_open)
+            .result_temp(subject).append_text(CText.tag_member).comma_space().append_unsigned(matched.arms.count).end_call()
+            .indent(depth).append_text(CText.slice_lookup_open).result_temp(subject).append_text(CText.slice_lookup_end)
     },
 
-    write_variant_arm = (writer: CWriter, body: Ptr<LoweredBody>,
-                         subject: ExprId, variant: CheckedSignature, arm: IrMatchArm, depth: usize) CWriter {
-        scope = writer.indent(depth).text(CText.block_open);
-        access = VariantAccess(tag: body.variant_tag(arm.tags, 0), compact: variant_uses_present(body.table, variant));
-        result = scope.write_match_arm(body, subject, arm.exit, PayloadAccess.Variant(access), depth + 1);
-        result.indent(depth).text(CText.block_end)
-    },
-
-    write_variant_labels = (writer: CWriter, body: Ptr<LoweredBody>, tags: Arguments, depth: usize) CWriter {
-        output ::= writer;
+    write_variant_match = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                           matched: IrMatch, depth: usize, variant: CheckedSignature) CompilerTextBuffer {
+        prepared = writer.uses(RuntimeRequirements.abort).prepare_match_subject(body, matched.subject, depth);
+        use_slice_table(body, matched.arms, variant) ? prepared.write_slice_table(body, matched, depth)
+        open = prepared.append_text(CText.switch_open);
+        subject = open.result_temp(matched.subject.value);
+        present = body.table.compact_variant_tag(variant);
+        compact = present < variant.constants.count;
+        tag = compact ?
+            | true => subject.compact_variant_tag(present)
+            | false => subject.append_text(CText.tag_access);
+        output ::= tag.begin_body();
         index :: usize = 0;
-        while(index < tags.count, {
-            output = output.indent(depth).numbered(CText.case_open, body.variant_tag(tags, index)).text(CText.case_end);
+        while(index < matched.arms.count && !output.failed, {
+            arm = body.match_arm(matched.arms, index);
+            output = output.write_variant_arm(body, matched.subject.value, compact, arm, depth + 1);
             index = index + 1;
         });
-        output
+        output.indent(depth + 1).append_text(CText.invalid_variant).indent(depth).close_block()
     },
 
-    write_match_arm = (writer: CWriter, body: Ptr<LoweredBody>,
-                       subject: ExprId, arm: IrArm, access: PayloadAccess, depth: usize) CWriter {
+    write_variant_arm = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                         subject: ExprId, compact: bool, arm: IrMatchArm, depth: usize) CompilerTextBuffer {
+        first = body.variant_tag(arm.tags, 0);
+        labels ::= writer.indent(depth).append_number(CText.case_open, first);
+        index :: usize = 1;
+        while(index < arm.tags.count && !labels.failed, {
+            labels = labels.append_text(CText.case_end).indent(depth).append_number(CText.case_open, body.variant_tag(arm.tags, index));
+            index = index + 1;
+        });
+        line = labels.colon_space();
+        literal_return(body.expr(arm.exit.result).node) ?
+            line.append_text(CText.return_value).expression(body, arm.exit.result).end_statement()
+        scope = line.append_text(CText.block_open);
+        access = VariantAccess(tag: first, compact: compact);
+        result = scope.write_match_arm(body, subject, arm.exit, PayloadAccess.Variant(access), depth + 1);
+        result.indent(depth).close_block()
+    },
+
+    write_match_arm = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       subject: ExprId, arm: IrArm, access: PayloadAccess, depth: usize) CompilerTextBuffer {
         bound = writer.match_binding(body, subject, arm.binding, access, depth);
         bound.indent(depth).write_prepared_return(body, arm.result, depth)
     },
 
-    write_prepared_return = (writer: CWriter, body: Ptr<LoweredBody>,
-                             value: ExprId, depth: usize) CWriter {
+    write_prepared_return = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                             value: ExprId, depth: usize) CompilerTextBuffer {
         prepared = writer.prepare_value(body, value, depth);
         body.type_of(value).index == TypeCode.unit ? prepared.write_unit_return(body, value, depth)
-        prepared.text(CText.return_value).expression(body, value).text(CText.end_statement)
+        prepared.append_text(CText.return_value).expression(body, value).end_statement()
     },
 
-    write_unit_return = (writer: CWriter, body: Ptr<LoweredBody>,
-                         value: ExprId, depth: usize) CWriter {
-        body.is_unit_literal(value) ? writer.text(CText.return_void)
+    write_unit_return = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                         value: ExprId, depth: usize) CompilerTextBuffer {
+        unit_reference(body.expr(value).node) ? writer.append_text(CText.return_void)
         call = writer.expression(body, value);
-        call.text(CText.end_statement).indent(depth).text(CText.return_void)
+        call.end_statement().indent(depth).append_text(CText.return_void)
     },
 
-    write_evaluation = (writer: CWriter, body: Ptr<LoweredBody>,
-                        value: ExprId) CWriter {
+    write_evaluation = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                        value: ExprId) CompilerTextBuffer {
         discard = body.type_of(value).index != TypeCode.unit;
-        prefix = writer.text_if(CText.discard, discard);
-        prefix.expression(body, value).text(CText.end_statement)
+        prefix = writer.append_if(CText.discard, discard);
+        prefix.expression(body, value).end_statement()
     },
 
-    write_statements = (writer: CWriter, body: Ptr<LoweredBody>,
-                        first: IrFlowId, depth: usize) CWriter {
+    write_statements = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                        first: IrFlowId, depth: usize) CompilerTextBuffer {
         output ::= writer;
         next ::= first;
-        while(next.index != 0 && !output.buffer.failed, {
+        while(next.index != 0 && !output.failed, {
             step = body.flow_step(next);
             output = output.write_statement(body, depth, step);
             next = step.next;
@@ -1552,8 +1644,8 @@ CWriter = {
         output
     },
 
-    write_statement = (writer: CWriter, body: Ptr<LoweredBody>,
-                       depth: usize, statement: IrFlowStep) CWriter {
+    write_statement = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       depth: usize, statement: IrFlowStep) CompilerTextBuffer {
         line = writer.indent(depth);
         statement.node ?
             | .Let(declaration) => line.write_let(body, declaration, depth)
@@ -1565,39 +1657,43 @@ CWriter = {
             | .Return(value) => line.write_prepared_return(body, value, depth)
     },
 
-    write_let = (writer: CWriter, body: Ptr<LoweredBody>,
-                 declaration: Assignment, depth: usize) CWriter {
+    write_let = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                 declaration: Assignment, depth: usize) CompilerTextBuffer {
+        declaration.type_id.index == TypeCode.unit ?
+            writer.prepare_value(body, declaration.value, depth).write_evaluation(body, declaration.value)
         initialized = writer.local_declaration(body, declaration, depth);
         body.uses_local_after(declaration.name, declaration.value) ? initialized
-        discard = initialized.indent(depth).text(CText.discard);
-        discard.local_name(body, declaration.name).text(CText.end_statement)
+        discard = initialized.indent(depth).append_text(CText.discard);
+        discard.local_name(body, declaration.name).end_statement()
     },
-}
+})
 
 write_prelude = (signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>, requirements: usize) CompilerTextBuffer {
     needs_copy = RuntimeHelper.copy_bytes | RuntimeHelper.record_at | RuntimeRequirements.c_string;
     needs_slice = RuntimeRequirements.slice | RuntimeHelper.slice_index | RuntimeHelper.heap_view | needs_copy;
-    includes = compiler_text_buffer(signatures.mem()).uses(requirements).append_text(CText.standard_includes)
+    includes = compiler_text_buffer(signatures.mem()).use_text(requirements, CText.standard_includes)
         .append_helper(RuntimeRequirements.floating, CText.no_contraction)
         .append_helper(RuntimeRequirements.abort, CText.abort_include)
         .append_helper(needs_copy | RuntimeRequirements.c_layout, CText.copy_include)
         .append_helper(RuntimeRequirements.c_layout, CImportText.layout_checks);
-    native = CWriter(buffer: includes).native_includes(signatures, deps);
-    types = native.buffer.append_helper(needs_slice, CText.slice_definition)
+    native = includes.native_includes(signatures, deps);
+    types = native.append_helper(needs_slice, CText.slice_definition)
         .append_helper(RuntimeRequirements.c_string, CImportText.string_helper)
         .append_helper(RuntimeRequirements.result_status, CText.result_status_definition);
-    helpers = CWriter(buffer: types)
+    helpers = types
         .optional_scalar(signatures, TypeCode.optional_word, RuntimeRequirements.optional_word)
         .optional_scalar(signatures, TypeCode.optional_usize, RuntimeRequirements.optional_usize)
+        .optional_scalar(signatures, TypeCode.optional_unit, RuntimeRequirements.optional_unit)
         .runtime_helpers();
-    helpers.buffer.append_helper(RuntimeRequirements.validate_tags, CArithmetic.validate_tag_body)
+    helpers.append_helper(RuntimeRequirements.validate_tags, CArithmetic.validate_tag_body)
 }
 
 native_header_seen = (source: Slice<u8>, signatures: Ptr<SignatureTable>, deps: Ptr<Dependencies>, header: Span, before: usize) bool {
     index :: usize = 0;
     while(index < before, {
-        earlier = signatures.at(deps.index(index)).native.header;
-        earlier.same_name(source, header) ? true
+        earlier = signatures.at(deps.index(index));
+        previous = earlier.native.header;
+        previous.end != 0 && previous.same_name_in(native_source(signatures, earlier), source, header) ? true
         index = index + 1;
     });
     false
@@ -1613,16 +1709,15 @@ C.impl(BackendTrait, {
     include_callees* = (self: Ptr<C>) bool { true },
     supports* = (self: Ptr<C>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
     emit* = (self: MutPtr<C>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
-        writer = CWriter(buffer: self.writer.take(table.mem()));
-        self.writer.save(writer.write_body(table.at(index), body, self.scope.exports(table, index)).buffer)
+        writer = self.writer.take(table.mem());
+        self.writer.save(writer.write_body(table.at(index), body, self.scope.exports(table, index)))
     },
     finish* = (self: C, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
-        binding = deps.unsupported_import(table, ImportAdapter.C());
-        binding.end != 0 ? reject_adapter<C>(self, binding)
-        records = empty_writer(table).record_definitions(table);
-        declarations = records.result_types(table).prototypes(table, deps).buffer;
+        deps.unsupported_import(table, ImportAdapter.C()) ? .Some(error) => reject_adapter<C>(self, error)
+        records = compiler_text_buffer(table.mem()).record_definitions(table);
+        declarations = records.result_types(table).prototypes(table, deps);
         prefix = write_prelude(table, deps, self.writer.requirements | declarations.requirements);
-        prefix.append_writer(declarations).append_writer(self.writer).finish()
+        write_constants(prefix, deps.constants()).append_writer(declarations).append_writer(self.writer).finish()
     },
-    release* = (self: C) () { self.writer.release() }
+    release* = (self: C) void { self.writer.release() }
 })

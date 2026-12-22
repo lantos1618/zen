@@ -4,3 +4,6 @@ read_u16_le*: (bytes: Slice<u8>, offset: usize) Res<u16>
 
 is_valid_utf8*: (bytes: Slice<u8>) bool
 contains_byte*: (bytes: Slice<u8>, byte: u8) bool
+equal*: (left: Slice<u8>, right: Slice<u8>) bool
+// Compare [start, end) with expected. Reversed and out-of-bounds ranges fail.
+equal_range*: (bytes: Slice<u8>, start: usize, end: usize, expected: Slice<u8>) bool

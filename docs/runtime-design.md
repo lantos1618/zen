@@ -2,7 +2,7 @@
 
 [Language reference](language-reference.md) · [Compiler reference](compiler-reference.md)
 
-Zen's runtime design follows bytes from storage through decoding, typed computation, and output. The Zen listings show proposed library APIs.
+Zen's runtime design follows bytes from storage through decoding, typed computation, and output. The writer and copy examples below use the current standard library. Later sections also describe planned APIs.
 
 ## Byte I/O and typed streams
 
@@ -14,27 +14,53 @@ A slice borrows storage. A reader fills storage supplied by its caller, and a wr
 
 The caller chooses the endpoints and adapters. A file, TCP stream, or memory buffer can supply byte I/O. A TLS adapter can accept plaintext bytes and write encrypted records over a connection. An SSE encoder accepts events and writes their wire representation to an HTTP body. An audio stage works with typed sample frames and a bounded queue. Each adapter owns the extra rules for its format. [Linux socket I/O](https://man7.org/linux/man-pages/man7/socket.7.html) · [SSE event format](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream)
 
-### What writing should look like
+### Writing to a file or socket
+
+Import `write_all` from [std.io](../std/io.zh) for concrete writers. When the destination is chosen at runtime, [std.writer](../std/writer.zh) wraps either a file descriptor or a socket. The owner keeps the chosen endpoint open for the call.
 
 ```zen
-emit_frame_summary = (out: MutPtr<Writer>, frame: FrameView, checksum: u8) Res<WriteError> {
-    out.line("kind={frame.kind} flags={frame.flags} bytes={frame.payload.len()} xor={checksum}")
+{write_all, WriteError} = @pkg.std.io
+{FileDescriptor} = @pkg.std.os
+{Socket} = @pkg.std.sock
+{Writer, WriterTarget} = @pkg.std.writer
+
+send = (file: FileDescriptor, socket: Socket, network: bool, bytes: Slice<u8>) Res<void, WriteError> {
+    target = network ?
+        | true => WriterTarget.Network(socket)
+        | false => WriterTarget.File(file);
+    Writer(target: target).write_all(bytes)
 }
 ```
 
-`out` is a borrowed writer. The caller can give the same function a fixed buffer, a growable buffer with an explicit allocator, or a buffered stream. A producer can use a concrete writer when its type is known and a writer interface when the caller chooses the destination at runtime. The signature sketches that interface. Dynamic trait syntax is open.
+When the endpoint is known, `file.write_all(bytes)` and `write_all<FileDescriptor>(file, bytes)` select the same specialization. A user-defined writer implements `WriterTrait`. Its `write_some(text, start, length)` returns `.Some(n)` for the accepted prefix or `.None()` on failure. The shared loop checks the range, skips empty writes, and rejects zero progress or a count larger than requested. `write_range_all` measures `WriteError.accepted` relative to the requested range. The current API does not distinguish a blocked writer from a permanent failure.
 
-| Call | Contract |
+### Copying one chunk
+
+```zen
+{Allocation} = @pkg.std.mem
+{Socket} = @pkg.std.sock
+{CopyStep, copy} = @pkg.std.stream
+{Writer} = @pkg.std.writer
+
+forward = (source: Socket, destination: Writer, storage: Allocation) Res<CopyStep, Allocation> {
+    source.copy(destination, storage)
+}
+```
+
+[std.stream](../std/stream.zh) performs one blocking read per call. It accepts a socket or file descriptor including stdin. The caller supplies a nonempty allocation and keeps its allocator. The return value determines who holds the bytes next.
+
+| Outcome | Next action |
 | --- | --- |
-| `read_some(dst)` | Fill a prefix of a writable byte slice and return the number of bytes initialized. With a nonempty destination, zero means EOF. A nonblocking reader can report that it would block. |
-| `write_some(bytes)` | Accept a prefix of the borrowed bytes and return its length. On a nonempty input, report positive progress or an error such as `WouldBlock` or `Full`. On error the caller still holds the offered slice and the writer has accepted no bytes from that call. |
-| `write(bytes)` or `write("r{index}")` | Write raw bytes or checked formatted text. Success means the writer accepted the entire output. Failure reports how many output bytes it accepted so far. |
-| `line("r{index}")` | Write formatted text followed by one LF. The same progress and error rules apply to the entire line. |
-| `flush()` and `finish()` | A buffered writer flushes pending bytes downstream. A framing adapter can finish its format and report any final error. The caller owns these operations and the endpoint's lifetime. |
+| `.Err(original)` | The buffer was empty or the read failed. Reuse the original allocation or free it. |
+| `.Ok(step)` with `.Copied(n)` | The writer accepted the whole chunk. Use `step.take_storage()` for the next read. |
+| `.Ok(step)` with `.Eof` | Return `step.take_storage()` to its allocator. |
+| `.Ok(step)` with `.WriteFailed(n)` | `step.resume(destination)` retries the suffix starting at byte `n`. To abandon the suffix, take back the storage. |
 
-The whole-output methods return `Res<WriteError>`. `.None` means the writer accepted the output and `.Some(error)` carries the reason and accepted byte count. The lower-level `write_some` returns `Res<usize, WriteError>` because a successful call supplies a count.
+The [actor example](../tests/compiler/stream_client.z) sends a descriptor to a worker. The worker reuses an arena allocation, releases it before resetting the arena and replies on completion. The [retry test](../tests/compiler/writer_client.z) switches destinations after a short write.
 
-The checker resolves interpolation expressions and format specifiers. The standard library writes literal fragments and formats scalars into the selected writer using fixed scratch space where needed. Built-in formatting can run without allocating a temporary string. The destination controls buffering and allocation. For example, `out.line("hash={hash:016x}")` checks the hex format against the type of `hash`.
+### Planned formatting and buffering
+
+A future `out.line("hash={hash:016x}")` could check interpolation at compile time and write the formatted value plus LF with the same progress rules. Buffered adapters would also need explicit flush and finalization operations.
 
 Partial progress matters when a writer fails or would block. A nonblocking adapter can retain the pending encoded bytes and resume from the first byte the writer has yet to accept. To replace a live destination, the caller establishes a boundary, drains or finishes the old adapter, and starts the next stream. To publish a complete generated file, write to a temporary file and rename it after successful finalization. [Go writer interface](https://pkg.go.dev/io#Writer) · [Zig buffering](https://ziglang.org/download/0.15.1/release-notes.html#New-stdIoWriter-and-stdIoReader-API) · [Compiler output contract](compiler-reference.md#52-the-sink-operation)
 
@@ -127,7 +153,7 @@ The [memory interface](../std/mem.zh) uses static dispatch through the allocator
 ```zen
 AllocatorTrait*<A> = {
     allocate: (allocator: MutPtr<A>, layout: Layout) Res<Allocation>,
-    free: (allocator: MutPtr<A>, allocation: Allocation) ()
+    free: (allocator: MutPtr<A>, allocation: Allocation) void
 }
 ```
 
@@ -141,14 +167,14 @@ AllocatorTrait*<A> = {
 
 Each allocator copy carries a direct slot address and a generation. Zen locks only that slot and checks the generation before accessing the region. Opening an arena and returning its last allocation after close use an atomic stack of reusable slots. The byte buffer is freed on final release. Eight machine words per slot stay allocated up to peak demand so a stale handle can safely check its generation. A slot is retired before its generation could wrap.
 
-[Zen](../std/arena.z) manages alignment, capacity, slot reuse and lifetimes. It binds `malloc` and `free` directly. The [native operations](../std/native/atomic_words.c) provide stable atomic words and pointer conversions for the FFI. Run `make check-stdlib` for [arena lifetime and growth](../tests/bootstrap/arena_client.z) and [concurrent use](../tests/bootstrap/check-arena.c). Run `make check-host-buffer` for system allocation and vector checks.
+[Zen](../std/arena.z) manages alignment, capacity, slot reuse and lifetimes. It binds `malloc` and `free` directly. The [native operations](../std/native/atomic_words.c) provide stable atomic words and pointer conversions for the FFI. Run `make check-stdlib` for [arena lifetime and growth](../tests/compiler/arena_client.z) and [concurrent use](../tests/compiler/check-arena.c). Run `make check-host-buffer` for system allocation and vector checks.
 
 ### Text and string builders
 
 `Utf8` is a proof that a range of bytes is valid UTF-8. Validation borrows the bytes and allocates nothing. `StringBuilder` owns a `Buf` from an explicit allocator and preserves that proof on each append. Its first operations append a validated `Utf8` view, an encoded Unicode scalar, or ASCII produced by numeric formatting. Arbitrary bytes can be added to a `Buf` and then validated as text. A builder uses byte length and capacity and does not add a trailing zero. An append that fails leaves the previous text intact.
 
 ```zen
-format_kind = (builder: MutPtr<StringBuilder>, label: Utf8, tag: u8) Res<(), AllocError> {
+format_kind = (builder: MutPtr<StringBuilder>, label: Utf8, tag: u8) Res<void, AllocError> {
     builder.append_utf8(label).try();
     builder.append_decimal(tag >> 5)
 }
@@ -165,21 +191,21 @@ worker.try_send(consume job) -> Accepted | Rejected { reason, job }
 reason = Full | Closed
 ```
 
-The mailbox has a fixed capacity and is allocated during setup. Sending transfers ownership only on acceptance. A full or closed mailbox returns the original job intact. On `Full`, the reader can pause further reads, retain a bounded number of pending jobs, and retry when it has capacity credit. A capacity notification is a wakeup. Another sender may use the slot first, so a retry can still see `Full`. Actor handlers run one message at a time and yield between messages. They do not sleep waiting for a mailbox slot.
+The proposed job mailbox has a fixed capacity and is allocated during setup. Sending transfers ownership only on acceptance. A full or closed mailbox returns the original job intact. On `Full`, the reader can pause further reads, retain a bounded number of pending jobs, and retry when it has capacity credit. A capacity notification is a wakeup. Another sender may use the slot first, so a retry can still see `Full`. Actor handlers run one message at a time and yield between messages. They do not sleep waiting for a mailbox slot.
 
 Enqueue publishes the sender's writes before dequeue allows the receiver to read them. Start with a lock around mailbox state and a scheduler wakeup. Make the capacity check, ownership transfer, and publication one operation under that lock. Accepted messages are ordered per sender. Closing rejects new submissions. A graceful close drains accepted messages. Cancellation drops any remaining queued buffers exactly once, after closing further sends. Runtime trap, restart, and scheduler fairness need their own contracts. [C++ synchronization and visibility](https://eel.is/c++draft/intro.races)
 
 ### Working example
 
-[Mailbox](../std/mailbox.zh) provides a single reader and a shareable address for nonnegative `i32` messages. Use `send_address` and `receive_address` for address handoff. The owner must keep the mailbox open until all senders finish. [Actor](../std/actor.zh) starts a detached POSIX thread with its own mailbox and calls the program's `actor_main* = (actor: Actor) ()`. It closes the inbox on return. This is a blocking API. There is no scheduler, restart policy or automatic transfer of allocator ownership. [Actor client](../tests/bootstrap/actor_client.z)
+[Mailbox](../std/mailbox.zh) provides a single reader and a shareable address for nonnegative `i32` messages. `send_address` and `receive_address` pass a borrowed address. `send_descriptor` consumes an [`OwnedDescriptor`](../std/os.zh) for a process-local file or socket. A successful send moves the owner to `receive_descriptor`. A failed send returns the owner in `.Err` for retry or close. Zen rejects a second use of the moved owner. The mailbox tags words, addresses and descriptors, and closing an inbox reclaims queued descriptors. Raw `FileDescriptor` views and `adopt_descriptor_unchecked` remain explicit escape hatches. A copied raw handle does not duplicate the OS resource. Senders must finish using an address before its mailbox closes. [Actor](../std/actor.zh) starts a detached POSIX thread with its own inbox and calls `actor_main* = (actor: Actor) void`. It closes the inbox on return. Direct mailbox receive waits for a message. [Actor client](../tests/compiler/actor_client.z)
 
-The [playground listener](../zen-playground/server/workers.z) demonstrates the socket handoff using two dedicated worker threads. An idle worker publishes its mailbox address, which lets the listener accept one connection. Only the socket descriptor crosses the mailbox. Each worker keeps its own allocator-backed request buffer. The [playground guide](../zen-playground/README.md#where-the-code-runs) describes the blocking I/O and POSIX bindings. A general actor scheduler and transferable allocation API remain design work.
+[`std.reactor`](../std/reactor.zh) registers the actor inbox and socket descriptors with [`std.events`](../std/events.zh). Each wait reports a message, socket readiness, timeout or failure. Call `nonblocking` before using `Socket.try_read` or `Socket.try_write`. The [playground listener](../zen-playground/server/workers.z) sets its listener and accepted sockets nonblocking, then hands each accepted `OwnedDescriptor` to an actor. Two detached actors each maintain two connection slots and reusable allocator-backed buffers in [connection.z](../zen-playground/server/connection.z). A partially received request or response keeps its slot while other ready sockets run. Each compile job still runs synchronously within its actor, so simultaneous compile jobs can occupy both actors. A general actor scheduler, supervision and transferable allocation API remain design work. [Playground guide](../zen-playground/README.md#where-the-code-runs)
 
 ## Implementation order
 
 1. Run the frame decoder and formatter on one thread. Decode from a slice and from a reader that splits the same data into chunks. Write the summary to memory and to a file through the same writer interface. Use this scalar version as the reference for later optimizations and actor handoff.
 2. Supply a bounded scratch arena backed by caller storage, then add spill pages from an upstream allocator. Use a separate longer-lived allocator for queued buffers. Track which allocations are required by decoding, formatting, and transfer. The decoder should allocate zero bytes.
-3. Run the same worker function from a bounded mailbox on a host thread. Separate the blocking wait in the worker loop from message handling. This exposes the ownership, publication, and shutdown requirements before adding a scheduler.
+3. Run the same worker function from a mailbox on a host thread. Separate readiness waiting in the worker loop from message handling. This exposes the ownership, publication, and shutdown requirements before adding a scheduler.
 4. Move the worker loop into the actor runtime. Give the runtime an explicit allocator for actor state, mailbox slots, and the ready queue. The scheduler may run different actors concurrently, but each actor has at most one active handler. Publish a mailbox or capacity wakeup to the scheduler, and join the worker threads before destroying allocator state they can still use. The first platform boundary only needs thread start and join, and a way to park and wake idle workers.
 
 ## Checks for the first implementation

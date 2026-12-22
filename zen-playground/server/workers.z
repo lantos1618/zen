@@ -1,80 +1,97 @@
 {Actor, spawn} = @pkg.std.actor
 {Mailbox, Address, mailbox} = @pkg.std.mailbox
-{Socket, listen_local} = @pkg.std.sock
-{DynVec, SystemAllocator, system_allocator} = @pkg.std.mem
+{FileDescriptor, OwnedDescriptor} = @pkg.std.os
+{Socket, AcceptError, listen_local, parse_port_number} = @pkg.std.sock
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
 {environment} = @pkg.std.process
-{output_limit} = @pkg.local.request
-{reserved_buffer} = @pkg.std.io
-{HttpLimit} = @pkg.local.http_policy
-{serve_client} = @pkg.local.site
+{Catalog} = @pkg.local.catalog
+{Registration, Interest, Event, nonblocking, watch, wait} = @pkg.std.events
+{serve_connections} = @pkg.local.connection
+{report, prepare} = @pkg.local.launcher
 
-Pool = { | workers: usize = 2 | backlog: i32 = 32 | client: usize = 1 }
-Port = { | variable = "ZEN_PLAY_PORT" | invalid: usize = 65536 | digits: usize = 5 }
+Pool = { | workers: usize = 2 | backlog: i32 = 32 | client: usize = 1 | wait_ms: usize = 60000 }
+Port = { | variable = "ZEN_PLAY_PORT" | invalid: usize = 65536 }
 
-prepare: (max_output: usize) bool
-report: (port: usize, started: bool) ()
-ffi.bind(prepare, c.symbol("launcher.h", "playground_prepare"))
-ffi.bind(report, c.symbol("launcher.h", "playground_report"))
-
-read_port = (text: Slice<u8>) usize {
-    (text.len() == 0 || Port.digits < text.len()) ? Port.invalid
-    number :: usize = 0;
-    i :: usize = 0;
-    while(i < text.len(), {
-        c = text[i];
-        c < '0' || '9' < c ? Port.invalid
-        number = number * 10 + (c - '0').as_usize();
-        i = i + 1;
-    });
-    number
-}
+https_init: () bool = ffi(c.symbol("https.h", "https_init"))
 
 main* = () u8 {
-    port = read_port(environment(Port.variable));
-    port < Port.invalid && prepare(output_limit()) && serve(port) ? 0
+    port = parse_port_number(environment(Port.variable)) ? | .Some(value) => value | .None => Port.invalid;
+    port < Port.invalid && prepare(Catalog.limit) && https_init() && serve(port) ? 0
     report(port, false);
     1
 }
 
-// Each worker publishes its return address only when it can accept a socket.
-// The listener needs that credit before accepting a client. Each inbox has
-// at most one outstanding message and excess connections stay in the OS queue.
-actor_main* = (actor: Actor) () {
-    actor.kind != Pool.client ? ()
-    input ::= reserved_buffer<SystemAllocator>(system_allocator(), HttpLimit.header);
-    while(actor.parent.send_address(actor.inbox.address), {
-        fd = actor.inbox.receive();
-        fd < 0 ? input.release()
-        client = Socket(fd: fd);
-        input = serve_client(client, actor.argument, input);
-        client.finish();
-    });
-    input.release()
+actor_main* = (actor: Actor) void {
+    actor.kind == Pool.client ? serve_connections(actor)
 }
 
-dispatch = (listener: Socket, ready: Mailbox) bool {
-    worker = ready.receive_address();
-    !worker.valid() ? false
-    client = listener.accept();
-    client.fd < 0 ? false
-    worker.send(client.fd) ? true
+Dispatch = | Delivered | Retry | Failed
+
+handoff = (worker: Address, client: OwnedDescriptor) Dispatch {
+    !nonblocking(client.view_unchecked()) ? close_failed(client)
+    worker.send_descriptor(client) ?
+        | .Ok(_) => Dispatch.Delivered()
+        | .Err(returned) => close_failed(returned)
+}
+
+close_failed = (client: OwnedDescriptor) Dispatch {
     client.close();
-    false
+    Dispatch.Failed()
+}
+
+retry = (result: Dispatch) bool { result ? | .Retry => true | _ => false }
+delivered = (result: Dispatch) bool { result ? | .Delivered => true | _ => false }
+
+try_dispatch = (listener: Socket, worker: Address, event: Event) Dispatch {
+    event ?
+        | .Ready(_) => accept_one(listener, worker)
+        | .Timeout => Dispatch.Retry()
+        | .Failed => Dispatch.Failed()
+}
+
+accept_one = (listener: Socket, worker: Address) Dispatch {
+    listener.try_accept() ?
+        | .Ok(client) => handoff(worker, client)
+        | .Err(error) => accept_error(error)
+}
+
+accept_error = (issue: AcceptError) Dispatch {
+    issue ? | .Retry => Dispatch.Retry() | .Failed => Dispatch.Failed()
+}
+
+// Reserve a worker slot before accepting. Keep its credit across transient
+// accept failures and leave excess connections in the kernel backlog.
+dispatch = (listener: Socket, interest: Slice<u8>, worker: Address) bool {
+    !worker.valid() ? false
+    result ::= Dispatch.Retry();
+    while(retry(result), {
+        result = try_dispatch(listener, worker, wait(interest, Pool.wait_ms, 0));
+    });
+    delivered(result)
 }
 
 serve = (port: usize) bool {
     listener = listen_local(port, Pool.backlog);
-    listener.fd < 0 ? false
+    !listener.fd.valid() ? false
+    watches ::= dyn_vec<SystemAllocator>(system_allocator());
+    active = nonblocking(listener.fd) && watch(watches, listener.fd, Interest.Read());
+    run_pool(active, listener, watches.slice());
+    watches.release();
+    listener.close();
+    false
+}
+
+run_pool = (active: bool, listener: Socket, interest: Slice<u8>) void {
+    !active ? void
     bound = listener.port();
+    bound == 0 ? void
     ready = mailbox();
-    (!ready.valid() || bound == 0) ? false
+    !ready.valid() ? void
     index :: usize = 0;
     while(index < Pool.workers, {
-        !spawn(ready.address, Pool.client, bound) ? false
+        !spawn(ready.address, Pool.client, bound) ? void
         index = index + 1;
     });
     report(bound, true);
-    while(dispatch(listener, ready), {});
-    listener.close();
-    false
+    while(dispatch(listener, interest, ready.receive_address()), {});
 }

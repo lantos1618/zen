@@ -29,6 +29,13 @@ limited() {
 
 limited 1 "$out/a.c" --emit=c "$out/a.z" -o "$out/a.c"
 (trap '' XFSZ && limited 1 "$out/a.c" --emit=c "$out/a.z" -o "$out/a.c")
+for mode in c ir; do
+    status=0
+    (ulimit -c 0 && ulimit -f 1 && exec "$zen" --emit="$mode" "$out/a.z") \
+        >"$out/stdout" 2>"$out/error" || status=$?
+    test "$status" = 1
+    grep -Fq 'could not write output stdout: ' "$out/error"
+done
 set -- --batch-with-headers --jobs=2 --emit=c --interfaces "$out" -- "$out/a.z" "$out/new.c" "$out/out.zh"
 limited 0 "$out/out.zh" "$@"
 limited 1 "$out/new.c" "$@"

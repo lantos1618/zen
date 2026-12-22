@@ -268,6 +268,7 @@ check-zen-compiler: $(ZEN_ACCEPTANCE_BINS) check-zen-control-flow check-zen-runt
 	        if [ "$$directory" = build/relinked ]; then compiler=./build/zen-relinked; fi; \
 	        printf 'Checking %s\n' "$$compiler"; \
 	        "./$$harness"; \
+	        sh $(COMPILER_TESTS)/check-layout-cycle.sh "$$compiler"; \
 	        reject reject_forward_arity.z '26-28: wrong number of arguments'; \
 	        reject reject_missing_return_type.z '0-19: expected a return type'; \
 	        reject reject_forward_local.z '26-32: unknown name'; \

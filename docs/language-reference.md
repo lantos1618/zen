@@ -27,7 +27,16 @@ add* = (a: usize, b: usize) usize { a + b }
 
 **Standalone imports.** With no interface directory, `@pkg.local.spans` resolves to a sibling `spans.z`. A sibling can select its own `@pkg.std` dependencies. Those names stay private to the sibling. Use interfaces for nested local or remote dependencies. Use one import clause per module. A bare module name is an error even when the file exists. Zen functions and record tags must have distinct generated C names within their respective namespaces. [Two-file record example](../tests/compiler/modules/span_caller.z) · [Standard library client](../tests/compiler/mem_client.z)
 
-**Generated interfaces.** `zen --emit=zh spans.z -o spans.zh` emits exported type declarations and function signatures from the checked source. Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. An implementation and its own header share one import scope. Declare each imported name once. For example, [ast_types.z](../src/compiler/ast_types.z) selects `{ModuleAst, AstId} = @pkg.local.ast_module`. Zen includes that import in the generated header because the public types use those names. [Signature collection](../src/compiler/signatures.z) · [Build design](build-design.md)
+**Generated interfaces.** Zen emits exported type declarations and function signatures from the checked source. Use a separate directory when you need to repeat the export.
+
+```sh
+mkdir -p build/interfaces
+./build/zen --emit=zh tests/compiler/modules/spans.z -o build/interfaces/spans.zh
+```
+
+An adjacent `spans.zh` becomes an input on the next invocation. Zen protects that file and any header selected with `--header` from being overwritten, even through another path to the same file. Changing `-o` leaves header discovery active.
+
+Public declarations may refer to exported types. The header carries the imports needed by those declarations. In the bootstrap, `--interfaces DIR` loads each dependency through `DIR/module.zh`, follows header imports, and reports cycles. Each source file or header sees the names it selects directly. An implementation and its own header share one import scope. Declare each imported name once. For example, [ast_types.z](../src/compiler/ast_types.z) selects `{ModuleAst, AstId} = @pkg.local.ast_module`. Zen includes that import in the generated header because the public types use those names. [Signature collection](../src/compiler/signatures.z) · [Build design](build-design.md)
 
 **In-memory interfaces.** With [`--build-mac --memory`](../dev/README.md#compile-and-link-in-one-zen-process), `lib/spans.z` provides `@pkg.local.spans` regardless of its directory or position in the input list. Zen uses the adjacent `lib/spans.zh` if present and otherwise generates an interface in memory. Duplicate module names are errors. Header-only imports resolve through `--interfaces DIR`. [Build states](header-build-states.md)
 

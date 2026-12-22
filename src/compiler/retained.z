@@ -1,0 +1,93 @@
+{Constants} = @pkg.local.ir
+{Definition} = @pkg.local.backend
+{artifact} = @pkg.local.artifact
+{ir_writer} = @pkg.local.ir_wire
+{spellings} = @pkg.local.ir_spellings
+{write_table, table_spellings} = @pkg.local.retained_table
+{write_body, body_spellings} = @pkg.local.retained_body
+{Emission, emission, run} = @pkg.local.emission
+{Optimization, TargetOs} = @pkg.local.build
+{SourceFile, CheckedSignature} = @pkg.local.signature_table
+{IndexView} = @pkg.local.index
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+
+optimization = (level: Optimization) u8 {
+    level ? | .Off => RetainedProgram.off | .Standard => RetainedProgram.standard | .Native => RetainedProgram.native
+}
+
+target = (os: TargetOs) u8 {
+    os ?
+        | .Posix => RetainedProgram.posix
+        | .MacOS => RetainedProgram.macos
+        | .Linux => RetainedProgram.linux
+        | .Web => RetainedProgram.web
+        | .Windows => RetainedProgram.windows
+}
+
+body_file = (fn: CheckedSignature) SourceFile {
+    fn.is_header_template() ? SourceFile.Header()
+    fn.uses_interface_body() ? SourceFile.Interface()
+    SourceFile.Local()
+}
+
+// Only a private import's module number is needed for its link name.
+// The module index contains numeric offsets and IDs, no file contents.
+write_modules = (out: MutPtr<IrWriter>, modules: IndexView) bool {
+    !out.word(modules.count) ? false
+    i :: usize = 0;
+    while(i < modules.count, {
+        entry = modules.at(i);
+        !out.word(entry.key) || !out.word(entry.value) ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Use the same worklist as executable backends. Each selected definition is
+// lowered once here, then its body can be loaded without any frontend state.
+Frozen.impl(BackendTrait, {
+    include_callees = (self: Ptr<Frozen>) bool { true },
+    supports = (self: Ptr<Frozen>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+
+    emit = (self: MutPtr<Frozen>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        fn = table.at(index);
+        self.names.select(body_file(fn));
+        offset = self.bodies.len();
+        ok = self.header.word(index) && self.header.word(offset) &&
+            body_spellings(self.names, body) && write_body(self.bodies, body, self.cursor.count);
+        self.cursor.replace(PoolCursor(count: body.constants.len()));
+        ok ? Res.None()
+        Res.Some(error_at(DiagnosticCode.AllocationFailed(), fn.name))
+    },
+
+    finish = (self: Frozen, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        out ::= self.header;
+        names ::= self.names;
+        bytes = self.bodies.finish();
+        // The signature count is one past the last valid definition ID.
+        ok = out.word(table.len()) && names.write(out, table.sources()) && out.append(bytes.slice());
+        names.release();
+        bytes.release();
+        ok ? Res.Ok(artifact(out.finish()))
+        out.release();
+        Res.Err(error_at(DiagnosticCode.AllocationFailed(), deps.scope.request))
+    },
+
+    release = (self: Frozen) void { self.names.release(); self.header.release(); self.bodies.release() }
+})
+
+retained_program = (table: Ptr<SignatureTable>, scope: EmitScope,
+                    selector: Slice<u8>, output: Span) Res<Artifact, CompileError> {
+    header ::= ir_writer(table.mem());
+    names ::= spellings(table.mem());
+    ready = header.append(RetainedProgram.version) && header.text(selector, output) &&
+        header.byte(optimization(scope.build.optimization)) && header.byte(target(scope.build.target_os)) &&
+        header.literal(scope.build.debug.as_usize()) && header.word(scope.root.index) &&
+        write_table(header, table) && table_spellings(names, table) && write_modules(header, table.sources().modules);
+    frozen = Frozen(cursor: PoolCursor(count: 0), names: names, header: header, bodies: ir_writer(table.mem()));
+    !ready ? {
+        frozen.release();
+        Res.Err(error_at(DiagnosticCode.AllocationFailed(), scope.request))
+    }
+    emission<Frozen>(frozen, table, scope).run(table)
+}

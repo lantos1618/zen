@@ -1,5 +1,0 @@
-// Admission policy shared by every backend: a message larger than this
-// (its payload record plus copied str and byte-buffer arguments) is refused
-// as Full before anything is copied. The mailbox bound and every other
-// runtime limit live in std.actor.actor_layout.
-MAX_MESSAGE_BYTES*: usize = 33554432

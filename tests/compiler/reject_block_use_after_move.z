@@ -1,0 +1,6 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+
+bad* = (block: Block) Block {
+    moved = block;
+    block
+}

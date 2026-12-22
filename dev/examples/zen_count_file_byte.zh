@@ -1,0 +1,5 @@
+ByteCounterTrait*<Reader> = {
+    count: (reader: Reader, needle: u8) Res<usize>
+}
+
+count_file_byte*: (fd: usize, needle: u8) Res<usize>

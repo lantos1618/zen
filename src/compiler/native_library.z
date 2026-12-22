@@ -1,0 +1,300 @@
+{memcpy, strndup} = @pkg.local.posix
+{target} = @pkg.builtin
+{BuildOptions} = @pkg.local.build
+{CompilerTextBuffer} = @pkg.local.compiler_text
+{import_c_bindings} = @pkg.local.import_driver
+{native_stat} = @pkg.local.native_host
+{close_stream, finish_path, join_path, message, path_start, stream, stream_descriptor} = @pkg.local.package_io
+{Span, empty_span} = @pkg.local.syntax
+{write_output} = @pkg.local.zen_host_file
+{raw_address, raw_alloc, raw_free, raw_string, load_byte, load_word, store_word} = @pkg.local.zen_host_memory
+{PackageName, next_package_name} = @pkg.local.zen_host_parse
+
+// The first four words are the pending LibraryObject consumed by the build.
+// Paths in the plan live for the whole target graph. Resolved library names
+// and selected symbol names are the only owned strings.
+Library = {
+    | generated: usize = 0
+    | object: usize = 1
+    | includes: usize = 2
+    | count: usize = 3
+    | entry: usize = 4
+    | api: usize = 5
+    | header: usize = 6
+    | private_flags: usize = 7
+    | links: usize = 8
+    | link_count: usize = 9
+    | symbols: usize = 10
+    | selected: usize = 11
+    | pending: usize = 12
+    | capacity: usize = 13
+    | words: usize = 14
+    | umbrella = "zen_native.h\0"
+}
+
+List = {
+    items: usize, count: usize,
+    at = (self: List, index: usize) usize { load_word(self.items, index) },
+}
+
+// Four groups follow the five fixed paths. Empty strings separate the groups.
+group = (args: usize, count: usize, start: usize) List {
+    i ::= start;
+    while(i < count && load_byte(load_word(args, i)) != 0, { i = i + 1; });
+    !(i < count) ? List(items: 0, count: 0)
+    List(items: args + 8 * start, count: i - start)
+}
+
+valid_name = (bytes: Slice<u8>, header: bool) bool {
+    (bytes.len() == 0 || bytes[0] == '/') ? false
+    i :: usize = 0;
+    while(i < bytes.len(), {
+        c = bytes[i];
+        (c == 92 || (c == '.' && i + 1 < bytes.len() && bytes[i + 1] == '.')) ? false
+        header && (c == '<' || c == '>' || c == 34 || c == 13 || c == 10) ? false
+        !header && c == '/' ? false
+        i = i + 1;
+    });
+    true
+}
+
+local_header = (name: Slice<u8>, dirs: List) bool {
+    !valid_name(name, true) ? false
+    i :: usize = 0;
+    while(i < dirs.count, {
+        path = join_path(dirs.at(i), name);
+        found = path != 0 && native_stat(-1, path).regular;
+        raw_free(path);
+        found ? true
+        i = i + 1;
+    });
+    false
+}
+
+find_file = (dir: usize, name: Slice<u8>, suffix: Slice<u8>) usize {
+    path = finish_path(path_start(dir).append_text("lib").append_text(name).append_text(suffix));
+    path != 0 && native_stat(-1, path).regular ? path
+    raw_free(path);
+    0
+}
+
+// A full path keeps the linker from silently using an unrelated system SDK.
+// Search shared then static in each directory. Emit at most one rpath per dir.
+resolve = (links: usize, index: usize, name: Slice<u8>, dirs: List) bool {
+    !valid_name(name, false) ? false
+    suffix = target.os ? | .MacOS => ".dylib" | _ => ".so";
+    i :: usize = 0;
+    while(i < dirs.count, {
+        dir = dirs.at(i);
+        shared = find_file(dir, name, suffix);
+        path = shared != 0 ? | true => shared | false => find_file(dir, name, ".a");
+        path != 0 ? {
+            store_word(links, 2 * index, path);
+            shared == 0 ? true
+            j :: usize = 0;
+            while(j < index, {
+                load_word(links, 2 * j + 1) == dir ? true
+                j = j + 1;
+            });
+            store_word(links, 2 * index + 1, dir);
+            true
+        }
+        i = i + 1;
+    });
+    false
+}
+
+missing = (name: usize, header: bool) bool {
+    header ? {
+        message("NativeLibrary: header '");
+        message(raw_string(name));
+        message("' was not found in the declared include directories\n")
+    }
+    message("NativeLibrary: library '");
+    message(raw_string(name));
+    message("' was not found in the declared library directories\n")
+}
+
+write_headers = (fd: usize, headers: List) bool {
+    i :: usize = 0;
+    while(i < headers.count, {
+        !(write_output(fd, "#include <") && write_output(fd, raw_string(headers.at(i))) && write_output(fd, ">\n")) ? false
+        i = i + 1;
+    });
+    true
+}
+
+create_interface = (dir: usize, api: usize, headers: List) bool {
+    // Consumers link this empty inode before their first selection. Each
+    // subsequent import rewrites it in place for every dependent target.
+    !close_stream(stream(api, "w\0")) ? false
+    headers.count == 1 ? true
+    path = join_path(dir, "zen_native.h");
+    path == 0 ? false
+    file = stream(path, "w\0");
+    raw_free(path);
+    file == 0 ? false
+    ok = write_headers(stream_descriptor(file), headers);
+    close_stream(file) && ok
+}
+
+setup = (lib: usize, args: usize, includes: List, dirs: List, headers: List, names: List) bool {
+    i :: usize = 0;
+    while(i < headers.count, {
+        !local_header(raw_string(headers.at(i)), includes) ? missing(headers.at(i), true)
+        i = i + 1;
+    });
+    dir = load_word(args, 0);
+    header = headers.count == 1 ? | true => headers.at(0) | false => raw_address(Library.umbrella);
+    extra = (1 < headers.count).as_usize();
+    flags = lib + Library.words * 8;
+    links = flags + (2 * (includes.count + extra) + 1) * 8;
+    store_word(lib, Library.generated, load_word(args, 3));
+    store_word(lib, Library.object, load_word(args, 4));
+    store_word(lib, Library.includes, flags);
+    store_word(lib, Library.count, 2 * (includes.count + extra));
+    store_word(lib, Library.entry, load_word(args, 1));
+    store_word(lib, Library.api, load_word(args, 2));
+    store_word(lib, Library.header, header);
+    store_word(lib, Library.private_flags, 2 * extra);
+    store_word(lib, Library.links, links);
+    store_word(lib, Library.link_count, names.count);
+    i = 0;
+    while(i < includes.count + extra, {
+        path = i < extra ? | true => dir | false => includes.at(i - extra);
+        store_word(flags, i * 2, raw_address("-I\0"));
+        store_word(flags, i * 2 + 1, path);
+        i = i + 1;
+    });
+    i = 0;
+    while(i < names.count, {
+        !resolve(links, i, raw_string(names.at(i)), dirs) ? missing(names.at(i), false)
+        i = i + 1;
+    });
+    create_interface(dir, load_word(args, 2), headers)
+}
+
+library_open* = (args: usize, count: usize) usize {
+    includes = group(args, count, 5);
+    dirs = group(args, count, 6 + includes.count);
+    headers = group(args, count, 7 + includes.count + dirs.count);
+    names = group(args, count, 8 + includes.count + dirs.count + headers.count);
+    (includes.count == 0 || dirs.count == 0 || headers.count == 0 || names.count == 0) ? 0
+    lib = raw_alloc((Library.words + 2 * includes.count + 3 + 2 * names.count) * 8);
+    lib == 0 ? 0
+    setup(lib, args, includes, dirs, headers, names) ? lib
+    library_close(lib);
+    0
+}
+
+library_close* = (lib: usize) void {
+    lib == 0 ? {}
+    selected = load_word(lib, Library.selected);
+    symbols = load_word(lib, Library.symbols);
+    i :: usize = 0;
+    while(i < selected, {
+        raw_free(load_word(symbols, i));
+        i = i + 1;
+    });
+    raw_free(symbols);
+    links = load_word(lib, Library.links);
+    i = 0;
+    while(i < load_word(lib, Library.link_count), {
+        raw_free(load_word(links, 2 * i));
+        i = i + 1;
+    });
+    raw_free(lib)
+}
+
+reserve_symbol = (lib: usize, symbols: usize, selected: usize) usize {
+    selected < load_word(lib, Library.capacity) ? symbols
+    capacity: usize = selected == 0 ? | true => 8 | false => selected * 2;
+    next = raw_alloc(capacity * 8);
+    next == 0 ? 0
+    selected != 0 && memcpy(next, symbols, selected * 8) != next ? { raw_free(next); 0 }
+    store_word(lib, Library.symbols, next);
+    store_word(lib, Library.capacity, capacity);
+    raw_free(symbols);
+    next
+}
+
+add_symbol = (lib: usize, text: Slice<u8>, name: Span) bool {
+    symbols = load_word(lib, Library.symbols);
+    selected = load_word(lib, Library.selected);
+    i :: usize = 0;
+    while(i < selected, {
+        name.matches(text, raw_string(load_word(symbols, i))) ? true
+        i = i + 1;
+    });
+    next = reserve_symbol(lib, symbols, selected);
+    next == 0 ? false
+    word = strndup(raw_address(text) + name.begin, name.end - name.begin);
+    word == 0 ? false
+    store_word(next, selected, word);
+    store_word(lib, Library.selected, selected + 1);
+    true
+}
+
+selection = (rows: Slice<u8>, at: usize) PackageName {
+    next_package_name(rows, at, true) ? .Some(item) => item
+    PackageName(name: empty_span(), next: rows.len())
+}
+
+library_select* = (lib: usize, at: usize, text: Slice<u8>, rows: Slice<u8>, build: BuildOptions) bool {
+    lib == 0 ? false
+    before = load_word(lib, Library.selected);
+    item ::= selection(rows, at);
+    while(item.name.end != 0, {
+        !add_symbol(lib, text, item.name) ? false
+        item = selection(rows, item.next);
+    });
+    selected = load_word(lib, Library.selected);
+    selected == before ? true
+    store_word(lib, Library.pending, 1);
+    import_c_bindings(load_word(lib, Library.header), load_word(lib, Library.entry), load_word(lib, Library.api),
+        load_word(lib, Library.generated), load_word(lib, Library.symbols), selected, load_word(lib, Library.includes), build)
+}
+
+library_pending* = (lib: usize) usize {
+    (lib == 0 || load_word(lib, Library.pending) == 0) ? 0
+    store_word(lib, Library.pending, 0);
+    lib
+}
+
+library_includes* = (lib: usize, out: usize) usize {
+    lib == 0 ? 0
+    skip = load_word(lib, Library.private_flags);
+    count = load_word(lib, Library.count) - skip;
+    out == 0 ? count
+    memcpy(out, load_word(lib, Library.includes) + 8 * skip, 8 * count);
+    count
+}
+
+push = (out: usize, index: usize, word: usize) usize {
+    out == 0 ? index + 1
+    store_word(out, index, word);
+    index + 1
+}
+
+library_objects* = (lib: usize, out: usize) usize {
+    lib == 0 ? 0
+    n :: usize = load_word(lib, Library.selected) == 0 ?
+        | true => 0 | false => push(out, 0, load_word(lib, Library.object));
+    links = load_word(lib, Library.links);
+
+    i :: usize = 0;
+    while(i < load_word(lib, Library.link_count), {
+        n = push(out, n, load_word(links, 2 * i));
+        runtime = load_word(links, 2 * i + 1);
+        n = runtime == 0 ? | true => n | false => runtime_flags(out, n, runtime);
+        i = i + 1;
+    });
+    n
+}
+
+runtime_flags = (out: usize, start: usize, dir: usize) usize {
+    linker = raw_address("-Xlinker\0");
+    n = push(out, start, linker);
+    flag = push(out, n, raw_address("-rpath\0"));
+    push(out, push(out, flag, linker), dir)
+}

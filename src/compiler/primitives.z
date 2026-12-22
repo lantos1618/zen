@@ -1,0 +1,190 @@
+{Ascii} = @pkg.local.syntax
+{records, Records} = @pkg.local.storage
+
+Decimal = {
+    | chunk_digits: usize = 18
+    | radix: usize = 1000000000000000000
+    | failed: usize = 2
+}
+
+// One row per scalar supplies its source name, C spelling, ABI width and
+// positive integer limit. The width is measured in bits, including for bool.
+Scalar = { name: Slice<u8>, native: Slice<u8>, bits: usize, limit: usize }
+WordLimit = { | signed: usize = 0x7fffffffffffffff | unsigned: usize = 0xffffffffffffffff }
+scalar = (id: usize) Scalar {
+    (id == TypeCode.byte)  ? describe("u8",    "uint8_t",   8, 255)
+    (id == TypeCode.word)  ? describe("u16",   "uint16_t", 16, 65535)
+    (id == TypeCode.bool)  ? describe("bool",  "_Bool",     8, 0)
+    (id == TypeCode.usize) ? describe("usize", "size_t",   64, WordLimit.unsigned)
+    (id == TypeCode.u32)   ? describe("u32",   "uint32_t", 32, 0xffffffff)
+    (id == TypeCode.u64)   ? describe("u64",   "uint64_t", 64, WordLimit.unsigned)
+    (id == TypeCode.i8)    ? describe("i8",    "int8_t",    8, 127)
+    (id == TypeCode.i16)   ? describe("i16",   "int16_t",  16, 32767)
+    (id == TypeCode.i32)   ? describe("i32",   "int32_t",  32, 0x7fffffff)
+    (id == TypeCode.i64)   ? describe("i64",   "int64_t",  64, WordLimit.signed)
+    (id == TypeCode.isize) ? describe("isize", "ptrdiff_t",64, WordLimit.signed)
+    (id == TypeCode.f32)   ? describe("f32",   "float",    32, 0)
+    (id == TypeCode.f64)   ? describe("f64",   "double",   64, 0)
+    describe("", "", 0, 0)
+}
+
+describe = (name: Slice<u8>, native: Slice<u8>, bits: usize, limit: usize) Scalar {
+    Scalar(name: name, native: native, bits: bits, limit: limit)
+}
+
+no_type = () TypeId { TypeId(index: 0) }
+
+read_scalar_type = (source: Slice<u8>, span: Span) TypeId {
+    // Scalar names are two to five lowercase letters and digits.
+    width = span.end - span.begin;
+    width < 2 || 5 < width ? no_type()
+    first = source[span.begin];
+    first < Ascii.lower_a || Ascii.lower_z < first ? no_type()
+    id ::= TypeCode.byte;
+    while(id < TypeCode.slice, {
+        span.matches(source, scalar(id).name) ? TypeId(index: id)
+        id = id + 1;
+    });
+    no_type()
+}
+
+TypeId.impl(ScalarTypeTrait, {
+    is_unsigned = (self: TypeId) bool {
+        id = self.index;
+        id == TypeCode.byte || id == TypeCode.word || id == TypeCode.usize || id == TypeCode.u32 || id == TypeCode.u64
+    },
+    is_signed = (self: TypeId) bool { !(self.index < TypeCode.i8) && self.index < TypeCode.f32 },
+    is_float = (self: TypeId) bool { self.index == TypeCode.f32 || self.index == TypeCode.f64 },
+    integer_limit = (self: TypeId) usize { scalar(self.index).limit },
+    scalar_bits = (self: TypeId) usize { scalar(self.index).bits },
+    scalar_name = (self: TypeId) Slice<u8> { scalar(self.index).name },
+    scalar_c_type = (self: TypeId) Slice<u8> { scalar(self.index).native },
+    decimal_format = (self: TypeId) FloatFormat {
+        (self.index == TypeCode.f32) ? FloatFormat(hidden: 0x800000, bias: 127, fraction: 23)
+        FloatFormat(hidden: 0x10000000000000, bias: 1023, fraction: 52)
+    },
+})
+
+// Negative integer literals are sign-extended to the full IR word.
+negative_bits = (magnitude: usize) usize {
+    (magnitude == 0) ? 0
+    WordLimit.unsigned - (magnitude - 1)
+}
+
+negative_magnitude = (value: usize) usize {
+    WordLimit.signed < value ? negative_bits(value)
+    0
+}
+
+DecimalChunk = { value: usize }
+DecimalDigits = { groups:: Records<DecimalChunk> }
+
+decimal_bits = (allocator: SystemAllocator, source: Slice<u8>, span: Span, point: usize, ty: TypeId) Res<usize> {
+    (source.len() < span.end || !(span.begin < span.end) || !ty.is_float()) ? Res.None()
+    (!(span.begin < point && point < span.end - 1) || source[point] != Ascii.point) ? Res.None()
+    begin ::= span.begin;
+    while(begin + 1 < point && source[begin] == Ascii.zero, { begin = begin + 1; });
+    end ::= span.end;
+    while(point + 2 < end && source[end - 1] == Ascii.zero, { end = end - 1; });
+    (point == begin + 1 && source[begin] == Ascii.zero && end == point + 2 && source[point + 1] == Ascii.zero) ?
+        Res.Some(0)
+    chunks ::= DecimalDigits(groups: records<DecimalChunk>(allocator));
+    result = read_decimal(chunks, source, Span(begin: begin, end: end), point, ty.decimal_format());
+    chunks.groups.release();
+    result
+}
+
+// Midpoints are multiples of 2^-(bias + fraction), so digits beyond that
+// many decimal places can only distinguish an exact tie from a larger value.
+read_decimal = (chunks: MutPtr<DecimalDigits>, source: Slice<u8>, span: Span,
+                point: usize, format: FloatFormat) Res<usize> {
+    zero = Ascii.zero.as_usize();
+    digits = point - span.begin;
+    (format.bias + 1 < digits) ? Res.None()
+    split = (digits + Decimal.chunk_digits - 1) / Decimal.chunk_digits;
+    limit = point + 1 + format.bias + format.fraction;
+    end = (limit < span.end) ? | true => limit | false => span.end;
+    start ::= span.begin;
+    width ::= digits - (split - 1) * Decimal.chunk_digits;
+    while(start < end, {
+        value :: usize = 0;
+        index :: usize = 0;
+        while(index < width, {
+            digit = (start + index < end) ? | true => source[start + index].as_usize() | false => zero;
+            (digit < zero || !(digit < zero + 10)) ? Res.None()
+            value = value * 10 + (digit - zero);
+            index = index + 1;
+        });
+        !chunks.groups.push_mut(DecimalChunk(value: value)) ? Res.None()
+        start = start + width;
+        start = start + (start == point).as_usize();
+        width = Decimal.chunk_digits;
+    });
+    round_decimal(chunks, split, format, end < span.end)
+}
+
+// Divide the integer part by two, returning the discarded bit.
+halve_integer = (chunks: MutPtr<DecimalDigits>, first: usize, split: usize) usize {
+    carry :: usize = 0;
+    index ::= first;
+    while(index < split, {
+        value = carry * Decimal.radix + chunks.groups.at(index).value;
+        !chunks.groups.set_mut(index, DecimalChunk(value: value / 2)) ? Decimal.failed
+        carry = value % 2;
+        index = index + 1;
+    });
+    carry
+}
+
+// Double the fractional part, returning the next bit of the significand.
+fraction_bit = (chunks: MutPtr<DecimalDigits>, split: usize) usize {
+    carry :: usize = 0;
+    index ::= chunks.groups.len();
+    while(split < index, {
+        index = index - 1;
+        value = 2 * chunks.groups.at(index).value + carry;
+        !chunks.groups.set_mut(index, DecimalChunk(value: value % Decimal.radix)) ? Decimal.failed
+        carry = value / Decimal.radix;
+    });
+    carry
+}
+
+round_decimal = (chunks: MutPtr<DecimalDigits>, split: usize, format: FloatFormat, tail: bool) Res<usize> {
+    // The hidden bit contributes one exponent unit. Stopping at exponent
+    // one leaves subnormal values without that bit and requires no special case.
+    scale = format.bias + format.fraction;
+    exponent ::= scale;
+    maximum = format.bias * 2;
+    first :: usize = 0;
+    guard :: usize = 0;
+    sticky ::= tail;
+    while(first + 1 < split || !(chunks.groups.at(first).value < format.hidden * 2), {
+        (exponent == maximum) ? Res.None()
+        sticky = sticky || guard != 0;
+        guard = halve_integer(chunks, first, split);
+        (guard == Decimal.failed) ? Res.None()
+        first = first + (chunks.groups.at(first).value == 0).as_usize();
+        exponent = exponent + 1;
+    });
+    significand ::= chunks.groups.at(first).value;
+    while(significand < format.hidden && 1 < exponent, {
+        bit = fraction_bit(chunks, split);
+        (bit == Decimal.failed) ? Res.None()
+        significand = significand * 2 + bit;
+        exponent = exponent - 1;
+    });
+    guard = (scale < exponent) ?
+        | true => guard
+        | false => fraction_bit(chunks, split);
+    (guard == Decimal.failed) ? Res.None()
+    i ::= split;
+    while(i < chunks.groups.len() && !sticky, {
+        sticky = chunks.groups.at(i).value != 0;
+        i = i + 1;
+    });
+    // Round to nearest, breaking an exact tie toward the even significand.
+    increment = guard != 0 && (sticky || significand % 2 != 0);
+    bits = (exponent - 1) * format.hidden + significand + increment.as_usize();
+    (bits == (maximum + 1) * format.hidden) ? Res.None()
+    Res.Some(bits)
+}

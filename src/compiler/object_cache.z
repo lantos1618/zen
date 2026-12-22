@@ -1,0 +1,206 @@
+{memcpy, getenv, fileno, close, mkdir, mkstemp, unlink, rename} = @pkg.local.posix
+{snapshot_source} = @pkg.local.package_host
+{import_start} = @pkg.local.zen_host_parse
+{artifact} = @pkg.local.artifact
+{compiler_text_buffer, CompilerTextBuffer} = @pkg.local.compiler_text
+{batch_imports} = @pkg.local.batch_host
+{import_count, import_span} = @pkg.local.ast_module
+{Optimization, TargetOs} = @pkg.local.build
+{MachBytes, mach_bytes} = @pkg.local.macho_bytes
+{system_allocator} = @pkg.local.mem
+{build_hash} = @pkg.local.native_driver
+{native_stat} = @pkg.local.native_host
+{Cache, cached_path, compiler_cache, no_cache} = @pkg.local.package_cache
+{message, stream, close_stream, join_path, finish_path, descriptor, package_file_text} = @pkg.local.package_io
+{sha256} = @pkg.local.sha256
+{read_chunk, write_output} = @pkg.local.zen_host_file
+{raw_address, raw_string, raw_alloc, raw_free, raw_slice} = @pkg.local.zen_host_memory
+
+Objects = {
+    | directory = "objects"
+    | prefix = "module-"
+    | parse = "parse-"
+    | copied: u32 = 1
+    | maximum_entry: usize = 0x4000000
+    | temporary = ".object.XXXXXX"
+    | private_mode: u32 = 0x1c0
+    | header: usize = 64
+}
+
+open_objects = (base: usize, workspace: usize) ObjectCache {
+    getenv(raw_address("ZEN_REBUILD\0")) != 0 ? no_cache()
+    cache = compiler_cache(base, workspace);
+    cache.directory == 0 ? no_cache()
+    dir = join_path(cache.directory, Objects.directory);
+    dir == 0 ? no_cache()
+    mkdir(dir, Objects.private_mode);
+    info = native_stat(-2, dir);
+    !info.directory || info.writable || info.owner.as_usize() != cache.owner ? { raw_free(dir); no_cache() }
+    ObjectCache(directory: dir, owner: cache.owner, compiler: cache.compiler)
+}
+
+close_objects = (cache: ObjectCache) void { raw_free(cache.directory) }
+
+digest = (bytes: Slice<u8>) Res<ObjectDigest> {
+    hash ::= mach_bytes(system_allocator());
+    ok = sha256(hash, bytes, 0, bytes.len());
+    data = hash.into_bytes();
+    result = ok ? | true => Res.Some(record_at<ObjectDigest>(data.slice(), 0)) | false => Res.None();
+    data.release();
+    result
+}
+
+part = (out: MutPtr<MachBytes>, value: Slice<u8>) bool { out.u64(value.len()) && out.write(value) }
+
+// The pool contains unrelated headers too. Hash exactly the ranges that
+// discovery selected, including their order and validation responsibilities.
+Settings = { level: Optimization, os: TargetOs }
+
+fingerprint = (out: MutPtr<MachBytes>, cache: ObjectCache, options: Ptr<CompilerOptions>, input: Ptr<ModuleInput>) bool {
+    imports = batch_imports(options.cache, input.catalog);
+    settings = Settings(level: options.build.optimization, os: options.build.target_os);
+    (!out.u64(cache.compiler) || !out.u64(options.build.debug.as_usize()) || !out.u64((options.header.address != 0).as_usize()) ||
+        !part(out, record_bytes<Settings>(settings)) ||
+        !part(out, raw_string(options.input)) || !part(out, package_file_text(input.source)) ||
+        !part(out, package_file_text(input.header)) || !part(out, imports.ranges)) ? false
+    count = import_count(imports.ranges);
+    i :: usize = 0;
+    while(i < count, {
+        span = import_span(imports.ranges, i);
+        !out.range(imports.text, span.begin, span.end - span.begin) ? false
+        i = i + 1;
+    });
+    true
+}
+
+disabled = () ObjectSlot { ObjectSlot(path: 0, owner: 0, key: ObjectDigest(a: 0, b: 0, c: 0, d: 0)) }
+
+object_slot = (cache: ObjectCache, options: Ptr<CompilerOptions>, input: Ptr<ModuleInput>) ObjectSlot {
+    cache.directory == 0 || options.directory == 0 ? disabled()
+    out ::= mach_bytes(system_allocator());
+    ok = fingerprint(out, cache, options, input);
+    bytes = out.into_bytes();
+    slot = ok ? | true => keyed_slot(cache, options.input, Objects.prefix, bytes.slice()) | false => disabled();
+    bytes.release();
+    slot
+}
+
+same = (x: ObjectDigest, y: ObjectDigest) bool {
+    x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d
+}
+
+restore = (slot: ObjectSlot, address: usize, size: usize) Res<Artifact> {
+    data = raw_slice(address, size);
+    !same(slot.key, record_at<ObjectDigest>(data, 0)) ? Res.None()
+    bytes = raw_slice(address + Objects.header, size - Objects.header);
+    digest(bytes) ? .Some(sum) => {
+        !same(sum, record_at<ObjectDigest>(data, 1)) ? Res.None()
+        out ::= mach_bytes(system_allocator());
+        !out.write(bytes) ? { out.release(); Res.None() }
+        Res.Some(artifact(out.into_bytes()))
+    }
+    Res.None()
+}
+
+load_object = (self: ObjectSlot) Res<Artifact> {
+    self.path == 0 ? Res.None()
+    info = native_stat(-2, self.path);
+    !info.regular || info.writable || info.owner.as_usize() != self.owner ||
+        !(Objects.header < info.size) || Objects.maximum_entry < info.size ? Res.None()
+    file = stream(self.path, "rb\0");
+    file == 0 ? Res.None()
+    address = raw_alloc(info.size);
+    ok = address != 0 && read_chunk(fileno(file), address, info.size) == info.size + 1;
+    close_stream(file);
+    result = ok ? | true => restore(self, address, info.size) | false => Res.None();
+    raw_free(address);
+    result
+}
+
+// Atomically replace a complete entry. A read or write failure only costs
+// another compilation. Nothing in the cache is itself a published executable.
+publish = (slot: ObjectSlot, file: usize, sum: ObjectDigest, bytes: Slice<u8>) bool {
+    fd = mkstemp(file);
+    fd < 0 ? false
+    key = slot.key;
+    output = descriptor(fd);
+    ok = write_output(output, record_bytes<ObjectDigest>(key)) && write_output(output, record_bytes<ObjectDigest>(sum)) &&
+        write_output(output, bytes);
+    close(fd) == 0 && ok && rename(file, slot.path) == 0 ? true
+    unlink(file);
+    false
+}
+
+write_slot = (slot: ObjectSlot, bytes: Slice<u8>) bool {
+    Objects.maximum_entry - Objects.header < bytes.len() ? false
+    digest(bytes) ? .Some(sum) => {
+        file = finish_path(compiler_text_buffer(system_allocator()).append_text(raw_string(slot.path)).append_text(Objects.temporary));
+        ok = file != 0 && publish(slot, file, sum, bytes);
+        raw_free(file);
+        ok
+    }
+    false
+}
+
+save_object = (self: ObjectSlot, output: Artifact) Artifact {
+    self.path == 0 ? output
+    data = output.into_bytes();
+    write_slot(self, data.slice());
+    artifact(data)
+}
+
+release_slot = (self: ObjectSlot) void { raw_free(self.path) }
+
+// A path selects one replaceable slot. Only the full digest authorizes a hit.
+keyed_slot = (cache: ObjectCache, path: usize, prefix: Slice<u8>, bytes: Slice<u8>) ObjectSlot {
+    digest(bytes) ? .Some(key) => {
+        id = build_hash(Cache.basis, raw_string(path));
+        ObjectSlot(path: cached_path(cache.directory, prefix, id), owner: cache.owner, key: key)
+    }
+    disabled()
+}
+
+restore_rows = (source: Ptr<DriverSource>, saved: Artifact) usize {
+    data = saved.into_bytes();
+    size = data.len();
+    valid = size != 0 && size % import_start() == 0 && !(source.buffer.snapshot_capacity < size);
+    valid && memcpy(source.snapshot, raw_address(data.slice()), size) != 0;
+    data.release();
+    valid ? size
+    0
+}
+
+// Source snapshots depend only on the parser and the exact input bytes.
+// Rebuild the catalog and select target-specific imports on every build.
+load_rows = (slot: ObjectSlot, source: Ptr<DriverSource>) usize {
+    load_object(slot) ? .Some(saved) => restore_rows(source, saved)
+    0
+}
+
+snapshot_in = (slot: ObjectSlot, source: Ptr<DriverSource>) Snapshot {
+    restored = load_rows(slot, source);
+    restored != 0 ? Snapshot(status: Objects.copied, bytes: restored, begin: 0, end: 0)
+    parsed = snapshot_source(source);
+    slot.path != 0 && parsed.status == Objects.copied && write_slot(slot, raw_slice(source.snapshot, parsed.bytes));
+    parsed
+}
+
+cached_snapshot = (cache: ObjectCache, path: usize, source: Ptr<DriverSource>) Snapshot {
+    cache.directory == 0 ? snapshot_source(source)
+    input ::= mach_bytes(system_allocator());
+    ok = input.u64(cache.compiler) && input.write(raw_slice(source.buffer.bytes, source.buffer.length));
+    bytes = input.into_bytes();
+    slot = ok ? | true => keyed_slot(cache, path, Objects.parse, bytes.slice()) | false => disabled();
+    bytes.release();
+    result = snapshot_in(slot, source);
+    release_slot(slot);
+    result
+}
+
+object_stats = (built: usize, reused: usize) void {
+    getenv(raw_address("ZEN_BUILD_STATS\0")) == 0 ? void
+    out = compiler_text_buffer(system_allocator()).append_number("Zen objects: ", built)
+        .append_number(" built, ", reused).append_text(" reused\n").into_bytes();
+    message(out.slice());
+    out.release()
+}

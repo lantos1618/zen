@@ -1,0 +1,51 @@
+{equal} = @pkg.std.bytes
+{emit_retained} = @pkg.std.meta
+{Arena, ArenaAllocator, arena} = @pkg.std.arena
+{Allocation, AllocatorTrait, Layout} = @pkg.std.mem
+
+plus = (x: usize) usize { x + 1 }
+
+// Force a short allocation and check that the failed append returned it.
+ShortAllocator* = { backing: ArenaAllocator }
+ShortAllocator.impl(AllocatorTrait, {
+    allocate* = (self: MutPtr<ShortAllocator>, layout: Layout) Res<Allocation> {
+        backing ::= self.backing;
+        backing.allocate(Layout(size: 1, align: layout.align))
+    },
+    free* = (self: MutPtr<ShortAllocator>, allocation: Allocation) void {
+        backing ::= self.backing;
+        backing.free(allocation)
+    }
+})
+
+rejected = (owner: MutPtr<Arena>, mem: ArenaAllocator) bool {
+    @meta(plus).emit(Output.Js, ShortAllocator(backing: mem)) ? .Some(bytes) => {
+        bytes.release();
+        false
+    }
+    owner.reset()
+}
+
+pinned = (owner: MutPtr<Arena>, mem: ArenaAllocator) bool {
+    @meta(plus).emit(Output.Js, mem) ? .Some(bytes) => {
+        expected = @meta(plus).emit(Output.Js);
+        live = !owner.reset() && equal(bytes.slice(), expected);
+        bytes.release();
+        live && owner.reset()
+    }
+    false
+}
+
+check = (first: Arena) u8 {
+    owner ::= first;
+    mem = owner.allocator();
+    ok = rejected(owner, mem) && pinned(owner, mem);
+    owner.release();
+    ok ? 0
+    1
+}
+
+main* = () u8 {
+    arena(65536) ? .Some(owner) => check(owner)
+    2
+}

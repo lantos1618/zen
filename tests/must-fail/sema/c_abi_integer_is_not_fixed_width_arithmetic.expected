@@ -1,2 +1,0 @@
-type mismatch: expected c_int, found int
-6:16

@@ -1,0 +1,108 @@
+{mach_bytes} = @pkg.local.macho_bytes
+{HashSize, sha256} = @pkg.local.sha256
+{align_up} = @pkg.local.apple_abi
+{DynVec} = @pkg.local.mem
+
+// The ad-hoc signature uses Apple's big-endian embedded signature format.
+// The Mach-O headers which point at it remain little-endian.
+Signing = {
+    | embedded: usize = 0xfade0cc0
+    | directory: usize = 0xfade0c02
+    | requirements: usize = 0xfade0c01
+    | cms: usize = 0xfade0b01
+    | version: usize = 0x20400
+    | ad_hoc: usize = 2
+    | executable: usize = 1
+    | directory_slot: usize = 0
+    | requirements_slot: usize = 2
+    | cms_slot: usize = 0x10000
+    | sha256_type: usize = 2
+    | identifier = "zen\0"
+    | index_size: usize = 36
+    | directory_size: usize = 88
+    | requirements_size: usize = 12
+    | wrapper_size: usize = 8
+    // Match the extra space reserved by codesign for a later CMS signature.
+    | reserve: usize = 18000
+}
+
+hash_offset = () usize {
+    Signing.directory_size + Signing.identifier.len() + Signing.requirements_slot * HashSize.sha256
+}
+
+directory_size = (pages: usize) usize { hash_offset() + pages * HashSize.sha256 }
+
+blob_size = (pages: usize) usize {
+    Signing.index_size + directory_size(pages) + Signing.requirements_size + Signing.wrapper_size
+}
+
+mac_signature = (end: usize) MacSignature {
+    offset = align_up(end, 16);
+    pages = (offset + MachPage.size - 1) / MachPage.size;
+    MacSignature(offset: offset, size: align_up(blob_size(pages) + Signing.reserve, 16), pages: pages)
+}
+
+be32 = (out: MutPtr<MachBytes>, n: usize) bool {
+    out.byte(n / 0x1000000) && out.byte((n / 0x10000) & 255) && out.byte((n / 0x100) & 255) && out.byte(n & 255)
+}
+
+be64 = (out: MutPtr<MachBytes>, n: usize) bool {
+    be32(out, n / 0x100000000) && be32(out, n & 0xffffffff)
+}
+
+superblob = (out: MutPtr<MachBytes>, pages: usize) bool {
+    requirements = Signing.index_size + directory_size(pages);
+    be32(out, Signing.embedded) && be32(out, blob_size(pages)) && be32(out, 3) &&
+        be32(out, Signing.directory_slot) && be32(out, Signing.index_size) &&
+        be32(out, Signing.requirements_slot) && be32(out, requirements) &&
+        be32(out, Signing.cms_slot) && be32(out, requirements + Signing.requirements_size)
+}
+
+code_directory = (out: MutPtr<MachBytes>, signature: MacSignature, text_size: usize) bool {
+    be32(out, Signing.directory) && be32(out, directory_size(signature.pages)) &&
+        be32(out, Signing.version) && be32(out, Signing.ad_hoc) &&
+        be32(out, hash_offset()) && be32(out, Signing.directory_size) &&
+        be32(out, Signing.requirements_slot) && be32(out, signature.pages) && be32(out, signature.offset) &&
+        out.byte(HashSize.sha256) && out.byte(Signing.sha256_type) && out.byte(0) && out.byte(MachPage.exponent) &&
+        // No scatter table, team identifier or 64-bit limit. __TEXT starts at zero.
+        out.zeros(32) && be64(out, text_size) && be64(out, Signing.executable) && out.write(Signing.identifier)
+}
+
+hash_pages = (out: MutPtr<MachBytes>, bytes: Slice<u8>, start: usize) bool {
+    pos ::= start;
+    while(pos < bytes.len(), {
+        remaining = bytes.len() - pos;
+        count = remaining < MachPage.size ? | true => remaining | false => MachPage.size;
+        !sha256(out, bytes, pos, count) ? false
+        pos = pos + count;
+    });
+    true
+}
+
+// Only page zero straddles two buffers. Hash the rest of the executable
+// directly in the linker's storage, including the padded dyld streams.
+hash_image = (out: MutPtr<MachBytes>, mem: SystemAllocator, header: Slice<u8>, body: Slice<u8>, streams: Slice<u8>) bool {
+    (MachPage.size < header.len() || (header.len() + body.len()) % MachPage.size != 0) ? false
+    split = MachPage.size - header.len();
+    page ::= mach_bytes(mem);
+    built = page.write(header) && page.range(body, 0, split);
+    first = page.into_bytes();
+    ok = built && sha256(out, first.slice(), 0, MachPage.size);
+    first.release();
+    ok && hash_pages(out, body, split) && hash_pages(out, streams, 0)
+}
+
+sign_image = (out: MutPtr<MachBytes>, mem: SystemAllocator, signature: MacSignature, text_size: usize,
+              header: Slice<u8>, body: Slice<u8>, streams: Slice<u8>) bool {
+    (header.len() + body.len() + streams.len() != signature.offset) ? false
+    // Slot -2 hashes the empty requirements set. Slot -1 has no Info.plist.
+    set ::= mach_bytes(mem);
+    built = be32(set, Signing.requirements) && be32(set, Signing.requirements_size) && be32(set, 0);
+    requirements = set.into_bytes();
+    ok = built && superblob(out, signature.pages) && code_directory(out, signature, text_size) &&
+        sha256(out, requirements.slice(), 0, requirements.len()) && out.zeros(HashSize.sha256) &&
+        hash_image(out, mem, header, body, streams) &&
+        out.write(requirements.slice()) && be32(out, Signing.cms) && be32(out, Signing.wrapper_size);
+    requirements.release();
+    ok && out.zeros(signature.size - blob_size(signature.pages))
+}

@@ -1,0 +1,116 @@
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{HttpStatus} = @pkg.std.http
+{Head, HttpLimit, parse, path_is} = @pkg.local.http_policy
+{request} = @pkg.local.request
+{morph} = @pkg.local.morph
+{page, preview_worker, respond, compiled, problem} = @pkg.local.reply
+{Catalog, example, directory_end, asset, missing} = @pkg.local.catalog
+{equal_range} = @pkg.std.bytes
+{append_bytes, append_text} = @pkg.std.io
+{read_file, begin_job, Run, ProcessExit, output_bytes, end_job} = @pkg.std.process
+
+Http = {
+    | unavailable = "Could not run the Zen compiler."
+    | invalid = "Invalid compile request."
+    | malformed = "Malformed HTTP request."
+    | forbidden = "Only local, same-origin requests are allowed."
+    | media = "Expected application/json."
+    | body_limit = "Request exceeds the size limit for this endpoint."
+    | header_limit = "Request headers exceed 8 KiB."
+    | timeout = "Compilation timed out after four seconds."
+    | too_large = "Compiler output exceeds 2 MiB."
+    | javascript = "text/javascript"
+}
+
+accepts_body = (head: Head, bytes: Slice<u8>) bool {
+    path_is(head, bytes, Catalog.compile) || path_is(head, bytes, HttpLimit.morph_path) ? true
+    end = directory_end(head, bytes, Catalog.examples);
+    end != 0 && equal_range(bytes, end, head.path_end, Catalog.compile)
+}
+
+// Stop reading as soon as the request can be served or rejected.
+request_limit* = (bytes: Slice<u8>, port: usize) usize {
+    head = parse(bytes, port);
+    head.status == HttpStatus.none ? HttpLimit.header - bytes.len()
+    head.status != HttpStatus.ok || !head.post || !accepts_body(head, bytes) ? 0
+    end = head.body + head.length;
+    bytes.len() < end ? end - bytes.len()
+    0
+}
+
+// The caller lends an empty response buffer. A successful reply owns its
+// bytes independently of the input and any temporary compiler output.
+prepare_reply* = (bytes: Slice<u8>, port: usize, out: MutPtr<DynVec<SystemAllocator>>, eof: bool) bool {
+    head = parse(bytes, port);
+    head.status == HttpStatus.none ? false
+    head.status != HttpStatus.ok ? reject(out, head.status)
+    !head.post ? get(out, head, bytes)
+    !accepts_body(head, bytes) ? missing(out)
+    bytes.len() < head.body + head.length ? eof && problem(out, HttpStatus.bad_request, Http.malformed)
+    path_is(head, bytes, HttpLimit.morph_path) ? morph(out, head, bytes)
+    !begin_job() ? problem(out, HttpStatus.internal_server_error, Http.unavailable)
+    ready = compile_request(out, head, bytes);
+    end_job();
+    ready
+}
+
+reject = (out: MutPtr<DynVec<SystemAllocator>>, status: usize) bool {
+    status == HttpStatus.forbidden ? problem(out, status, Http.forbidden)
+    status == HttpStatus.unsupported_media_type ? problem(out, status, Http.media)
+    status == HttpStatus.payload_too_large ? problem(out, status, Http.body_limit)
+    status == HttpStatus.request_header_fields_too_large ? problem(out, status, Http.header_limit)
+    problem(out, status, Http.malformed)
+}
+
+compile_request = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>) bool {
+    root ::= dyn_vec<SystemAllocator>(system_allocator());
+    end = directory_end(head, data, Catalog.examples);
+    start = head.path_begin + 1;
+    valid = end == 0 ?
+        | true => append_text(root, Catalog.default_project)
+        | false => append_bytes(root, data, start, end - start);
+    ok = valid && build(out, head, data, root.slice());
+    root.release();
+    ok
+}
+
+build = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>, root: Slice<u8>) bool {
+    asset(root, "build.z").len() == 0 ? missing(out)
+    request(data, head.body, head.length, root) ? .Some(run) => reply(out, run)
+    problem(out, HttpStatus.bad_request, Http.invalid)
+}
+
+reply = (out: MutPtr<DynVec<SystemAllocator>>, run: Run) bool {
+    run.exit ?
+        | .Success => compiled(out, true, output_bytes(), run.elapsed_us)
+        | .Nonzero => compiled(out, false, output_bytes(), run.elapsed_us)
+        | .Timeout => problem(out, HttpStatus.gateway_timeout, Http.timeout)
+        | .OutputLimit => problem(out, HttpStatus.payload_too_large, Http.too_large)
+        | .Failed => problem(out, HttpStatus.internal_server_error, Http.unavailable)
+}
+
+get = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>) bool {
+    path_is(head, data, "/") ? page(out, read_file("index.html", Catalog.limit), false)
+    path_is(head, data, "/examples") ? respond(out, HttpStatus.ok, "text/plain", read_file("catalog", Catalog.limit))
+    path_is(head, data, "/style.css") ? style(out, "style.css")
+    path_is(head, data, "/browser.js") ? script(out, "browser.js")
+    path_is(head, data, "/mailbox.js") ? script(out, "mailbox.js")
+    path_is(head, data, "/runtime.js") ? preview_worker(out, read_file("runtime.js", Catalog.limit))
+    path_is(head, data, "/app.js") ? script(out, "app.js")
+    path_is(head, data, "/project.js") ? script(out, "project.js")
+    path_is(head, data, "/editor.js") ? script(out, "editor.js")
+    path_is(head, data, "/worker.js") ? script(out, "worker.js")
+    path_is(head, data, "/ascii.js") ? script(out, "ascii.js")
+    path_is(head, data, "/bytes.js") ? script(out, "bytes.js")
+    path_is(head, data, "/stdout_web.js") ? script(out, "stdout_web.js")
+    path_is(head, data, "/stdout.js") ? script(out, "stdout.js")
+    example(out, head, data)
+}
+
+script = (out: MutPtr<DynVec<SystemAllocator>>, name: Slice<u8>) bool {
+    respond(out, HttpStatus.ok, Http.javascript, read_file(name, Catalog.limit))
+}
+
+style = (out: MutPtr<DynVec<SystemAllocator>>, name: Slice<u8>) bool {
+    respond(out, HttpStatus.ok, "text/css", read_file(name, Catalog.limit))
+}

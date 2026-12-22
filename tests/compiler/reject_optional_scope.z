@@ -1,0 +1,5 @@
+bad = (option: Res<u16>) u16 {
+    option ?
+        | .Some(word) => word
+        | .None => word
+}

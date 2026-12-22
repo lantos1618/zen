@@ -1,0 +1,155 @@
+{equal_range, contains_byte} = @pkg.std.bytes
+{system_allocator, dyn_vec} = @pkg.std.mem
+
+// The host gives each configuration process its own graph descriptor.
+// A record consists of three NUL-terminated fields. stdout is for diagnostics.
+Channel = { | graph: i32 = 3 | end = "\0" | failed: i32 = 1 }
+stop: (status: i32) void = ffi(c.symbol("stdlib.h", "exit"))
+
+// A slice crosses the C ABI as (address, length). A short write invalidates
+// the entire graph and the driver discards the partial configuration.
+write: (fd: i32, bytes: Slice<u8>) usize = ffi(c.symbol("unistd.h", "write"))
+
+send = (bytes: Slice<u8>) bool {
+    bytes.len() == 0 || write(Channel.graph, bytes) == bytes.len()
+}
+
+token = (bytes: Slice<u8>) bool {
+    !contains_byte(bytes, 0) && send(bytes) && send(Channel.end)
+}
+
+record = (node: Artifact, key: Slice<u8>, value: Slice<u8>) Artifact {
+    !(token(node.name) && token(key) && token(value)) ? { stop(Channel.failed); node }
+    node
+}
+
+declare = (name: Slice<u8>, kind: Slice<u8>, source: Slice<u8>) Artifact {
+    record(Artifact(name: name), kind, source)
+}
+
+// A File is inert until selected. Each collection belongs to one executable.
+// Multiple executables compose with also(), retaining separate directories.
+product = (owner: Slice<u8>, output: Output) File {
+    output ?
+        | .Wasm => File(kind: FileKind.Wasm(), producer: owner, name: "main.wasm", text: "")
+        | .Wat => File(kind: FileKind.Wat(), producer: owner, name: "main.wat", text: "")
+        | .Native => File(kind: FileKind.Native(), producer: owner, name: owner, text: "")
+}
+
+is_wasm = (kind: FileKind) bool { kind ? | .Wasm => true | _ => false }
+
+File.impl({
+    bindings = (self: File, language: Language) File {
+        !is_wasm(self.kind) ? { stop(Channel.failed); self }
+        language ? | .JavaScript => File(kind: FileKind.JsBindings(), producer: self.producer, name: "main.js", text: "")
+    }
+})
+
+field = (out: MutPtr<DynVec<SystemAllocator>>, value: Slice<u8>) bool {
+    !contains_byte(value, 0) && out.append_range_into(value, 0, value.len()) && out.append_range_into(Channel.end, 0, 1)
+}
+
+encode = (out: MutPtr<DynVec<SystemAllocator>>, file: File) bool {
+    file.kind ?
+        | .Wasm => field(out, "wasm") && field(out, file.name)
+        | .Wat => field(out, "wat") && field(out, file.name)
+        | .Native => field(out, "binary") && field(out, file.name)
+        | .JsBindings => field(out, "js_bindings") && field(out, file.name)
+        | .Asset => field(out, "asset") && field(out, file.name)
+        | .Text => out.append_range_into("/", 0, 1) && field(out, file.name) && field(out, file.text)
+}
+
+Files.impl({
+    empty = () Files { Files(entries: dyn_vec(system_allocator()), valid: true) },
+    append = (self: Files, file: File) Files {
+        valid = self.valid;
+        out ::= self.entries;
+        ok = valid && field(out, file.producer) && encode(out, file);
+        Files(entries: out, valid: ok)
+    }
+})
+
+field_end = (bytes: Slice<u8>, start: usize) usize {
+    end ::= start;
+    while(end < bytes.len() && bytes[end] != 0, { end = end + 1; });
+    end
+}
+
+// A generated file carries its producer. Static assets inherit the owner
+// of this collection. Reject a file selected from another executable.
+publish = (owner: Slice<u8>, entries: Slice<u8>) bool {
+    owner.len() == 0 ? false
+    row ::= dyn_vec<SystemAllocator>(system_allocator());
+    i :: usize = 0;
+    while(i < entries.len(), {
+        owner_end = field_end(entries, i);
+        i < owner_end && !equal_range(entries, i, owner_end, owner) ? { row.release(); false }
+        start = owner_end + 1;
+        i = field_end(entries, field_end(entries, start) + 1) + 1;
+        !row.append_range_into(entries, start, i - start) || !token(owner) || !send(row.slice()) ? { row.release(); false }
+        row.clear();
+    });
+    row.release();
+    true
+}
+
+Build.impl({
+    file = (self: Build, name: Slice<u8>) File { File(kind: FileKind.Asset(), producer: "", name: name, text: "") },
+    text = (self: Build, name: Slice<u8>, contents: Slice<u8>) File {
+        File(kind: FileKind.Text(), producer: "", name: name, text: contents)
+    },
+    executable = (self: Build, name: Slice<u8>, source: Slice<u8>) Artifact { declare(name, "exe", source) },
+    library = (self: Build, name: Slice<u8>, source: Slice<u8>) Artifact { declare(name, "lib", source) },
+    native_library = (self: Build, name: Slice<u8>, root: Slice<u8>) Artifact { declare(name, "sdk", root) },
+    test = (self: Build, name: Slice<u8>, source: Slice<u8>, harness: Slice<u8>) Artifact {
+        record(declare(name, "test", source), "harness", harness)
+    },
+    batch = (self: Build, name: Slice<u8>, root: Slice<u8>, modules: Slice<u8>, interfaces: Slice<u8>) Artifact {
+        node = declare(name, "batch", root);
+        record(record(node, "modules", modules), "interfaces", interfaces)
+    }
+})
+
+Artifact.impl({
+    files = (self: Artifact, outputs: Files) Artifact {
+        record(self, "files", "");
+        ok = outputs.valid && publish(self.name, outputs.entries.slice());
+        outputs.entries.release();
+        !ok ? { stop(Channel.failed); self }
+        self
+    },
+    emit = (self: Artifact, output: Output) File { product(self.name, output) },
+    also = (self: Artifact, other: Artifact) Artifact { record(self, "also", other.name) },
+    depends_on = (self: Artifact, library: Artifact) Artifact { record(self, "depends", library.name) },
+    use = (self: Artifact, packages: Packages) Artifact {
+        valid = packages.valid;
+        bytes = packages.into_bytes();
+        sent = token(self.name) && token("packages") && token(bytes.slice());
+        bytes.release();
+        !(valid && sent) ? { stop(Channel.failed); self }
+        self
+    },
+    local = (self: Artifact, path: Slice<u8>) Artifact { record(self, "local", path) },
+    header = (self: Artifact, path: Slice<u8>) Artifact { record(self, "header", path) },
+    native = (self: Artifact, path: Slice<u8>) Artifact { record(self, "native", path) },
+    include_dir = (self: Artifact, path: Slice<u8>) Artifact { record(self, "include", path) },
+    library_dir = (self: Artifact, path: Slice<u8>) Artifact { record(self, "library_dir", path) },
+    link = (self: Artifact, name: Slice<u8>) Artifact { record(self, "link", name) },
+    source = (self: Artifact, path: Slice<u8>) Artifact { record(self, "source", path) },
+    registry = (self: Artifact, imports: Slice<u8>, outputs: Slice<u8>, dispatch: Slice<u8>) Artifact {
+        first = record(self, "registry", imports);
+        record(record(first, "registry", outputs), "registry", dispatch)
+    },
+    object = (self: Artifact, path: Slice<u8>) Artifact { record(self, "object", path) },
+    // A slash-prefixed key is an output relative to the product directory.
+    output = (self: Artifact, name: Slice<u8>, text: Slice<u8>) Artifact {
+        !(token(self.name) && send("/") && token(name) && token(text)) ? { stop(Channel.failed); self }
+        self
+    },
+    copy = (self: Artifact, path: Slice<u8>) Artifact { record(self, "copy", path) }
+})
+
+finish = (artifact: Artifact) u8 {
+    record(artifact, "root", "");
+    0
+}

@@ -1,3 +1,0 @@
-{ Point } = app.shape
-
-origin = () Point { Point(x: 0) }

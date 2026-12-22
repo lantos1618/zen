@@ -1,0 +1,41 @@
+#!/bin/sh
+# Build the benchmark itself with Zen before entering a private source tree.
+set -eu
+cd "$(dirname "$0")/.."
+[ "$(uname -sm)" = "Darwin arm64" ] || { echo 'Requires Apple silicon' >&2; exit 1; }
+lib=${ZEN_TREE_SITTER:-build/mac-arm64/tree-sitter-0.27.2/lib}
+ZEN_TREE_SITTER=$(cd "$lib" && pwd)
+export ZEN_TREE_SITTER
+out=$(mktemp -d "${TMPDIR:-/tmp}/zen-bench.XXXXXXXX")
+trap 'rm -rf "$out"' EXIT
+mkdir "$out/dev"
+cp -R Makefile build.z src std "$out/"
+cp -R dev/zen-native dev/bench "$out/dev/"
+./dev/bench/build-runner "$out" dev/bench/main.z compare
+(
+    cd "$out"
+    export ZEN=./previous ZEN_STAGE0=previous TREE_SITTER_OBJECT=tree-sitter.o
+    cat >>Makefile <<'MAKE'
+
+override TREE_SITTER_CFLAGS = -I"$(ZEN_TREE_SITTER)/include"
+override TREE_SITTER_LIBS = tree-sitter.o
+override CFLAGS = -O2 -Wno-parentheses-equality
+ifdef ZEN_COMPARE
+include dev/bench/compare.mk
+endif
+MAKE
+    clang -O2 -I"$ZEN_TREE_SITTER/include" -I"$ZEN_TREE_SITTER/src" -c "$ZEN_TREE_SITTER/src/lib.c" -o tree-sitter.o
+    sdk=build/mac-arm64
+    mkdir -p "$sdk/tree-sitter-0.27.2"
+    ln -s "$ZEN_TREE_SITTER" "$sdk/tree-sitter-0.27.2/lib"
+    ln -s ../../tree-sitter.o "$sdk/tree-sitter.o"
+    ./runner "$@"
+)
+if [ -f "$out/install" ]; then
+    mkdir -p build/mac-arm64
+    for path in mac-arm64:zen-direct mac-object:zen-object; do
+        dest=build/mac-arm64/${path#*:}
+        cp "$out/${path%:*}" "$dest.$$"
+        mv "$dest.$$" "$dest"
+    done
+fi

@@ -1,0 +1,6 @@
+{CompileError} = @pkg.local.diagnostic
+{Records} = @pkg.local.storage
+{SignatureBuilder, CheckedRecordField, RecordLayouts} = @pkg.local.signature_table
+
+build_record_layouts*: (entries: MutPtr<SignatureBuilder>, fields: Records<CheckedRecordField>,
+                       collected: Res<CompileError>) Res<RecordLayouts, CompileError>

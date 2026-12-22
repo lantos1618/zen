@@ -1,0 +1,212 @@
+{getenv, fileno, access, mkdir, rename} = @pkg.local.posix
+{BuildOptions, package_build} = @pkg.local.build
+{write_build_entry} = @pkg.local.build_graph
+{default_output, mac_object_output} = @pkg.local.compiler
+{DiagnosticCode} = @pkg.local.diagnostic
+{CompilerTextBuffer, choose_text, compiler_text_buffer} = @pkg.local.compiler_text
+{stage_mac} = @pkg.local.mac_link_driver
+{system_allocator} = @pkg.local.mem
+{build_hash, hash_step} = @pkg.local.native_driver
+{native_stat} = @pkg.local.native_host
+{prepare_output, publish_output, discard_output} = @pkg.local.output_file
+{Cache, cached_path, compiler_cache} = @pkg.local.package_cache
+{DriverSource, read_source, release_source, release_parse_cache} = @pkg.local.package_host
+{ProcessArgs, arguments, host_options, stream, stream_descriptor, output_file, temporary_stream, close_stream, rewind_stream, message, diagnostic_line, package_detail,
+ matches, system_error, finish_path, join_path, write_file_text, unknown_file, source_file} = @pkg.local.package_io
+{PackageObject, open_build_sources, next_package_object, compile_package_module, close_sources} = @pkg.local.package_sources
+{read_chunk, write_output} = @pkg.local.zen_host_file
+{remove_tree} = @pkg.local.zen_host_git
+{raw_address, raw_alloc, raw_free, raw_slice, raw_string, load_byte, load_word, store_word} = @pkg.local.zen_host_memory
+{host_target, std_root} = @pkg.local.zen_host_std
+{host_errno, host_tool, spawnv, spawn_builder} = @pkg.local.zen_host_tools
+
+Builder = {
+    | chunk: usize = 8192
+    | preamble = "#include <stdint.h>\nextern uint8_t zen_main(void);\nint main(void) { return zen_main(); }\n"
+    | different_device: i32 = 18
+}
+
+build_root* = (root: usize) usize {
+    play = getenv(raw_address("ZEN_PLAY_BUILD\0"));
+    play == 0 ? root
+    load_byte(play) == '/' ? play
+    0
+}
+
+standard_include* = () usize {
+    finish_path(compiler_text_buffer(system_allocator()).append_text("-I").append_text(raw_string(std_root())).append_text("/native"))
+}
+
+initialize_cache = (modules: usize, base: usize, dir: usize) void {
+    cache = compiler_cache(base, dir);
+    store_word(modules, Cache.directory, cache.directory);
+    store_word(modules, Cache.owner, cache.owner);
+    store_word(modules, Cache.compiler, cache.compiler)
+}
+
+statistics = (modules: usize) void {
+    getenv(raw_address("ZEN_BUILD_STATS\0")) == 0 ? void
+    out = compiler_text_buffer(system_allocator()).append_number("host modules: ", load_word(modules, Cache.built))
+        .append_number(" built, ", load_word(modules, Cache.reused)).append_text(" reused\n").into_bytes();
+    message(out.slice());
+    out.release()
+}
+
+hash_input = (key: usize, path: usize, scratch: usize) Res<usize> {
+    file = stream(path, "rb\0");
+    file == 0 ? { system_error(path); Res.None() }
+    value ::= key;
+    fd = fileno(file);
+    count ::= read_chunk(fd, scratch, Builder.chunk);
+    while(1 < count, {
+        value = build_hash(value, raw_slice(scratch, count - 1));
+        count = read_chunk(fd, scratch, Builder.chunk);
+    });
+    (!close_stream(file) || count == 0) ? Res.None()
+    Res.Some(hash_step(value, 256))
+}
+
+Runner = { dir: usize, modules: usize, sources: usize, generated: usize, native: bool }
+Inputs = { key: usize, direct: bool }
+
+// The runner depends on implementation bytes, even if the interface did not change.
+collect = (runner: Runner, args: MutPtr<ProcessArgs>, scratch: usize, include: usize) Res<Inputs> {
+    (scratch == 0 || include == 0) ? Res.None()
+    tool = host_tool(raw_address("ZEN_HOST_CC\0"), raw_address("cc\0"));
+    !(args.add(tool) && args.add(raw_address("-std=c11\0")) && args.add(raw_address("-Wno-parentheses-equality\0")) &&
+        args.add(include) && args.add(runner.generated)) ? Res.None()
+    value ::= load_word(runner.modules, Cache.compiler);
+    i :: usize = 0;
+    while(i < 4, {
+        word = load_word(args.address(), i);
+        value = build_hash(value, raw_slice(word, raw_string(word).len() + 1));
+        i = i + 1;
+    });
+    key ::= hash_input(value, runner.generated, scratch);
+    item ::= PackageObject(source: 0, object: 0, standard: false);
+    direct ::= runner.native;
+    while(next_package_object(runner.sources, item), {
+        key = key ? | .Some(hash) => hash_input(hash, item.source, scratch) | .None => Res.None();
+        text = raw_string(item.source);
+        direct = direct && text.len() != 0 && text[text.len() - 1] == 'o';
+        !args.add(item.source) ? Res.None()
+    });
+    key ? .Some(hash) => Res.Some(Inputs(key: hash, direct: direct))
+    Res.None()
+}
+
+runner_path = (runner: Runner, key: usize) usize {
+    cache = load_word(runner.modules, Cache.directory);
+    dir = cache == 0 ? | true => runner.dir | false => cache;
+    cached_path(dir, "builder-", key)
+}
+
+link_native = (program: usize, args: MutPtr<ProcessArgs>) bool {
+    output ::= output_file(program);
+    ok = prepare_output(output, false) && stage_mac(output, args.address() + 32, args.count() - 4, false, 0, 0) &&
+        publish_output(output);
+    discard_output(output, !ok);
+    ok
+}
+
+compile_runner = (runner: Runner, args: MutPtr<ProcessArgs>, program: usize, graph: usize) bool {
+    shim = join_path(runner.dir, "start.c");
+    binary = join_path(runner.dir, "runner");
+    ok = binary != 0 && (!runner.native || (shim != 0 && write_file_text(shim, Builder.preamble) && args.add(shim))) &&
+        args.add(raw_address("-o\0")) && args.add(binary) && args.add(0) && spawnv(args.address());
+    raw_free(shim);
+    result = ok && install_runner(binary, program, graph);
+    raw_free(binary);
+    result
+}
+
+install_runner = (binary: usize, program: usize, graph: usize) bool {
+    rename(binary, program) == 0 ? spawn_builder(program, graph)
+    host_errno() == Builder.different_device ? spawn_builder(binary, graph)
+    system_error(program)
+}
+
+run_program = (runner: Runner, args: MutPtr<ProcessArgs>, program: usize, direct: bool, graph: usize) bool {
+    program == 0 ? false
+    info = native_stat(-2, program);
+    info.ok && (!info.regular || info.writable || info.owner.as_usize() != load_word(runner.modules, Cache.owner)) ? false
+    info.ok && access(program, 1) == 0 ? spawn_builder(program, graph)
+    direct ? link_native(program, args) && spawn_builder(program, graph)
+    compile_runner(runner, args, program, graph)
+}
+
+execute_runner = (runner: Runner, args: MutPtr<ProcessArgs>, inputs: Inputs, graph: usize) bool {
+    program = runner_path(runner, inputs.key);
+    ok = run_program(runner, args, program, inputs.direct, graph);
+    raw_free(program);
+    ok
+}
+
+build_runner = (runner: Runner, graph: usize) bool {
+    scratch = raw_alloc(Builder.chunk);
+    include = standard_include();
+    args ::= arguments();
+    result = collect(runner, args, scratch, include);
+    ok = result ? | .Some(inputs) => execute_runner(runner, args, inputs, graph) | .None => false;
+    args.release();
+    raw_free(include);
+    raw_free(scratch);
+    ok
+}
+
+Recipe = { root: usize, manifest: usize, step: usize, target_name: usize, cache: usize, build: BuildOptions }
+
+configure = (recipe: Recipe, dir: usize, graph: usize, entry: usize, generated: usize,
+             storage: usize, native: bool, preamble: Slice<u8>) bool {
+    (entry == 0 || generated == 0 || storage == 0) ? false
+    host = host_target();
+    file = stream(entry, "wx\0");
+    file == 0 ? false
+    written = write_build_entry(stream_descriptor(file), raw_string(recipe.step), raw_string(host),
+                                raw_string(recipe.target_name), recipe.build.optimization);
+    (!close_stream(file) || !written) ? false
+    mode = native ? | true => mac_object_output() | false => default_output();
+    options = host_options(mode, package_build(raw_string(host)), false, preamble, entry, 0, dir, generated);
+    modules = storage + 8;
+    initialize_cache(modules, recipe.cache, dir);
+    ready = open_build_sources(storage, dir, entry, build_root(recipe.root), recipe.manifest, modules);
+    sources = load_word(storage, 0);
+    ok = ready && compile_package_module(sources, options) &&
+        build_runner(Runner(dir: dir, modules: modules, sources: sources, generated: generated, native: native), graph);
+    statistics(modules);
+    release_parse_cache(modules);
+    close_sources(sources);
+    ok
+}
+
+configure_at = (recipe: Recipe, dir: usize) Res<DriverSource> {
+    mkdir(dir, 448) != 0 ? Res.None()
+    native = matches(raw_string(host_target()), "macos_arm64") && getenv(raw_address("ZEN_HOST_CC\0")) == 0;
+    entry = join_path(dir, "entry.z");
+    generated = native ? | true => join_path(dir, "entry.o") | false => join_path(dir, "entry.c");
+    storage = raw_alloc((Cache.words + 1) * 8);
+    graph = temporary_stream();
+    data ::= source_file(unknown_file());
+    ok = graph != 0 && configure(recipe, dir, graph, entry, generated, storage, native, choose_text(native, "", Builder.preamble)) &&
+        rewind_stream(graph) && read_source(graph, data.buffer);
+    raw_free(entry);
+    raw_free(generated);
+    raw_free(storage);
+    close_stream(graph);
+    remove_tree(dir);
+    ok ? Res.Some(data)
+    release_source(data);
+    package_detail(recipe.manifest, DiagnosticCode.BuildStepConfigurationFailed(), raw_string(recipe.step));
+    Res.None()
+}
+
+configure_package* = (root: usize, manifest: usize, step: usize, target_name: usize, cache: usize,
+                      out: usize, build: BuildOptions) Res<DriverSource> {
+    std_root() == 0 ? { diagnostic_line(DiagnosticCode.MissingBuildStandardLibrary()); Res.None() }
+    dir = join_path(out, ".configure");
+    dir == 0 ? Res.None()
+    result = configure_at(Recipe(root: root, manifest: manifest, step: step, target_name: target_name,
+                                cache: cache, build: build), dir);
+    raw_free(dir);
+    result
+}

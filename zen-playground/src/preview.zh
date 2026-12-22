@@ -1,0 +1,3 @@
+// The payload travels beside its tag. Text is UTF-8, frames transfer their RGBA buffer.
+Reply* = | Error | Line | Result | Image: usize
+Preview* = { | width: usize = 160 | height: usize = 96 | channels: usize = 4 }

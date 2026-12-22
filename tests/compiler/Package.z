@@ -1,0 +1,2 @@
+spans = StaticLibrary(source: "modules/spans.z")
+check_spans = Test(source: "modules/span_caller.z", dependencies: [spans], harness: "check-package-link.c")

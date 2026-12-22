@@ -1,0 +1,34 @@
+{IrWriter} = @pkg.local.ir_wire
+{Spellings} = @pkg.local.ir_spellings
+{LoweredBody} = @pkg.local.ir
+{Artifact} = @pkg.local.artifact
+{EmitScope, BackendTrait, Dependencies} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+{SignatureTable} = @pkg.local.signature_table
+{Span} = @pkg.local.syntax
+
+// Internal versioned lowered IR for the native runtime library.
+RetainedProgram* = {
+    | version = "ZenIR2"
+    | off: u8 = 0
+    | standard: u8 = 1
+    | native: u8 = 2
+    | posix: u8 = 0
+    | macos: u8 = 1
+    | linux: u8 = 2
+    | web: u8 = 3
+    | windows: u8 = 4
+}
+
+retained_program*: (table: Ptr<SignatureTable>, scope: EmitScope,
+                    selector: Slice<u8>, output: Span) Res<Artifact, CompileError>
+
+PoolCursor* = { count*: usize }
+Frozen* = { cursor:: PoolCursor, names:: Spellings, header:: IrWriter, bodies:: IrWriter }
+Frozen.impl(BackendTrait, {
+    include_callees*: (self: Ptr<Frozen>) bool,
+    supports*: (self: Ptr<Frozen>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool,
+    emit*: (self: MutPtr<Frozen>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError>,
+    finish*: (self: Frozen, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError>,
+    release*: (self: Frozen) void
+})

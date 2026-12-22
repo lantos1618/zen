@@ -1,4 +1,0 @@
-main = (env: Env) i32 {
-    value = 0x;
-    0
-}

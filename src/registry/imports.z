@@ -1,0 +1,7 @@
+{BackendTrait, Definition, Dependencies} = @pkg.local.backend
+{C, new_C} = @pkg.local.emit_c
+{TextIr, new_TextIr, BackendIr, new_BackendIr} = @pkg.local.emit_ir
+{Wat, new_Wat} = @pkg.local.emit_wat
+{MacArm64, new_MacArm64, MacObject, new_MacObject} = @pkg.local.emit_mac_arm64
+{Js, new_Js} = @pkg.local.emit_js
+{Wgsl, new_Wgsl} = @pkg.local.emit_wgsl

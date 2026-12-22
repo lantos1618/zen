@@ -1,0 +1,14 @@
+{Address, Mailbox} = @pkg.std.mailbox
+
+// Portable actor behavior. The host allocates positive IDs and transports
+// mail. Each program defines its own rules for creating actors.
+Mail* = { sender*: usize, recipient*: usize, message*: usize }
+ActorTrait*<T> = {
+    send: (sender: T, recipient: usize, message: usize) Mail,
+    receive: (receiver: MutPtr<T>, mail: Mail) bool
+}
+
+// Programs that spawn supply actor_main* = (actor: Actor) void and may dispatch on kind.
+// Each detached actor owns a fresh inbox, closed automatically when actor_main returns.
+Actor* = { inbox*: Mailbox, parent*: Address, kind*: usize, argument*: usize }
+spawn*: (parent: Address, kind: usize, argument: usize) bool

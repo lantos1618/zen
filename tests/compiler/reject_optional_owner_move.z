@@ -1,0 +1,6 @@
+Block = { address: Res<OwnedPtr<u8>> }
+
+bad* = (result: Res<Block>) Res<Block> {
+    moved = result;
+    result
+}

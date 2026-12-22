@@ -1,0 +1,5 @@
+Span* = { begin*: usize, end*: usize }
+
+span_new*: (start: usize, stop: usize) Span
+span_begin*: (span: Span) usize
+span_project*: (start: usize, stop: usize) usize

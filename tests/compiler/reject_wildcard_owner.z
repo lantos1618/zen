@@ -1,0 +1,8 @@
+{DynVec, SystemAllocator} = @pkg.local.mem
+Entry = | Owned: DynVec<SystemAllocator> | Empty
+
+bad = (entry: Entry) u8 {
+    entry ?
+        | .Empty => 0
+        | _ => 1
+}

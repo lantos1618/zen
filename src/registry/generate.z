@@ -1,0 +1,19 @@
+
+{RegistrySource, RegistryAscii, RegistryByte, RegistrySection, RegistrySinkTrait, RegistryWriter, registry_writer} = @pkg.local.registry_template
+
+write_slice: (out: usize, text: Slice<u8>) bool = ffi(c.symbol("zen_host_file.h", "zen_host_write_slice"))
+
+RegistryFile* = { fd: usize }
+
+RegistryFile.impl(RegistrySinkTrait, {
+    write* = (out: MutPtr<RegistryFile>, text: Slice<u8>) bool { write_slice(out.fd, text) }
+})
+
+stdout_registry = (names: Slice<u8>) RegistryWriter<RegistryFile> {
+    registry_writer<RegistryFile>(RegistryFile(fd: 1), names)
+}
+
+generate* = (header: bool) bool {
+    out ::= stdout_registry(@meta(BackendTrait).implementations());
+    out.write_registry(RegistrySource.no_imports, header)
+}

@@ -1,0 +1,164 @@
+{lock_word_unchecked, unlock_word_unchecked, into_word_unchecked, from_word_unchecked} = @pkg.std.atomic_words
+{allocation_unchecked, empty_allocation, take_address, valid_alignment} = @pkg.std.mem
+
+malloc: (bytes: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "malloc"))
+free_bytes: (pointer: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
+invalid_return: () void = ffi(c.symbol("stdlib.h", "abort"))
+
+anchor: () usize = ffi(c.symbol("atomic_words.h", "atomic_word_anchor"))
+new_words: (count: usize) usize = ffi(c.symbol("atomic_words.h", "atomic_word_array"))
+load: (array: usize, index: usize) usize = ffi(c.symbol("atomic_words.h", "atomic_word_load"))
+store: (array: usize, index: usize, value: usize) void = ffi(c.symbol("atomic_words.h", "atomic_word_store"))
+cas: (array: usize, index: usize, expected: usize, desired: usize) bool =
+    ffi(c.symbol("atomic_words.h", "atomic_word_cas"))
+
+// Slot addresses stay valid for stale copies. Only the small control words
+// survive reuse. The byte allocation is returned at the last release.
+Slot = {
+    | lock: usize = 0
+    | generation: usize = 1
+    | base: usize = 2
+    | capacity: usize = 3
+    | used: usize = 4
+    | live: usize = 5
+    | closed: usize = 6
+    | next: usize = 7
+    | words: usize = 8
+    | last_generation: usize = 0xffffffffffffffff
+    | max_bytes: usize = 0x7fffffffffffffff
+}
+
+// Only creation and final release touch the free stack. Lock the candidate
+// before reading next so a concurrent pop and push cannot reuse an old link.
+acquire_slot = () usize {
+    head = anchor();
+    slot ::= load(head, 0);
+    while(slot != 0, {
+        lock_word_unchecked(slot, Slot.lock);
+        cas(head, 0, slot, load(slot, Slot.next)) ? slot
+        unlock_word_unchecked(slot, Slot.lock);
+        slot = load(head, 0);
+    });
+    fresh = new_words(Slot.words);
+    fresh == 0 ? 0
+    lock_word_unchecked(fresh, Slot.lock);
+    fresh
+}
+
+recycle = (slot: usize) void {
+    // Retire permanently before a stale generation could ever match again.
+    load(slot, Slot.generation) == Slot.last_generation ? void
+    head = anchor();
+    next ::= load(head, 0);
+    store(slot, Slot.next, next);
+    while(!cas(head, 0, next, slot), {
+        next = load(head, 0);
+        store(slot, Slot.next, next);
+    });
+}
+
+arena = (capacity: usize) Res<Arena> {
+    Slot.max_bytes < capacity ? Res.None()
+    bytes :: usize = capacity == 0 ? | true => 1 | false => capacity;
+    malloc(bytes) ? .Some(data) => open_slot(data, capacity)
+    Res.None()
+}
+
+open_slot = (data: OwnedPtr<u8>, capacity: usize) Res<Arena> {
+    slot = acquire_slot();
+    slot == 0 ? discard(data)
+    generation = load(slot, Slot.generation) + 1;
+    base = into_word_unchecked(data);
+    store(slot, Slot.generation, generation);
+    store(slot, Slot.base, base);
+    store(slot, Slot.capacity, capacity);
+    store(slot, Slot.used, 0);
+    store(slot, Slot.closed, 0);
+    unlock_word_unchecked(slot, Slot.lock);
+    Res.Some(Arena(token: from_word_unchecked(base), handle: ArenaAllocator(slot: slot, generation: generation)))
+}
+
+discard = (data: OwnedPtr<u8>) Res<Arena> { free_bytes(data); Res.None() }
+
+reset_cursor = (slot: usize) bool {
+    load(slot, Slot.live) != 0 ? false
+    store(slot, Slot.used, 0);
+    true
+}
+
+Arena.impl(ArenaTrait, {
+    allocator = (self: Ptr<Arena>) ArenaAllocator { self.handle },
+
+    reset = (self: MutPtr<Arena>) bool {
+        slot = self.handle.slot;
+        lock_word_unchecked(slot, Slot.lock);
+        idle = reset_cursor(slot);
+        unlock_word_unchecked(slot, Slot.lock);
+        idle
+    }
+})
+
+Arena.impl(ReleasableTrait, {
+    release = (self: Arena) void {
+        slot = self.handle.slot;
+        self.token ? .Some(data) => close(slot, data)
+    }
+})
+
+close = (slot: usize, data: OwnedPtr<u8>) void {
+    lock_word_unchecked(slot, Slot.lock);
+    into_word_unchecked(data) != load(slot, Slot.base) ? invalid_return()
+    store(slot, Slot.closed, 1);
+    finish(slot)
+}
+
+// Called under this slot's lock by either close or the last block return.
+finish = (slot: usize) void {
+    load(slot, Slot.closed) == 0 || load(slot, Slot.live) != 0 ? unlock_word_unchecked(slot, Slot.lock)
+    base = load(slot, Slot.base);
+    recycle(slot);
+    unlock_word_unchecked(slot, Slot.lock);
+    from_word_unchecked(base) ? .Some(data) => free_bytes(data)
+}
+
+ArenaAllocator.impl(AllocatorTrait, {
+    allocate = (self: MutPtr<ArenaAllocator>, layout: Layout) Res<Allocation> {
+        !valid_alignment(layout.align) ? Res.None()
+        slot = self.slot;
+        lock_word_unchecked(slot, Slot.lock);
+        result = claim(self, layout);
+        unlock_word_unchecked(slot, Slot.lock);
+        result
+    },
+
+    free = (self: MutPtr<ArenaAllocator>, allocation: Allocation) void {
+        take_address(allocation) ? .Some(address) => return_block(self, into_word_unchecked(address))
+    }
+})
+
+claim = (mem: MutPtr<ArenaAllocator>, layout: Layout) Res<Allocation> {
+    slot = mem.slot;
+    load(slot, Slot.generation) != mem.generation || load(slot, Slot.closed) != 0 ? Res.None()
+    layout.size == 0 ? Res.Some(empty_allocation())
+    used = load(slot, Slot.used);
+    remaining = load(slot, Slot.capacity) - used;
+    cursor = load(slot, Slot.base) + used;
+    mask = layout.align - 1;
+    padding = (layout.align - (cursor & mask)) & mask;
+    remaining < padding || remaining - padding < layout.size ? Res.None()
+    store(slot, Slot.used, used + padding + layout.size);
+    store(slot, Slot.live, load(slot, Slot.live) + 1);
+    from_word_unchecked(cursor + padding) ? .Some(address) => Res.Some(allocation_unchecked(address, layout.size))
+    Res.None()
+}
+
+return_block = (mem: MutPtr<ArenaAllocator>, address: usize) void {
+    slot = mem.slot;
+    lock_word_unchecked(slot, Slot.lock);
+    live = load(slot, Slot.live);
+    base = load(slot, Slot.base);
+    mem.generation != load(slot, Slot.generation) || live == 0 ||
+        address < base || !(address - base < load(slot, Slot.used)) ? invalid_return()
+    store(slot, Slot.live, live - 1);
+    finish(slot)
+}

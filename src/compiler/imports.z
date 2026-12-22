@@ -1,0 +1,301 @@
+{IndexView, IndexEntry} = @pkg.local.index
+{ImplSource} = @pkg.local.impls
+{Span} = @pkg.local.syntax
+{DiagnosticCode, source_error_at, CompileError, DiagnosticSource} = @pkg.local.diagnostic
+{reused_header_length, ModuleAst} = @pkg.local.ast_module
+{ImportScope} = @pkg.local.ast_target
+{Records} = @pkg.local.storage
+{ModuleSources} = @pkg.local.signature_table
+
+ResolvedImport* = { source*: DiagnosticSource, name*: Span, node*: usize }
+CatalogLookup* = | Export: usize | DirectRecord | ImportedNominal | ImportedTrait | SelectedTrait | SelectedFunction
+
+find_header_export* = (sources: ModuleSources, spelling: Slice<u8>, name: Span, start: usize) usize {
+    header = sources.header;
+    ast = header.ast;
+    names = sources.names.header;
+    hash = name.symbol_hash(spelling);
+    position ::= names.lower_bound(hash);
+    found ::= ast.len();
+    // Walk the tied rows backwards to retain the earliest matching declaration.
+    while(position < names.count, {
+        item = names.at(position);
+        (item.key != hash || item.value < start) ? found
+        row = item.value;
+        found = ast.is_declaration(row) && ast.exported(ast.name(row)) &&
+            name.same_name_in(spelling, header.text, ast.member_name(row)) ?
+            | true => row | false => found;
+        position = position + 1;
+    });
+    found
+}
+
+ModuleImport = { path: Span, module: Span, sibling: bool, first: usize, next: usize, scope: u8 }
+
+read_import = (ast: Ptr<ModuleAst>, key: usize) ModuleImport {
+    path = ast.module(key);
+    name = ast.first(path);
+    sibling = ast.is_identifier(name) && ast.next(name) == ast.len();
+    ModuleImport(path: ast.span(path), module: ast.span(name), sibling: sibling,
+        first: ast.name(key), next: ast.next(key), scope: ast.path_scope(path))
+}
+
+has_interface_catalog* = (ast: Ptr<ModuleAst>) bool {
+    ast.is_interface_boundary(ast.first(0))
+}
+
+imports_standard* = (file: Ptr<ImplSource>, module: Slice<u8>) bool {
+    ast = file.ast;
+    row ::= ast.first(0);
+    while(row < ast.len(), {
+        ast.is_import_declaration(row) && ast.path_scope(ast.module(row)) == ImportScope.standard &&
+            ast.span(ast.first(ast.module(row))).matches(file.text, module) ? true
+        row = ast.next(row);
+    });
+    false
+}
+
+MetaName* = {
+    | module = "meta"
+    | emit = "emit"
+    | runtime = "emit_retained"
+}
+
+// The implicit runtime call must resolve to the selected standard library
+// template, even if a local declaration happens to use the same name.
+runtime_entry* = (sources: ModuleSources) usize {
+    file = sources.interface;
+    ast = file.ast;
+    text = MetaName.runtime;
+    node = find_catalog_declaration(sources, text, Span(begin: 0, end: text.len()), 0, CatalogLookup.SelectedFunction());
+    node == ast.len() ? node
+    marker = catalog_module_of(sources, ast.member_name(node));
+    ast.span(marker).matches(file.text, MetaName.module) &&
+        (imports_standard(sources.local, MetaName.module) || imports_standard(sources.header, MetaName.module)) ? node
+    ast.len()
+}
+
+catalog_module = (sources: ModuleSources, source: Slice<u8>, name: Span) usize {
+    interface = sources.interface;
+    position :: usize = 0;
+    while(position < sources.modules.count, {
+        marker = sources.modules.at(position).value;
+        name.same_name_in(source, interface.text, interface.ast.span(marker)) ? marker
+        position = position + 1;
+    });
+    interface.ast.len()
+}
+
+catalog_module_of* = (sources: ModuleSources, name: Span) usize {
+    sources.modules.preceding(name.begin, sources.interface.ast.len())
+}
+
+catalog_source_module* = (sources: ModuleSources, name: Span) bool {
+    sources.interface.ast.is_source_boundary(catalog_module_of(sources, name))
+}
+
+// A dependency's selections are indexed by its source offset. Their AST
+// keys are relative to its boundary in this caller's dependency order.
+ImportLookup = {
+    names: IndexView, owner: usize, start: usize, source: DiagnosticSource,
+
+    is_local = (self: Ptr<ImportLookup>) bool {
+        self.source ? | .Input => true | _ => false
+    },
+}
+
+direct_import = (sources: ModuleSources, from_header: bool) ImportLookup {
+    from_header ? ImportLookup(names: sources.names.header, owner: 0, start: 0, source: DiagnosticSource.Header())
+    ImportLookup(names: sources.names.local, owner: 0, start: 0, source: DiagnosticSource.Input())
+}
+
+interface_import = (sources: ModuleSources, marker: usize) ImportLookup {
+    ImportLookup(names: sources.names.interface, owner: marker, start: sources.interface.ast.span(marker).begin,
+        source: DiagnosticSource.Interface())
+}
+
+// Both visibility and duplicate checks need the same collision-safe lookup.
+// Visibility restricts the module. A duplicate check excludes the current row.
+Selection = | From: Span | Except: usize
+
+matches_selection = (file: Ptr<ImplSource>, text: Slice<u8>, row: usize, parent: usize, query: Selection) bool {
+    query ?
+        | .From(module) => imports_module(file, parent, text, module)
+        | .Except(except) => row != except
+}
+
+selects_name = (file: Ptr<ImplSource>, scope: ImportLookup, spelling: Slice<u8>, name: Span, query: Selection) bool {
+    hash = name.scoped_symbol_hash(spelling, scope.start);
+    position ::= scope.names.lower_bound(hash);
+    while(position < scope.names.count, {
+        item = scope.names.at(position);
+        (item.key != hash) ? false
+        row = scope.owner + item.value;
+        parent = file.ast.parent(row);
+        file.ast.is_import_declaration(parent) &&
+            file.ast.span(file.ast.name(row)).same_name_in(file.text, spelling, name) &&
+            matches_selection(file, spelling, row, parent, query) ? true
+        position = position + 1;
+    });
+    false
+}
+
+// A public header must stand on its own when a different module imports it.
+implementation_only* = (sources: ModuleSources, name: Span) bool {
+    spelling = sources.header.text;
+    selects_name(sources.local, direct_import(sources, false), spelling, name, Selection.Except(0)) &&
+        !selects_name(sources.header, direct_import(sources, true), spelling, name, Selection.Except(0))
+}
+
+catalog_record_selected* = (sources: ModuleSources, key: usize, name: Span) bool {
+    interface = sources.interface;
+    ast = interface.ast;
+    !ast.exported(ast.name(key)) ? false
+    marker = catalog_module_of(sources, name);
+    (marker == ast.len()) ? false
+    query = Selection.From(ast.span(marker));
+    selects_name(sources.header, direct_import(sources, true), interface.text, name, query) ||
+        selects_name(sources.local, direct_import(sources, false), interface.text, name, query)
+}
+
+// A paired header may select other names from the same binding, but cannot
+// change where that binding comes from.
+conflicting_module = (caller: Ptr<ImplSource>, scope: ImportLookup, text: Slice<u8>,
+                      request: ModuleImport, paired: bool) usize {
+    ast = caller.ast;
+    hash = request.module.scoped_symbol_hash(text, scope.start);
+    position ::= scope.names.lower_bound(hash);
+    duplicate ::= ast.len();
+    // Ties are in reverse source order. Report the first later declaration.
+    while(position < scope.names.count, {
+        item = scope.names.at(position);
+        row = scope.owner + item.value;
+        (item.key != hash || (!paired && row < request.next)) ? duplicate
+        duplicate = ast.is_import_declaration(row) && imports_module(caller, row, text, request.module) &&
+            (!paired || ast.path_scope(ast.module(row)) != request.scope) ?
+            | true => row | false => duplicate;
+        position = position + 1;
+    });
+    duplicate
+}
+
+imports_module = (caller: Ptr<ImplSource>, parent: usize, text: Slice<u8>, module: Span) bool {
+    ast = caller.ast;
+    target = ast.first(ast.module(parent));
+    ast.is_identifier(target) && ast.next(target) == ast.len() &&
+        ast.span(target).same_name_in(caller.text, text, module)
+}
+
+// All catalog lookups use the same source-ordered export index. Hashes only
+// narrow the search. Each candidate must match the spelling and visibility.
+find_catalog_declaration* = (sources: ModuleSources, spelling: Slice<u8>, name: Span, start: usize, lookup: CatalogLookup) usize {
+    interface = sources.interface;
+    ast = interface.ast;
+    !(start < ast.len()) ? ast.len()
+    hash = name.symbol_hash(spelling);
+    position ::= sources.exports.lower_bound(hash);
+    while(position < sources.exports.count, {
+        item = sources.exports.at(position);
+        (item.key != hash) ? ast.len()
+        row = ast.len() - item.value;
+        declared = ast.member_name(row);
+        !(row < start) && name.same_name_in(spelling, interface.text, declared) &&
+            matches_catalog_declaration(sources, ast, row, declared, name, lookup) ? row
+        position = position + 1;
+    });
+    ast.len()
+}
+
+matches_catalog_declaration = (sources: ModuleSources, ast: Ptr<ModuleAst>, row: usize, name: Span, use: Span,
+                               lookup: CatalogLookup) bool {
+    lookup ?
+        | .Export(marker) => ast.is_declaration(row) && ast.exported(ast.name(row)) && catalog_module_of(sources, name) == marker
+        | .DirectRecord => ast.is_record_declaration(row) && catalog_record_selected(sources, row, name)
+        | .SelectedFunction => ast.is_function(ast.value(row)) && catalog_record_selected(sources, row, name)
+        | .SelectedTrait => ast.is_trait_declaration(row) && ast.initializer(row) == ast.len() && catalog_record_selected(sources, row, name)
+        | .ImportedTrait => ast.is_trait_declaration(row) && ast.initializer(row) == ast.len() && catalog_type_visible(sources, name, use)
+        | .ImportedNominal => (ast.is_record_declaration(row) || (ast.is_trait_declaration(row) && ast.is_ffi(ast.initializer(row))) ||
+            ast.is_variant_declaration(row)) && catalog_type_visible(sources, name, use)
+}
+
+// Transitive selections must be valid but never enter the caller's scope.
+resolve_selection = (resolved: MutPtr<Records<ResolvedImport>>, sources: ModuleSources, caller: Ptr<ImplSource>,
+                     scope: ImportLookup, selected: usize, marker: usize) Res<CompileError> {
+    ast = caller.ast;
+    ast.exported(selected) ?
+        Res.Some(source_error_at(DiagnosticCode.UnsupportedImportReexport(), scope.source, ast.span(selected)))
+    name = ast.span(ast.name(selected));
+    exported = sources.interface.ast;
+    lookup = CatalogLookup.Export(marker);
+    key = find_catalog_declaration(sources, caller.text, name, marker, lookup);
+    (key == exported.len()) ? Res.Some(source_error_at(DiagnosticCode.UnknownImport(), scope.source, name))
+    (find_catalog_declaration(sources, caller.text, name, key + 1, lookup) != exported.len() ||
+        selects_name(caller, scope, caller.text, name, Selection.Except(selected)) ||
+        (scope.is_local() && selects_name(sources.header, direct_import(sources, true), caller.text, name, Selection.Except(0)))) ?
+        Res.Some(source_error_at(DiagnosticCode.DuplicateImport(), scope.source, name))
+    scope.owner != 0 ? Res.None()
+    item = ResolvedImport(source: scope.source, name: name, node: key);
+    !resolved.push_mut(item) ? Res.Some(source_error_at(DiagnosticCode.AllocationFailed(), scope.source, name))
+    Res.None()
+}
+
+resolve_row = (resolved: MutPtr<Records<ResolvedImport>>, sources: ModuleSources, file: Ptr<ImplSource>,
+               scope: ImportLookup, row: usize) Res<CompileError> {
+    !file.ast.is_import_declaration(row) ? Res.None()
+    request = read_import(file.ast, row);
+    marker = catalog_module(sources, file.text, request.module);
+    (!request.sibling || marker == sources.interface.ast.len()) ?
+        Res.Some(source_error_at(DiagnosticCode.MissingInterface(), scope.source, request.path))
+    duplicate = conflicting_module(file, scope, file.text, request, false);
+    (duplicate != file.ast.len()) ?
+        Res.Some(source_error_at(DiagnosticCode.DuplicateImportModule(), scope.source, file.ast.span(duplicate)))
+    scope.is_local() && sources.header.ast.len() != 0 &&
+        conflicting_module(sources.header, direct_import(sources, true), file.text, request, true) != sources.header.ast.len() ?
+        Res.Some(source_error_at(DiagnosticCode.DuplicateImportModule(), scope.source, request.path))
+    selected ::= request.first;
+    while(selected < file.ast.len(), {
+        resolve_selection(resolved, sources, file, scope, selected, marker) ? .Some(error) => Res.Some(error)
+        selected = file.ast.next_selection(selected);
+    });
+    Res.None()
+}
+
+resolve_file = (resolved: MutPtr<Records<ResolvedImport>>, sources: ModuleSources, file: Ptr<ImplSource>,
+                scope: ImportLookup) Res<CompileError> {
+    row ::= file.ast.first(0);
+    while(row < file.ast.len(), {
+        resolve_row(resolved, sources, file, scope, row) ? .Some(error) => Res.Some(error)
+        row = file.ast.next(row);
+    });
+    Res.None()
+}
+
+// Resolve the catalog first, preserving the cache boundary of reused headers.
+// Header and local imports then share the same validation and source ordering.
+resolve_imports* = (resolved: MutPtr<Records<ResolvedImport>>, sources: ModuleSources) Res<CompileError> {
+    ast = sources.interface.ast;
+    row ::= ast.first(0);
+    index :: usize = 0;
+    while(row < ast.len() && ast.is_interface_boundary(row), {
+        skip = reused_header_length(sources.import_ranges, index);
+        scope = interface_import(sources, row);
+        row = skip == 0 ? | true => ast.next(row) | false => row + skip;
+        while(row < ast.len() && !ast.is_interface_boundary(row), {
+            resolve_row(resolved, sources, sources.interface, scope, row) ? .Some(error) => Res.Some(error)
+            row = ast.next(row);
+        });
+        index = index + 1;
+    });
+    resolve_file(resolved, sources, sources.header, direct_import(sources, true)) ? .Some(error) => Res.Some(error)
+    resolve_file(resolved, sources, sources.local, direct_import(sources, false))
+}
+
+catalog_type_visible* = (sources: ModuleSources, definition: Span, use: Span) bool {
+    interface = sources.interface;
+    defined = catalog_module_of(sources, definition);
+    used = catalog_module_of(sources, use);
+    (defined == used) ? true
+    (used == interface.ast.len()) ? false
+    scope = interface_import(sources, used);
+    selects_name(interface, scope, interface.text, use, Selection.From(interface.ast.span(defined)))
+}

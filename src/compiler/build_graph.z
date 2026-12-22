@@ -1,0 +1,226 @@
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+{write_output} = @pkg.local.zen_host_file
+{Optimization} = @pkg.local.build
+{Span, ascii_letter, ascii_digit, Ascii} = @pkg.local.syntax
+{DynVec, SystemAllocator, system_allocator} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+{ModuleAst} = @pkg.local.ast_module
+
+// Three consecutive NUL-terminated fields per record. Paths and package
+// requirements stay data throughout planning, even when they contain quotes.
+BuildRow* = {
+    owner*: Span, key*: Span, value*: Span, active*: usize,
+
+    // Text outputs use /filename as the key and the verbatim text as the value.
+    is_output* = (self: BuildRow, text: Slice<u8>) bool {
+        self.key.begin < self.key.end && text[self.key.begin] == Ascii.slash
+    },
+
+    output_name* = (self: BuildRow, text: Slice<u8>) Span {
+        self.is_output(text) ? Span(begin: self.key.begin + 1, end: self.key.end)
+        self.value
+    },
+
+    valid_output* = (self: BuildRow, text: Slice<u8>) bool {
+        name = self.output_name(text);
+        !(name.begin < name.end) || text[name.begin] == Ascii.point ? false
+        i ::= name.begin;
+        while(i < name.end, {
+            c = text[i];
+            !(ascii_letter(c) || ascii_digit(c) || c == Ascii.dash || c == Ascii.underscore || c == Ascii.point) ? false
+            i = i + 1;
+        });
+        true
+    }
+}
+
+GraphKey* = {
+    | files = "files" | asset = "asset" | wasm = "wasm" | wat = "wat" | bindings = "js_bindings" | binary = "binary"
+    | exe = "exe" | lib = "lib" | sdk = "sdk" | batch = "batch" | test = "test"
+    | depends = "depends" | also = "also" | root = "root" | copy = "copy"
+    | header = "header" | harness = "harness" | native = "native" | include = "include"
+    | link = "link" | local = "local" | packages = "packages" | library_dir = "library_dir"
+    | modules = "modules" | interfaces = "interfaces" | source = "source"
+    | registry = "registry" | object = "object"
+}
+
+token = (text: Slice<u8>, start: usize) Span {
+    end ::= start;
+    while(end < text.len() && text[end] != 0, { end = end + 1; });
+    Span(begin: start, end: end)
+}
+
+valid_name* = (text: Slice<u8>, name: Span) bool { identifier(text, name, false) }
+
+identifier = (text: Slice<u8>, name: Span, product: bool) bool {
+    name.begin == name.end ? false
+    at ::= name.begin;
+    while(at < name.end, {
+        c = text[at];
+        !(ascii_letter(c) || c == Ascii.underscore || (at != name.begin && (ascii_digit(c) || (product && c == Ascii.dash)))) ? false
+        at = at + 1;
+    });
+    true
+}
+
+BuildRows* = {
+    items:: Records<BuildRow>,
+    queue:: Records<Span>,
+
+    mark = (self: MutPtr<BuildRows>, text: Slice<u8>, owner: Span) bool {
+        found ::= false;
+        i :: usize = 0;
+        while(i < self.items.len(), {
+            item = self.items.at(i);
+            matches = item.owner.same_name(text, owner);
+            matches && item.active != 0 ? true
+            found = found || matches;
+            matches && !self.items.set_mut(i, BuildRow(owner: item.owner, key: item.key, value: item.value, active: 1)) ? false
+            edge = item.key.matches(text, GraphKey.depends) || item.key.matches(text, GraphKey.also);
+            matches && edge && !self.queue.push_mut(item.value) ? false
+            i = i + 1;
+        });
+        found
+    },
+
+    activate = (self: MutPtr<BuildRows>, text: Slice<u8>, root: Span) bool {
+        !self.queue.push_mut(root) ? false
+        i :: usize = 0;
+        while(i < self.queue.len(), {
+            owner = self.queue.at(i);
+            !self.mark(text, owner) ? false
+            i = i + 1;
+        });
+        true
+    },
+
+    read* = (self: MutPtr<BuildRows>, text: Slice<u8>) bool {
+        at :: usize = 0;
+        while(at < text.len(), {
+            owner = token(text, at);
+            key = token(text, owner.end + 1);
+            value = token(text, key.end + 1);
+            !(value.end < text.len()) || !identifier(text, owner, true) ? false
+            key.matches(text, GraphKey.root) ? value.end + 1 == text.len() && self.activate(text, owner)
+            !self.items.push_mut(BuildRow(owner: owner, key: key, value: value, active: 0)) ? false
+            at = value.end + 1;
+        });
+        false
+    },
+
+    len* = (self: Ptr<BuildRows>) usize { self.items.len() },
+    into_rows* = (self: BuildRows) DynVec<SystemAllocator> {
+        self.queue.release();
+        self.items.into_storage()
+    },
+}
+
+build_rows* = () BuildRows {
+    mem = system_allocator();
+    BuildRows(items: records<BuildRow>(mem), queue: records<Span>(mem))
+}
+
+Graph* = {
+    bytes*: Slice<u8>, text*: Slice<u8>, size*: usize,
+    row* = (self: Graph, at: usize) BuildRow { record_at<BuildRow>(self.bytes, at) },
+    find* = (self: Graph, owner: Span, key: Slice<u8>) usize {
+        i :: usize = 0;
+        while(i < self.size, {
+            item = self.row(i);
+            owner.same_name(self.text, item.owner) && item.key.matches(self.text, key) ? i
+            i = i + 1;
+        });
+        self.size
+    },
+    next* = (self: Graph, at: usize) usize {
+        !(at < self.size) ? self.size
+        first = self.row(at);
+        i ::= at + 1;
+        while(i < self.size, {
+            item = self.row(i);
+            first.owner.same_name(self.text, item.owner) && first.key.same_name(self.text, item.key) ? i
+            i = i + 1;
+        });
+        self.size
+    },
+}
+
+// The same planner consumes either typed build fields or the bootstrap
+// manifest's syntax nodes. A missing list always iterates zero times.
+Fields* = {
+    tree*: ModuleAst, graph*: Graph,
+    typed* = (self: Fields) bool { self.graph.size != 0 },
+    len* = (self: Fields) usize {
+        self.typed() ? self.graph.size
+        self.tree.len()
+    },
+    span* = (self: Fields, row: usize) Span {
+        self.typed() ? self.graph.row(row).value
+        self.tree.span(row)
+    },
+    first* = (self: Fields, list: usize) usize {
+        self.typed() ? list
+        self.tree.first(list)
+    },
+    limit* = (self: Fields, list: usize) usize {
+        self.typed() ? self.graph.size
+        self.tree.after(list)
+    },
+    after* = (self: Fields, row: usize) usize {
+        self.typed() ? self.graph.next(row)
+        self.tree.after(row)
+    },
+    count* = (self: Fields, list: usize) usize {
+        !self.typed() ? self.tree.count(list)
+        n :: usize = 0;
+        i ::= list;
+        while(i < self.graph.size, { n = n + 1; i = self.after(i); });
+        n
+    },
+    is_identifier* = (self: Fields, row: usize) bool {
+        self.typed() ? identifier(self.graph.text, self.span(row), true)
+        self.tree.is_identifier(row)
+    }
+}
+
+// Type-check the requested function as a normal Zen call. The builder is
+// always a host program, even when its output is a browser application.
+EntryText = {
+    | prefix = "{Build, Target, Os, Arch, Optimization, finish} = @pkg.std.build\n{"
+    | body = "} = @pkg.local.recipe\nmain* = () u8 {\n    b = Build(host: "
+    | target = ", target: "
+    | result = ");\n    finish("
+    | end = "(b))\n}\n"
+    | mac = "Target(os: Os.MacOS(), arch: Arch.Arm64())"
+    | linux_arm = "Target(os: Os.Linux(), arch: Arch.Arm64())"
+    | linux_x64 = "Target(os: Os.Linux(), arch: Arch.X86_64())"
+    | web = "Target(os: Os.Web(), arch: Arch.Wasm32())"
+}
+
+build_platform = (name: Slice<u8>) Slice<u8> {
+    full = Span(begin: 0, end: name.len());
+    full.matches(name, "macos_arm64") ? EntryText.mac
+    full.matches(name, "linux_arm64") ? EntryText.linux_arm
+    full.matches(name, "linux_x86_64") ? EntryText.linux_x64
+    full.matches(name, "web_wasm32") ? EntryText.web
+    ""
+}
+
+level = (value: Optimization) Slice<u8> {
+    value ?
+        | .Off => ", optimization: Optimization.Off()"
+        | .Standard => ", optimization: Optimization.Standard()"
+        | .Native => ", optimization: Optimization.Native()"
+}
+
+write_build_entry* = (fd: usize, step: Slice<u8>, host: Slice<u8>, target: Slice<u8>, optimization: Optimization) bool {
+    !valid_name(step, Span(begin: 0, end: step.len())) ? false
+    bytes = compiler_text_buffer(system_allocator()).append_text(EntryText.prefix).append_text(step)
+        .append_text(EntryText.body).append_text(build_platform(host)).append_text(EntryText.target)
+        .append_text(build_platform(target)).append_text(level(optimization)).append_text(EntryText.result).append_text(step).append_text(EntryText.end);
+    valid = !bytes.failed;
+    buffer = bytes.into_bytes();
+    ok = valid && write_output(fd, buffer.slice());
+    buffer.release();
+    ok
+}

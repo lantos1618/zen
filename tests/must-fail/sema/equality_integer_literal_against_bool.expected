@@ -1,2 +1,0 @@
-type mismatch: expected bool, found int
-10:19

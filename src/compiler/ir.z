@@ -1,0 +1,356 @@
+{TypeId, no_type} = @pkg.local.primitives
+{Decimal, ExprId, ResolvedFunction, Arguments, Argument, Assignment, MemoryOp, OperandData, LocalRef, Binary, Shift,
+ FieldRef, SliceIndex, Tagged, PayloadBinding, BindingKey, local_key, parameter_key} = @pkg.local.operands
+{SignatureTable, definition_source} = @pkg.local.signature_table
+{Records, Rows, records} = @pkg.local.storage
+{Index} = @pkg.local.index
+{Span, BindingOrigin} = @pkg.local.syntax
+{SystemAllocator, DynVec, dyn_vec} = @pkg.local.mem
+
+// IDs are stable for this emission. A view is borrowed only while emitting one
+// body, or after lowering has finished. The next append may move either buffer.
+ConstantId* = { index*: usize }
+ConstantEntry* = { range: Span, previous: usize }
+ConstantCount* = { value: usize }
+ConstantBucket* = { head: usize }
+PoolSize = { | buckets: usize = 127 }
+
+Constants* = {
+    data*: Slice<u8>, entries: Rows<ConstantEntry>, count: usize,
+
+    len* = (self: Ptr<Constants>) usize { self.count },
+    span* = (self: Ptr<Constants>, id: ConstantId) Span { self.entries.row(id.index).range },
+}
+
+constant_view* = (data: Slice<u8>, entries: Slice<u8>, count: usize) Constants {
+    Constants(data: data, entries: Rows<ConstantEntry>(bytes: entries), count: count)
+}
+
+find_constant = (entries: Slice<u8>, bytes: Slice<u8>, range: Span, head: usize) usize {
+    next ::= head;
+    while(next != 0, {
+        entry = record_at<ConstantEntry>(entries, next - 1);
+        range.same_name(bytes, entry.range) ? next
+        next = entry.previous;
+    });
+    0
+}
+
+constant_pool* = (mem: SystemAllocator) ConstantPool {
+    ConstantPool(bytes: dyn_vec(mem), entries: dyn_vec(mem), count: ConstantCount(value: 0), buckets: records<ConstantBucket>(mem))
+}
+
+ConstantPool* = {
+    bytes:: DynVec<SystemAllocator>, entries:: DynVec<SystemAllocator>, count:: ConstantCount,
+    buckets:: Records<ConstantBucket>,
+
+    // Move both vectors out for the duration of the backend call. No bytes
+    // are copied and no borrow survives a possible reallocation.
+    take_data* = (self: MutPtr<ConstantPool>) DynVec<SystemAllocator> { self.bytes.take_buffer() },
+    take_rows* = (self: MutPtr<ConstantPool>) DynVec<SystemAllocator> { self.entries.take_buffer() },
+    resume* = (self: MutPtr<ConstantPool>, bytes: DynVec<SystemAllocator>, rows: DynVec<SystemAllocator>) void {
+        self.bytes.replace(bytes).release();
+        self.entries.replace(rows).release()
+    },
+
+    len* = (self: MutPtr<ConstantPool>) usize { self.count.value },
+    start* = (self: MutPtr<ConstantPool>) usize { self.bytes.len() },
+    append* = (self: MutPtr<ConstantPool>, source: Slice<u8>, start: usize, count: usize) bool {
+        self.bytes.append_range_into(source, start, count)
+    },
+
+    // Intern the decoded tail, comparing actual bytes on hash collisions.
+    intern* = (self: MutPtr<ConstantPool>, start: usize) Res<ConstantId> {
+        range = Span(begin: start, end: self.bytes.len());
+        slot = range.symbol_hash(self.bytes.slice()) % PoolSize.buckets;
+        !self.buckets.fill_to_mut(PoolSize.buckets, ConstantBucket(head: 0)) ? Res.None()
+        head = self.buckets.at(slot).head;
+        found = find_constant(self.entries.slice(), self.bytes.slice(), range, head);
+        found != 0 ? {
+            storage = self.bytes.take_buffer();
+            self.bytes.replace(storage.truncate_bytes(start)).release();
+            Res.Some(ConstantId(index: found - 1))
+        }
+        index = self.count.value;
+        entry = ConstantEntry(range: range, previous: head);
+        self.entries.append(record_bytes<ConstantEntry>(entry)) ? .Some(_) => Res.None()
+        !self.buckets.set_mut(slot, ConstantBucket(head: index + 1)) ? Res.None()
+        self.count.replace(ConstantCount(value: index + 1));
+        Res.Some(ConstantId(index: index))
+    },
+    release* = (self: ConstantPool) void {
+        self.buckets.release();
+        self.entries.release();
+        self.bytes.release()
+    },
+}
+
+IrFlowId* = { index*: usize }
+IrLoop* = { condition*: ExprId, body*: IrFlowId }
+IrArm* = { result*: ExprId, binding*: PayloadBinding }
+IrCaseTag* = { number*: usize }
+IrMatchArm* = { tags*: Arguments, exit*: IrArm }
+IrCapture* = { value*: ExprId, type_id*: TypeId }
+IrTestKind* = | Boolean | Optional | Address | Result
+IrTest* = {
+    subject*: IrCapture, binding*: PayloadBinding, kind*: IrTestKind,
+    is_boolean* = (self: IrTest) bool { self.kind ? | .Boolean => true | _ => false },
+}
+// Exactly one exit is present. A block ends in its own return or exhaustive match.
+IrGuard* = { test*: IrTest, result*: ExprId, block*: IrFlowId }
+IrMatch* = { subject*: IrCapture, arms*: Arguments, is_result*: usize }
+
+IrFlowNode* =
+    | Let: Assignment
+    | Set: Assignment
+    | Evaluate: ExprId
+    | Return: ExprId
+    | Guard: IrGuard
+    | Loop: IrLoop
+    | Match: IrMatch
+
+IrFlowStep* = { next*: IrFlowId, node*: IrFlowNode, claimed*: u8 }
+
+VerifiedControl* = {
+    entry: IrFlowId,
+    steps:: Records<IrFlowStep>,
+    arms:: Records<IrMatchArm>,
+    tags:: Records<IrCaseTag>,
+
+    first* = (self: Ptr<VerifiedControl>) IrFlowId { self.entry },
+    step* = (self: Ptr<VerifiedControl>, id: IrFlowId) IrFlowStep { self.steps.at(id.index - 1) },
+    arm* = (self: Ptr<VerifiedControl>, arms: Arguments, index: usize) IrMatchArm { self.arms.at(arms.start + index) },
+    tag* = (self: Ptr<VerifiedControl>, tags: Arguments, index: usize) usize { self.tags.at(tags.start + index).number },
+    release* = (self: VerifiedControl) void {
+        self.steps.release();
+        self.arms.release();
+        self.tags.release()
+    },
+}
+
+verified_control* = (entry: IrFlowId, steps: Records<IrFlowStep>, arms: Records<IrMatchArm>,
+                     tags: Records<IrCaseTag>) VerifiedControl {
+    VerifiedControl(entry: entry, steps: steps, arms: arms, tags: tags)
+}
+
+BranchWhen* = | True | False
+IrBranch* = { condition*: IrOperand, right*: ExprId, when*: BranchWhen }
+IrSelection* = {
+    test*: IrTest, error*: PayloadBinding,
+    when_true*: ExprId, when_false*: ExprId, result_type*: TypeId,
+
+    is_result* = (self: IrSelection) bool { self.error.type_id.index != 0 },
+}
+IrTry* = { operand*: IrCapture, return_type*: TypeId }
+IrOperand* = { value*: ExprId, temporary_type*: TypeId }
+IrOperands* = { left*: IrOperand, right*: IrOperand }
+// Evaluate the replacement by value, then write through the destination without copying it.
+IrReplace* = { replacement*: IrOperand, place*: ExprId }
+IrTemporarySlot* = { | first: usize = 0 | second: usize = 1 }
+IrMemoryTarget* = { op*: MemoryOp }
+IrCallTarget* = | Function: ResolvedFunction | Memory: IrMemoryTarget
+IrCallPlan* = { target*: IrCallTarget, arguments*: Arguments, capture_before*: usize, propagates*: u8 }
+// One operation per value. Calls carry their capture plan, branches retain
+// their lazy operands, and unresolved meta requests cannot be represented.
+IrNode* =
+    | Parameter: usize
+    | Integer: usize
+    | Decimal: Decimal
+    | Negate: ExprId
+    | Tagged: Tagged
+    | Constant: ConstantId
+    | Consume: ExprId
+    | Local: LocalRef
+    | Call: IrCallPlan
+    | Replace: IrReplace
+    | Widen: ExprId
+    | Shift: Shift
+    | Record: Arguments
+    | Field: FieldRef
+    | Binary: Binary
+    | SliceLength: ExprId
+    | SliceIndex: SliceIndex
+    | RecordAt: SliceIndex
+    | RecordBytes: ExprId
+    | Try: IrTry
+    | Select: IrSelection
+    | Unit
+    | Borrow: ExprId
+    | Branch: IrBranch
+    | Not: ExprId
+
+IrValue* = {
+    span*: Span, type_id*: TypeId, node*: IrNode, temporary_type*: TypeId, propagates*: u8,
+
+    // A borrow or replacement uses the original location instead of a copy.
+    is_place* = (self: IrValue) bool {
+        self.node ? | .Local(_) => true | .Parameter(_) => true | .Field(_) => true | _ => false
+    },
+    is_unit_reference* = (self: IrValue) bool {
+        self.node ? | .Unit => true | _ => self.is_place()
+    },
+    // Hosts can supply out-of-range values. A backend may already have
+    // checked its binary arithmetic while selecting the instruction.
+    requires_range_check* = (self: IrValue, unchecked_binary: bool) bool {
+        self.node ?
+            | .Parameter(_) => true
+            | .Call(plan) => imported_call(plan.target)
+            | .Binary(_) => unchecked_binary
+            | .Negate(_) => true
+            | _ => false
+    },
+    is_simple* = (self: IrValue) bool { self.temporary_type.index == 0 },
+}
+
+imported_call = (target: IrCallTarget) bool {
+    target ? | .Function(fn) => !fn.local() | .Memory(_) => false
+}
+
+binding_key* = (node: IrNode) usize {
+    node ?
+        | .Parameter(index) => parameter_key(index)
+        | .Local(local) => local_key(local.name)
+        | _ => BindingKey.missing
+}
+
+// The optimizer owns the verified values exclusively. Emission only sees a
+// read-only body once the binding index has been built from the final values.
+VerifiedBody* = {
+    origin: BindingOrigin,
+    control: VerifiedControl, operands: OperandData, values:: Records<IrValue>,
+
+    expression_count* = (self: Ptr<VerifiedBody>) usize { self.values.len() },
+    expr* = (self: Ptr<VerifiedBody>, id: ExprId) IrValue { self.values.at(id.index - 1) },
+    type_of* = (self: Ptr<VerifiedBody>, id: ExprId) TypeId {
+        (id.index == 0 || self.values.len() < id.index) ? no_type()
+        self.expr(id).type_id
+    },
+    install_constant* = (self: MutPtr<VerifiedBody>, index: usize, value: usize) bool {
+        !(index < self.values.len()) ? false
+        expr = self.values.at(index);
+        self.values.set_mut(index, IrValue(span: expr.span, type_id: expr.type_id, node: IrNode.Integer(value),
+            temporary_type: no_type(), propagates: 0))
+    },
+    release* = (self: VerifiedBody) void {
+        self.values.release();
+        self.operands.release();
+        self.control.release()
+    },
+}
+
+verified_body* = (origin: BindingOrigin, control: VerifiedControl,
+                  operands: OperandData, values: Records<IrValue>) VerifiedBody {
+    VerifiedBody(origin: origin, control: control, operands: operands, values: values)
+}
+
+// Ordering is a view of the operation. It cannot disagree with its operands.
+IrOrder* = | Direct | EvaluateFirst: ExprId | OrderedOperands: IrOperands
+
+payload_order = (id: ExprId) IrOrder {
+    id.index == 0 ? IrOrder.Direct()
+    IrOrder.EvaluateFirst(id)
+}
+
+BindingReads* = { key*: usize, last*: ExprId, count*: usize }
+
+// A body borrows its module's frozen signature rows. Both views expire
+// before the driver releases the module buffers.
+LoweredBody* = {
+    table*: SignatureTable, constants*: Constants,
+    source*: Slice<u8>,
+    ir: VerifiedBody,
+    binding_uses: Index,
+
+    binding_origin* = (self: Ptr<LoweredBody>) BindingOrigin { self.ir.origin },
+
+    local_id* = (self: Ptr<LoweredBody>, name: Span) usize {
+        self.ir.origin.local + (name.begin - self.ir.origin.shared)
+    },
+
+    ordered* = (self: Ptr<LoweredBody>, left: ExprId, right: ExprId) IrOperands {
+        IrOperands(left: IrOperand(value: left, temporary_type: self.type_of(left)),
+            right: IrOperand(value: right, temporary_type: self.type_of(right)))
+    },
+
+    order* = (self: Ptr<LoweredBody>, node: IrNode) IrOrder {
+        node ?
+            | .Binary(binary) => IrOrder.OrderedOperands(self.ordered(binary.left, binary.right))
+            | .SliceIndex(index) => IrOrder.OrderedOperands(self.ordered(index.slice, index.offset))
+            | .RecordAt(index) => IrOrder.OrderedOperands(self.ordered(index.slice, index.offset))
+            | .Field(field) => IrOrder.EvaluateFirst(field.receiver)
+            | .Negate(value) => IrOrder.EvaluateFirst(value)
+            | .Not(value) => IrOrder.EvaluateFirst(value)
+            | .Shift(shift) => IrOrder.EvaluateFirst(shift.value)
+            | .Tagged(value) => payload_order(value.payload)
+            | .Widen(value) => IrOrder.EvaluateFirst(value)
+            | .Consume(value) => IrOrder.EvaluateFirst(value)
+            | .SliceLength(value) => IrOrder.EvaluateFirst(value)
+            | .Borrow(value) => IrOrder.EvaluateFirst(value)
+            | .RecordBytes(value) => IrOrder.EvaluateFirst(value)
+            | _ => IrOrder.Direct()
+    },
+
+    call_plan* = (self: Ptr<LoweredBody>, value: ExprId) Res<IrCallPlan> {
+        self.expr(value).node ? | .Call(plan) => Res.Some(plan) | _ => Res.None()
+    },
+
+    // A nonzero IrValue.temporary_type marks a compound value. A call captures
+    // it only when slot < capture_before. For f(g(), h()) without propagation,
+    // C saves g() and inlines h(). JS already evaluates arguments left to right.
+    call_operand* = (self: Ptr<LoweredBody>, plan: IrCallPlan, slot: usize) IrOperand {
+        value = self.argument(plan.arguments, slot).value;
+        temporary_type = (slot < plan.capture_before) ?
+            | true => self.expr(value).temporary_type
+            | false => no_type();
+        IrOperand(value: value, temporary_type: temporary_type)
+    },
+
+    expr* = (self: Ptr<LoweredBody>, value: ExprId) IrValue { self.ir.expr(value) },
+    type_of* = (self: Ptr<LoweredBody>, value: ExprId) TypeId { self.ir.type_of(value) },
+    flow_step* = (self: Ptr<LoweredBody>, id: IrFlowId) IrFlowStep { self.ir.control.step(id) },
+    match_arm* = (self: Ptr<LoweredBody>, arms: Arguments, index: usize) IrMatchArm { self.ir.control.arm(arms, index) },
+    variant_tag* = (self: Ptr<LoweredBody>, tags: Arguments, index: usize) usize { self.ir.control.tag(tags, index) },
+    argument* = (self: Ptr<LoweredBody>, arguments: Arguments, index: usize) Argument { self.ir.operands.argument(arguments, index) },
+    entry* = (self: Ptr<LoweredBody>) IrFlowId { self.ir.control.first() },
+    expression_count* = (self: Ptr<LoweredBody>) usize { self.ir.expression_count() },
+    // The use index groups all reads of one binding together, regardless of scope depth.
+    binding_reads* = (self: Ptr<LoweredBody>, first: usize) Res<BindingReads> {
+        !(first < self.binding_uses.len()) ? Res.None()
+        use = self.binding_uses.at(first);
+        end ::= first + 1;
+        while(end < self.binding_uses.len() && self.binding_uses.at(end).key == use.key, { end = end + 1; });
+        Res.Some(BindingReads(key: use.key, last: ExprId(index: use.value), count: end - first))
+    },
+
+    uses_parameter* = (self: Ptr<LoweredBody>, index: usize) bool {
+        last_binding_use(self.binding_uses, parameter_key(index)) != 0
+    },
+
+    uses_local_after* = (self: Ptr<LoweredBody>, name: Span, after: ExprId) bool {
+        after.index < last_binding_use(self.binding_uses, local_key(name))
+    },
+
+    release* = (self: LoweredBody) void {
+        self.ir.release();
+        self.binding_uses.release()
+    },
+}
+
+IndexedBody* = {
+    ir: VerifiedBody, uses: Index,
+
+    bind* = (self: IndexedBody, table: Ptr<SignatureTable>, index: usize, constants: Constants) LoweredBody {
+        source = definition_source(table.sources(), table.at(index));
+        LoweredBody(table: table.view(), source: source.text, constants: constants, ir: self.ir, binding_uses: self.uses)
+    },
+}
+
+indexed_body* = (body: VerifiedBody, uses: Index) IndexedBody { IndexedBody(ir: body, uses: uses) }
+
+last_binding_use = (uses: Ptr<Index>, key: usize) usize {
+    index = uses.lower_bound(key);
+    !(index < uses.len()) ? 0
+    entry = uses.at(index);
+    (entry.key != key) ? 0
+    entry.value
+}

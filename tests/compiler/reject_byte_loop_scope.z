@@ -1,0 +1,6 @@
+bad = (limit: u8) u8 {
+    while(0 < limit, {
+        inside = limit;
+    });
+    inside
+}

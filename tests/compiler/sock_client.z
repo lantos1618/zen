@@ -1,0 +1,43 @@
+{AddressFamily, Shutdown, Socket, SocketKind, listen_local, open_socket, parse_port, parse_port_number} = @pkg.std.sock
+{FileDescriptor} = @pkg.std.os
+
+port_is = (text: Slice<u8>, expected: usize) bool {
+    parse_port(text) ? | .Some(port) => port == expected | .None => false
+}
+
+invalid_port = (text: Slice<u8>) bool {
+    parse_port(text) ? | .Some(_) => false | .None => true
+}
+
+port_number_is = (text: Slice<u8>, expected: usize) bool {
+    parse_port_number(text) ? | .Some(port) => port == expected | .None => false
+}
+
+// Closing a listener should release its port for another listener.
+rebind = (listener: Socket) bool {
+    port = listener.port();
+    listener.close();
+    port == 0 ? false
+    reopened = listen_local(port, 1);
+    !reopened.fd.valid() ? false
+    ok = reopened.port() == port;
+    reopened.close();
+    ok
+}
+
+main* = () u8 {
+    (!port_is("0", 0) || !port_is("65535", 65535) || !port_is("00012", 12) ||
+        !port_number_is("99999", 99999) ||
+        !invalid_port("") || !invalid_port("65536") || !invalid_port("000000") || !invalid_port("100000") ||
+        !invalid_port("1x") || !invalid_port(" 80")) ? 2
+    invalid = listen_local(65536, 1);
+    (invalid.fd.valid() || invalid.shutdown(Shutdown.Both())) ? 1
+    (!invalid.write("") || invalid.write("x") || invalid.write_range("x", 2, 0)) ? 1
+    datagram = open_socket(AddressFamily.IPv4(), SocketKind.Datagram());
+    !datagram.fd.valid() ? 1
+    datagram.close();
+    listener = listen_local(0, 1);
+    !listener.fd.valid() ? 1
+    rebind(listener) ? 0
+    1
+}

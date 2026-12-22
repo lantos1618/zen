@@ -1,0 +1,54 @@
+{target} = @pkg.builtin
+{append_text, append_usize, write_all} = @pkg.std.io
+{SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{FileDescriptor, StandardDescriptor, standard_descriptor} = @pkg.std.os
+
+// The C backend checks the tag, field offsets and widths against the host.
+rlimit = { rlim_cur: usize, rlim_max: usize }
+rlimit = ffi(.Tag, c.symbol("sys/resource.h", "rlimit"))
+set_limit: (resource: i32, value: Ptr<rlimit>) i32 = ffi(.CImport, c.symbol("sys/resource.h", "setrlimit"))
+get_limit: (resource: i32, value: MutPtr<rlimit>) i32 = ffi(.CImport, c.symbol("sys/resource.h", "getrlimit"))
+// Strict C11 headers can hide this XSI declaration on Linux.
+ignore_signal: (number: i32) i32 = ffi(c.symbol("sigignore"))
+
+Limit = {
+    | file_size: i32 = 1
+    | core: i32 = 4
+    | mac_open_files: i32 = 8
+    | descriptors: usize = 128
+    | broken_pipe: i32 = 13
+}
+
+Announcement = {
+    | ready = "http://127.0.0.1:"
+    | error = "Zen Playground could not serve on 127.0.0.1:"
+}
+
+cap = (resource: i32, soft: usize, hard: usize) bool {
+    value = rlimit(rlim_cur: soft, rlim_max: hard);
+    set_limit(resource, value) == 0
+}
+
+// Bound the descriptor sweep before exec on macOS, which lacks accept4.
+limit_files = () bool {
+    files ::= rlimit(rlim_cur: 0, rlim_max: 0);
+    get_limit(Limit.mac_open_files, files) != 0 ? false
+    !(Limit.descriptors < files.rlim_cur) || cap(Limit.mac_open_files, Limit.descriptors, files.rlim_max)
+}
+
+prepare* = (limit: usize) bool {
+    ignore_signal(Limit.broken_pipe) != 0 || !cap(Limit.core, 0, 0) || !cap(Limit.file_size, limit, limit) ? false
+    target.os ? | .MacOS => limit_files() | _ => true
+}
+
+report* = (port: usize, started: bool) void {
+    started ? announce(port, StandardDescriptor.Stdout(), Announcement.ready)
+    announce(port, StandardDescriptor.Stderr(), Announcement.error)
+}
+
+announce = (port: usize, stream: StandardDescriptor, prefix: Slice<u8>) void {
+    line ::= dyn_vec<SystemAllocator>(system_allocator());
+    !append_text(line, prefix) || !append_usize(line, port) || !append_text(line, "\n") ? line.release()
+    standard_descriptor(stream).write_all(line.slice());
+    line.release()
+}

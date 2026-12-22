@@ -1,0 +1,25 @@
+failure_capacity = (capacity: usize) usize {
+    vec = DynVec(capacity: capacity, block: Block(size: capacity), len: 0, allocator: SystemAllocator(min_alignment: 1));
+    GrowFailure(vec: vec).vec.capacity
+}
+
+StoragePair = { byte: u8, word: u16 }
+StorageChoice = | Empty | Offset: usize | Pair: StoragePair
+StorageRecord = { prefix: u8, choice: StorageChoice, suffix: u16 }
+
+storage_value = (record: StorageRecord) usize {
+    (record.prefix != 7 || record.suffix != 0xabcd) ? 0
+    record.choice ?
+        | .Empty => 1
+        | .Offset(value) => value
+        | .Pair(pair) => pair.byte.as_usize() + pair.word.as_usize()
+}
+
+read_storage = (bytes: Slice<u8>, index: usize) usize {
+    storage_value(record_at<StorageRecord>(bytes, index))
+}
+
+storage_round_trip = (value: usize) usize {
+    record = StorageRecord(prefix: 7, choice: StorageChoice.Offset(value), suffix: 0xabcd);
+    read_storage(record_bytes<StorageRecord>(record), 0)
+}

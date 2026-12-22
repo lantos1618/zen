@@ -1,0 +1,10 @@
+{Build, Artifact} = @pkg.std.build
+
+build* = (b: Build) Artifact {
+    project = b.library("project", "src/project.z").header("src/project.zh");
+    b.executable("playground", "server/workers.z")
+        .local("server")
+        .depends_on(project)
+        .native("server/https.c")
+        .include_dir("server")
+}

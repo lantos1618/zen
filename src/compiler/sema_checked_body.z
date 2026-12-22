@@ -1,0 +1,230 @@
+{Decimal, ResolvedFunction, ExprId, BindingKey, Arguments, Argument, MemoryOp, LocalRef, Shift, Binary, FieldRef, SliceIndex, Tagged,
+ PayloadBinding, LiteralByte, StaticBytes, Assignment, parameter_key, local_key, OperandData, operand_data} = @pkg.local.operands
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{TypeId, TypeCode, no_type} = @pkg.local.primitives
+{FunctionId, SignatureTable} = @pkg.local.signature_table
+{Span, empty_span} = @pkg.local.syntax
+{Records} = @pkg.local.storage
+
+StmtId* = { index*: usize }
+
+CheckedCall* = { callee*: ResolvedFunction, arguments*: Arguments }
+CheckedMemoryCall* = { op*: MemoryOp, arguments*: Arguments }
+MemorySignature* = { arity*: usize, second_parameter*: TypeId, result_type*: TypeId }
+
+CheckedReplace* = { receiver*: ExprId, value*: ExprId }
+
+CheckedLogical* = { left*: ExprId, right*: ExprId }
+CheckedTry* = { operand*: ExprId, return_type*: TypeId }
+CheckedTest* = { subject*: ExprId, binding*: PayloadBinding }
+CheckedSelection* = { test*: CheckedTest, error*: PayloadBinding, when_true*: ExprId, when_false*: ExprId }
+
+ArtifactRequest* = { function*: FunctionId, output*: Span, options*: ExprId, runtime*: u8 }
+ComptimeLimit* = { | work: usize = 100000 | depth: usize = 96 }
+ComptimeRequest* = { first*: usize, operand*: ExprId, fields*: Arguments }
+
+CheckedExprNode* =
+    | Parameter: usize
+    | Integer: usize
+    | Decimal: Decimal
+    | Negate: ExprId
+    | Tagged: Tagged
+    | StaticBytes: StaticBytes
+    | ByteArray: Span
+    | EmitArtifact: ArtifactRequest
+    | Comptime: ComptimeRequest
+    | Consume: ExprId
+    | Local: LocalRef
+    | Call: CheckedCall
+    | Memory: CheckedMemoryCall
+    | Replace: CheckedReplace
+    | Widen: ExprId
+    | Shift: Shift
+    | Record: Arguments
+    | Field: FieldRef
+    | Binary: Binary
+    | SliceLength: ExprId
+    | SliceIndex: SliceIndex
+    | RecordAt: SliceIndex
+    | RecordBytes: ExprId
+    | Try: CheckedTry
+    | Select: CheckedSelection
+    | Unit
+    | Borrow: ExprId
+    | LogicalAnd: CheckedLogical
+    | LogicalOr: CheckedLogical
+    | Not: ExprId
+
+CheckedExpr* = {
+    span*: Span,
+    type_id*: TypeId,
+    node*: CheckedExprNode,
+    propagates*: u8,
+
+    is_simple* = (self: CheckedExpr) bool {
+        self.node ?
+            | .Parameter(_) => true
+            | .Integer(_) => true
+            | .Local(local) => local.writable == 0 || self.type_id.index < TypeCode.first_record
+            | .Borrow(_) => true
+            | _ => false
+    },
+}
+
+CheckedGuardReturn* = { test*: CheckedTest, result*: ExprId, block*: StmtId }
+CheckedLoop* = { condition*: ExprId, first*: StmtId }
+CheckedMatch* = { subject*: ExprId, arms*: Arguments }
+
+CheckedStmtNode* =
+    | Let: Assignment
+    | Set: Assignment
+    | Guard: CheckedGuardReturn
+    | Loop: CheckedLoop
+    | Return: ExprId
+    | Evaluate: ExprId
+    | Match: CheckedMatch
+
+CheckedStmt* = { next*: StmtId, node*: CheckedStmtNode }
+BodyData* = {
+    expressions:: Records<CheckedExpr>,
+    statements:: Records<CheckedStmt>,
+    arguments:: Records<Argument>,
+    bytes:: Records<LiteralByte>,
+    first*: StmtId,
+    first_emit*: ExprId,
+
+    install_artifact* = (self: MutPtr<BodyData>, index: usize, bytes: Slice<u8>) Res<CompileError> {
+        error = error_at(DiagnosticCode.AllocationFailed(), self.expressions.at(index).span);
+        start = self.bytes.len();
+        offset :: usize = 0;
+        while(offset < bytes.len(), {
+            !self.bytes.push_mut(LiteralByte(value: bytes[offset].as_usize())) ? Res.Some(error)
+            offset = offset + 1;
+        });
+        self.finish_artifact(index, start)
+    },
+
+    install_byte_range* = (self: MutPtr<BodyData>, index: usize, source: Ptr<Records<LiteralByte>>, range: Span) Res<CompileError> {
+        start = self.bytes.len();
+        i ::= range.begin;
+        while(i < range.end, {
+            !self.bytes.push_mut(source.at(i)) ?
+                Res.Some(error_at(DiagnosticCode.AllocationFailed(), self.expressions.at(index).span))
+            i = i + 1;
+        });
+        self.finish_artifact(index, start)
+    },
+
+    finish_artifact = (self: MutPtr<BodyData>, index: usize, start: usize) Res<CompileError> {
+        original = self.expressions.at(index);
+        span = Span(begin: start, end: self.bytes.len());
+        updated = CheckedExpr(span: original.span, type_id: original.type_id,
+            node: CheckedExprNode.ByteArray(span), propagates: original.propagates);
+        !self.expressions.set_mut(index, updated) ? Res.Some(error_at(DiagnosticCode.InvalidCheckedBody(), original.span))
+        Res.None()
+    },
+
+    expression_count* = (self: Ptr<BodyData>) usize { self.expressions.len() },
+    at_mut* = (self: MutPtr<BodyData>, id: ExprId) CheckedExpr { self.expressions.at(id.index - 1) },
+    statement_mut* = (self: MutPtr<BodyData>, id: StmtId) CheckedStmt { self.statements.at(id.index - 1) },
+    byte_mut* = (self: MutPtr<BodyData>, index: usize) usize { self.bytes.at(index).value },
+    argument_mut* = (self: MutPtr<BodyData>, args: Arguments, index: usize) Argument { self.arguments.at(args.start + index) },
+    expression_at* = (self: Ptr<BodyData>, id: ExprId) CheckedExpr {
+        self.expressions.at(id.index - 1)
+    },
+    statement_at* = (self: Ptr<BodyData>, id: StmtId) CheckedStmt { self.statements.at(id.index - 1) },
+    argument* = (self: Ptr<BodyData>, args: Arguments, index: usize) Argument { self.arguments.at(args.start + index) },
+    byte_at* = (self: Ptr<BodyData>, index: usize) usize { self.bytes.at(index).value },
+    replace_expression* = (self: MutPtr<BodyData>, index: usize, value: CheckedExpr) bool {
+        self.expressions.set_mut(index, value)
+    },
+
+    reject* = (self: BodyData, error: CompileError) Res<BodyData, CompileError> {
+        self.release();
+        Res.Err(error)
+    },
+
+    // Embedded artifacts are installed before the body is borrowed for lowering.
+    with_table* = (self: BodyData, signatures: Ptr<SignatureTable>) CheckedBody {
+        CheckedBody(table: signatures.view(), data: self)
+    },
+
+    into_operands = (self: BodyData) OperandData {
+        self.expressions.release();
+        self.statements.release();
+        self.bytes.release();
+        operand_data(self.arguments)
+    },
+    release* = (self: BodyData) void { self.into_operands().release() },
+}
+
+CheckedBody* = {
+    table*: SignatureTable, data: BodyData,
+    byte_at* = (self: Ptr<CheckedBody>, index: usize) usize { self.data.byte_at(index) },
+    byte_count* = (self: Ptr<CheckedBody>) usize { self.data.bytes.len() },
+    into_operands* = (self: CheckedBody) OperandData { self.data.into_operands() },
+
+    argument* = (self: Ptr<CheckedBody>, arguments: Arguments, index: usize) Argument {
+        self.data.argument(arguments, index)
+    },
+
+    expression_count* = (self: Ptr<CheckedBody>) usize { self.data.expression_count() },
+    statement_count* = (self: Ptr<CheckedBody>) usize { self.data.statements.len() },
+    has_arguments* = (self: Ptr<CheckedBody>, range: Arguments) bool {
+        count = self.data.arguments.len();
+        !(count < range.start) && !(count - range.start < range.count)
+    },
+    first_statement* = (self: Ptr<CheckedBody>) StmtId { self.data.first },
+
+    contains = (self: Ptr<CheckedBody>, id: ExprId) bool {
+        id.index != 0 && !(self.data.expression_count() < id.index)
+    },
+
+    type_of* = (self: Ptr<CheckedBody>, id: ExprId) TypeId {
+        !self.contains(id) ? no_type()
+        self.expression_at(id).type_id
+    },
+
+    span_of* = (self: Ptr<CheckedBody>, id: ExprId) Span {
+        !self.contains(id) ? empty_span()
+        self.expression_at(id).span
+    },
+
+    expression_at* = (self: Ptr<CheckedBody>, id: ExprId) CheckedExpr {
+        self.data.expression_at(id)
+    },
+
+    statement_at* = (self: Ptr<CheckedBody>, id: StmtId) CheckedStmt {
+        self.data.statement_at(id)
+    },
+
+    release* = (self: CheckedBody) void {
+        self.data.release()
+    },
+}
+
+make_checked_body* = (expressions: Records<CheckedExpr>, arguments: Records<Argument>,
+                     bytes: Records<LiteralByte>, statements: Records<CheckedStmt>,
+                     first: StmtId, first_emit: ExprId) BodyData {
+    BodyData(expressions: expressions, arguments: arguments, bytes: bytes, statements: statements, first: first, first_emit: first_emit)
+}
+
+memory_signature* = (op: MemoryOp) MemorySignature {
+    op ?
+        | .View => MemorySignature(arity: 1, second_parameter: TypeId(index: TypeCode.usize), result_type: TypeId(index: TypeCode.slice))
+        | .Copy => MemorySignature(arity: 4, second_parameter: TypeId(index: TypeCode.slice), result_type: TypeId(index: TypeCode.optional_address))
+        | .StoreByte => MemorySignature(arity: 2, second_parameter: TypeId(index: TypeCode.byte), result_type: TypeId(index: TypeCode.optional_address))
+}
+
+memory_argument_type* = (slot: usize, second: TypeId) TypeId {
+    (slot == 0) ? TypeId(index: TypeCode.optional_address)
+    (slot == 2) ? second
+    TypeId(index: TypeCode.usize)
+}
+
+checked_binding_key* = (node: CheckedExprNode) usize {
+    node ?
+        | .Parameter(index) => parameter_key(index)
+        | .Local(local) => local_key(local.name)
+        | _ => BindingKey.missing
+}

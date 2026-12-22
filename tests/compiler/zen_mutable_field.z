@@ -1,0 +1,20 @@
+Leaf = { value: usize }
+Inner = { leaf:: Leaf }
+Outer = { inner:: Inner }
+
+write_leaf = (leaf: MutPtr<Leaf>, value: usize) usize {
+    old = leaf.replace(Leaf(value: value));
+    old.value
+}
+
+write_nested = (target: MutPtr<Outer>, value: usize) usize {
+    old = target.inner.leaf.replace(Leaf(value: value));
+    old.value
+}
+
+check_mutable_field* = (value: usize) usize {
+    target ::= Outer(inner: Inner(leaf: Leaf(value: 0)));
+    (write_leaf(target.inner.leaf, 1) != 0) ? 0
+    (write_nested(target, value) != 1) ? 0
+    target.inner.leaf.value
+}

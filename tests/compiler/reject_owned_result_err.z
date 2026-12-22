@@ -1,0 +1,7 @@
+Block = { address: Res<OwnedPtr<u8>> }
+
+bad* = (result: Res<Block, Block>) Block {
+    result ?
+        | .Ok(block) => block
+        | .Err(block) => Block(address: Res.None())
+}

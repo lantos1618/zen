@@ -1,0 +1,48 @@
+{FileDescriptor, OwnedDescriptor} = @pkg.std.os
+
+// One reader owns a mailbox. All sends using its borrowed address must
+// finish before close. Words and addresses are distinct from owned descriptors.
+Address* = { id: i32 }
+Mailbox* = { reader: i32, address*: Address }
+
+mailbox*: () Mailbox
+
+MessageSenderTrait*<T> = {
+    valid: (self: T) bool,
+    send: (self: T, value: i32) bool,
+    send_descriptor: (self: T, descriptor: OwnedDescriptor) Res<void, OwnedDescriptor>,
+    send_address: (self: T, address: Address) bool
+}
+
+Address.impl(MessageSenderTrait, {
+    valid*: (self: Address) bool,
+    send*: (self: Address, value: i32) bool,
+    // A successful send transfers close responsibility to the receiver.
+    // Failure returns the owner in .Err for retry or close.
+    send_descriptor*: (self: Address, descriptor: OwnedDescriptor) Res<void, OwnedDescriptor>,
+    send_address*: (self: Address, address: Address) bool
+})
+
+MessageReceiverTrait*<T> = {
+    valid: (self: T) bool,
+    receive: (self: T) i32,
+    receive_descriptor: (self: T) Res<OwnedDescriptor>,
+    input_unchecked: (self: T) FileDescriptor,
+    receive_address: (self: T) Address,
+    close: (self: T) void
+}
+
+Mailbox.impl(MessageReceiverTrait, {
+    valid*: (self: Mailbox) bool,
+    // Returns a nonnegative word or -1 on failure. Receiving a descriptor
+    // as a word or address closes it and reports failure.
+    receive*: (self: Mailbox) i32,
+    // A word or address is consumed and returns None.
+    receive_descriptor*: (self: Mailbox) Res<OwnedDescriptor>,
+    // Borrow only for polling. Never read or close this descriptor, or
+    // retain it after the mailbox closes.
+    input_unchecked*: (self: Mailbox) FileDescriptor,
+    receive_address*: (self: Mailbox) Address,
+    // Discard queued messages and close any unclaimed descriptors.
+    close*: (self: Mailbox) void
+})

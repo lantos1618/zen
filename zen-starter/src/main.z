@@ -1,0 +1,9 @@
+ticket = (customer_blocked: bool, has_repro_steps: bool) Ticket {
+    Ticket(customer_blocked: customer_blocked, has_repro_steps: has_repro_steps)
+}
+
+triage_ticket = (ticket: Ticket) u8 {
+    ticket.customer_blocked ? 2
+    ticket.has_repro_steps ? 1
+    0
+}

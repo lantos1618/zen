@@ -1,0 +1,10 @@
+Offset = { value: usize }
+
+span_new = (start: usize, stop: usize) Span { Span(end: stop, begin: start) }
+
+span_begin = (span: Span) usize { span.begin }
+
+span_project = (start: usize, stop: usize) usize {
+    span = span_new(start, stop);
+    Offset(value: span.end).value
+}

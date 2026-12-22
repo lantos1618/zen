@@ -1,0 +1,78 @@
+{LoweredBody, Constants} = @pkg.local.ir
+{BuildOptions} = @pkg.local.build
+{FunctionId, SignatureTable} = @pkg.local.signature_table
+{Artifact} = @pkg.local.artifact
+{Span} = @pkg.local.syntax
+{Records} = @pkg.local.storage
+{CompileError} = @pkg.local.diagnostic
+
+// A zero-length request denotes a whole module. Only embedded requests have a root.
+Fullscreen* = { group*: usize, binding*: usize }
+// Only an executable requires a zero-argument main. Its optional JS loader
+// shares the module's selected imports and exports, including monomorphizations.
+WebExecutable* = { bindings*: bool, descriptor*: usize }
+EmitProduct* = | Library | Fullscreen: Fullscreen | Web: WebExecutable
+EmitScope* = { request*: Span, root*: FunctionId, build*: BuildOptions, product*: EmitProduct }
+ExportPolicyTrait*<T> = {
+    embedded: (self: T) bool,
+    exports: (self: T, table: Ptr<SignatureTable>, index: usize) bool
+}
+
+EmitScope.impl(ExportPolicyTrait, {
+    embedded*: (self: EmitScope) bool,
+    exports*: (self: EmitScope, table: Ptr<SignatureTable>, index: usize) bool
+})
+
+// Whole modules start with ordinary declarations. Embedded outputs start with
+// one root. Resolved calls append concrete specializations in discovery order.
+Queued* = { value: usize }
+Dependencies* = { scope*: EmitScope, literals: Constants, functions:: Records<FunctionId>, queued:: Records<Queued> }
+
+// The backend owns its output. The emission loop lends it the table and one body
+// at a time, then consumes the backend through either finish or release.
+BackendTrait*<B> = {
+    include_callees: (backend: Ptr<B>) bool,
+    supports: (backend: Ptr<B>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool,
+    emit: (backend: MutPtr<B>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError>,
+    finish: (backend: B, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError>,
+    release: (backend: B) void
+}
+
+Dependencies.impl({
+    constants*: (self: Ptr<Dependencies>) Constants,
+    with_constants*: (self: Dependencies, literals: Constants) Dependencies
+})
+
+Definition* = { index*: usize, next*: usize, done*: bool }
+
+// C bridges need C's record layout and call-duration string storage.
+ImportAdapter* = | Direct | C | JavaScript
+DependencyQueueTrait*<T> = {
+    unsupported_import: (self: Ptr<T>, table: Ptr<SignatureTable>, adapter: ImportAdapter) Res<CompileError>,
+    prepare: (self: MutPtr<T>, table: Ptr<SignatureTable>) Res<CompileError>,
+    count: (self: Ptr<T>, table: Ptr<SignatureTable>) usize,
+    index: (self: Ptr<T>, slot: usize) usize,
+    next_definition: (self: Ptr<T>, table: Ptr<SignatureTable>, start: usize) Definition,
+    collect: (self: MutPtr<T>, body: Ptr<LoweredBody>) bool,
+    release: (self: T) void
+}
+
+Dependencies.impl(DependencyQueueTrait, {
+    unsupported_import*: (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, adapter: ImportAdapter) Res<CompileError>,
+    prepare*: (self: MutPtr<Dependencies>, table: Ptr<SignatureTable>) Res<CompileError>,
+    count*: (self: Ptr<Dependencies>, table: Ptr<SignatureTable>) usize,
+    index*: (self: Ptr<Dependencies>, slot: usize) usize,
+    next_definition*: (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, start: usize) Definition,
+    collect*: (self: MutPtr<Dependencies>, body: Ptr<LoweredBody>) bool,
+    release*: (self: Dependencies) void
+})
+
+reject_adapter* = <B: BackendTrait>(target: B, error: CompileError) Res<Artifact, CompileError> {
+    target.release();
+    Res.Err(error)
+}
+
+dependencies*: (table: Ptr<SignatureTable>, scope: EmitScope) Dependencies
+failed_collection*: (scope: EmitScope) Res<CompileError>
+unsupported_body*: (scope: EmitScope, body: Ptr<LoweredBody>, index: usize) Res<CompileError>
+reserved_export*: (scope: EmitScope, body: Ptr<LoweredBody>, index: usize) Res<CompileError>

@@ -1,0 +1,163 @@
+{ModuleAst} = @pkg.local.ast_module
+{ImplSource} = @pkg.local.impls
+{TypeId, no_type} = @pkg.local.primitives
+{CallLinkage, ResolvedFunction} = @pkg.local.operands
+{DiagnosticCode, error_at, CompileError} = @pkg.local.diagnostic
+{TypeSpelling} = @pkg.local.ast_types
+{read_specialization_parameter, SpecializationParameter} = @pkg.local.sema_generics
+{CatalogLookup, catalog_module_of, catalog_record_selected, catalog_type_visible, find_catalog_declaration,
+ has_interface_catalog} = @pkg.local.imports
+{catalog_function_origin, RecordUnit} = @pkg.local.signature_entries
+{DeclarationOrigin, NativeBinding, ModuleSources, interface_record_origin, CheckedSignature, FunctionId, SignatureTable} = @pkg.local.signature_table
+{matches_record, matches_specialization_argument} = @pkg.local.signature_types
+{Span} = @pkg.local.syntax
+
+resolve_function* = (id: FunctionId, signature: CheckedSignature) ResolvedFunction {
+    signature.body != 0 ? ResolvedFunction(id: id, linkage: CallLinkage.Local())
+    linkage = signature.native.symbol.end == 0 ? | true => CallLinkage.Imported() | false => CallLinkage.Foreign();
+    ResolvedFunction(id: id, linkage: linkage)
+}
+
+// A sibling sees its own bindings. Its caller sees only selected namespaces.
+js_visible = (sources: ModuleSources, sig: CheckedSignature, use: Span, foreign: bool) bool {
+    !foreign ? !sig.is_catalog_private()
+    catalog_function_origin(sig.origin) && catalog_module_of(sources, sig.name) == catalog_module_of(sources, use)
+}
+
+MemberAccess* = | Call | Read | Write
+JsReceiver* = | Namespace: Span | Object: TypeId
+
+matches_js_access = (binding: NativeBinding, access: MemberAccess) bool {
+    access ?
+        | .Read => binding.js_get()
+        | .Write => binding.js_set()
+        | .Call => !binding.js_get() && !binding.js_set()
+}
+
+// Namespace names are lexical. An object carries its nominal type even when
+// it is returned by an imported method or by another property getter.
+matches_js_receiver = (table: Ptr<SignatureTable>, source: Slice<u8>, receiver: JsReceiver,
+                       sig: CheckedSignature, foreign: bool) bool {
+    receiver ?
+        | .Object(owner) => sig.method_owner.index == owner.index
+        | .Namespace(qualifier) => sig.method_owner.index == 0 && js_visible(table.sources(), sig, qualifier, foreign) &&
+            sig.native.symbol.same_name_in(table.declaration_source(sig), source, qualifier)
+}
+
+find_js_member* = (table: Ptr<SignatureTable>, source: Slice<u8>, receiver: JsReceiver,
+                   name: Span, access: MemberAccess, foreign: bool) Res<FunctionId, CompileError> {
+    index ::= table.first_named(source, name);
+    declared ::= false;
+    while(index < table.len(), {
+        sig = table.at(index);
+        matches = sig.native.js_member() && sig.name.same_name_in(table.declaration_source(sig), source, name) &&
+            matches_js_receiver(table, source, receiver, sig, foreign);
+        matches && matches_js_access(sig.native, access) ? Res.Ok(FunctionId(index: index))
+        declared = declared || matches;
+        index = table.next_named(index);
+    });
+    !declared ? missing_js_member(receiver, name)
+    access ?
+        | .Write => Res.Err(error_at(DiagnosticCode.ImmutableAssignment(), name))
+        | .Read => Res.Err(error_at(DiagnosticCode.UnknownRecordField(), name))
+        | .Call => Res.Err(error_at(DiagnosticCode.UnknownFunction(), name))
+}
+
+missing_js_member = (receiver: JsReceiver, name: Span) Res<FunctionId, CompileError> {
+    receiver ?
+        | .Namespace(qualifier) => Res.Err(error_at(DiagnosticCode.UnknownName(), qualifier))
+        | .Object(_) => Res.Err(error_at(DiagnosticCode.UnknownRecordField(), name))
+}
+
+matches_constructor_argument* = (signatures: Ptr<SignatureTable>, signature: CheckedSignature, source: Slice<u8>,
+                                argument: Span, in_template: bool) bool {
+    (!signature.is_interface_template() && signature.generic == 0) ? false
+    binding = signatures.specialization();
+    binding.argument.end != 0 && matches_specialization_argument(source, argument, signatures.sources(), binding, in_template)
+}
+
+parameter_target* = (unit: Ptr<RecordUnit>, parameter: usize) usize {
+    file = unit.file();
+    ast = file.ast;
+    annotation = ast.type_key(parameter);
+    outer = ast.span(ast.name(annotation));
+    (outer.matches(file.text, TypeSpelling.shared) || outer.matches(file.text, TypeSpelling.mutable)) ?
+        ast.first(ast.arguments(annotation))
+    annotation
+}
+
+catalog_callable_visible* = (sources: ModuleSources, source: Slice<u8>, name: Span, entry: CheckedSignature,
+                             foreign: bool) bool {
+    (entry.result_type.index == 0 || entry.native.js_member() || (entry.method_owner.index != 0 && !entry.is_interface_template())) ? false
+    !(interface_record_origin(entry.origin) || catalog_function_origin(entry.origin)) ? false
+    interface = sources.interface;
+    !has_interface_catalog(interface.ast) || !name.same_name_in(source, interface.text, entry.name) ? false
+    foreign ? catalog_type_visible(sources, entry.name, name)
+    entry.argument_type.index == 0 ? false
+    node = catalog_export_key(sources, entry.name);
+    (node != interface.ast.len()) && catalog_record_selected(sources, node, entry.name)
+}
+
+catalog_export_key = (sources: ModuleSources, name: Span) usize {
+    interface = sources.interface;
+    marker = catalog_module_of(sources, name);
+    lookup = CatalogLookup.Export(marker);
+    node ::= find_catalog_declaration(sources, interface.text, name, marker, lookup);
+    while(node < interface.ast.len() && interface.ast.member_name(node).begin != name.begin, {
+        node = find_catalog_declaration(sources, interface.text, name, interface.ast.next(node), lookup);
+    });
+    node
+}
+
+// Named methods and ordinary receiver functions take precedence. A bounded
+// helper must be in scope and its first parameter must match the receiver.
+receiver_function* = (table: Ptr<SignatureTable>, source: Slice<u8>, name: Span,
+                      owner: TypeId, foreign: bool) Res<FunctionId, CompileError> {
+    sources = table.sources();
+    index ::= table.first_named(source, name);
+    while(index < table.len(), {
+        fn = table.at(index);
+        fn.is_interface_template() && fn.method_owner.index == 0 && fn.argument_type.index == owner.index &&
+            fn.parameters.count != 0 && table.parameter(fn.parameters, 0).type_id.index == owner.index &&
+            catalog_callable_visible(sources, source, name, fn, foreign) ? Res.Ok(FunctionId(index: index))
+        index = table.next_named(index);
+    });
+    !foreign && selected_receiver(sources, source, name) ? Res.Err(error_at(DiagnosticCode.UnsatisfiedTraitBound(), name))
+    Res.Err(error_at(DiagnosticCode.UnknownMethod(), name))
+}
+
+selected_receiver = (sources: ModuleSources, source: Slice<u8>, name: Span) bool {
+    ast = sources.interface.ast;
+    row = find_catalog_declaration(sources, source, name, 0, CatalogLookup.SelectedFunction());
+    row == ast.len() ? false
+    fn = ast.value(row);
+    unit = RecordUnit(sources: sources, origin: DeclarationOrigin.InterfaceTemplate());
+    read_specialization_parameter(ast, fn) ? .Some(parameter) =>
+        bounded_receiver(unit, fn, parameter)
+    false
+}
+
+bounded_receiver* = (unit: Ptr<RecordUnit>, function: usize, parameter: SpecializationParameter) bool {
+    file = unit.file();
+    target = file.ast.type_key(file.ast.first(file.ast.parameters(function)));
+    parameter.trait.end != 0 && file.ast.is_identifier(target) && file.ast.span(target).same_name(file.text, parameter.name)
+}
+
+catalog_method_visible* = (signatures: Ptr<SignatureTable>, method: CheckedSignature, use: Span, foreign: bool) bool {
+    method.argument_type.index == 0 ? true
+    sources = signatures.sources();
+    interface = sources.interface;
+    foreign && catalog_module_of(sources, method.name) == catalog_module_of(sources, use) ? true
+    catalog_export_key(sources, method.name) != interface.ast.len()
+}
+
+catalog_argument_type* = (signatures: Ptr<SignatureTable>, source: Slice<u8>, name: Span, foreign: bool) TypeId {
+    sources = signatures.sources();
+    index ::= signatures.first_named(source, name);
+    while(index < signatures.len(), {
+        entry = signatures.at(index);
+        matches_record(sources, entry, source, name, no_type(), foreign) ? entry.result_type
+        index = signatures.next_named(index);
+    });
+    no_type()
+}

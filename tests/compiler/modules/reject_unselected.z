@@ -1,0 +1,3 @@
+{mask} = @pkg.local.masks
+
+probe* = () u8 { extra() }

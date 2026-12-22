@@ -1,2 +1,0 @@
-// Shared naming over checked types.
-{ TyId } = sema.sema_ty

@@ -1,0 +1,71 @@
+{Allocation} = @pkg.std.mem
+{WriterTrait} = @pkg.std.io
+
+// Handles are process-local. Copying a descriptor does not duplicate it.
+FileDescriptor* = { handle*: i32 }
+// The private handle occupies one integer. Copies of the owner are moves.
+// Adopt only a fresh handle that no other owner can close.
+OwnedDescriptor* = { handle: Owned<i32> }
+adopt_descriptor_unchecked*: (fd: FileDescriptor) OwnedDescriptor
+vacant_descriptor*: () OwnedDescriptor
+
+DescriptorOwnerTrait*<T> = {
+    view_unchecked: (self: Ptr<T>) FileDescriptor,
+    detach_unchecked: (self: T) FileDescriptor,
+    close: (self: T) bool
+}
+
+OwnedDescriptor.impl(DescriptorOwnerTrait, {
+    // A view must never outlive the borrow or be used to close the handle.
+    view_unchecked*: (self: Ptr<OwnedDescriptor>) FileDescriptor,
+    // Transfer responsibility to a raw ABI, consuming the owner.
+    detach_unchecked*: (self: OwnedDescriptor) FileDescriptor,
+    close*: (self: OwnedDescriptor) bool
+})
+
+StandardDescriptor* = | Stdin | Stdout | Stderr
+standard_descriptor*: (stream: StandardDescriptor) FileDescriptor
+
+// One read fills at most the provided allocation. EOF is a successful empty
+// chunk. The caller retains the storage on both success and failure.
+ReadChunk* = { address: Res<OwnedPtr<u8>>, capacity: usize, count*: usize }
+
+DescriptorTrait*<T> = {
+    valid: (self: T) bool,
+    close: (self: T) bool
+}
+
+FileDescriptor.impl(DescriptorTrait, {
+    // Checks for a negative result from the OS. A closed handle can be reused.
+    valid*: (self: FileDescriptor) bool,
+    close*: (self: FileDescriptor) bool
+})
+
+ReaderTrait*<T> = {
+    read_into: (self: T, storage: Allocation) Res<ReadChunk, Allocation>
+}
+
+FileDescriptor.impl(ReaderTrait, {
+    read_into*: (self: FileDescriptor, storage: Allocation) Res<ReadChunk, Allocation>
+})
+
+FileDescriptor.impl(WriterTrait, {
+    write_some*: (self: FileDescriptor, text: Slice<u8>, start: usize, length: usize) Res<usize>
+})
+
+ReadBufferTrait*<T> = {
+    slice: (self: Ptr<T>) Slice<u8>,
+    take_storage: (self: T) Allocation
+}
+
+ReadChunk.impl(ReadBufferTrait, {
+    slice*: (self: Ptr<ReadChunk>) Slice<u8>,
+    // Reuse this allocation or return it to its original allocator.
+    take_storage*: (self: ReadChunk) Allocation
+})
+
+// Raw-handle entry points for existing callers.
+read_into*: (fd: i32, storage: Allocation) Res<ReadChunk, Allocation>
+// Failure can leave a written prefix. A zero-length write needs no syscall.
+write_all*: (fd: i32, bytes: Slice<u8>) bool
+close_fd*: (fd: i32) bool

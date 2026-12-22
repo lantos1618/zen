@@ -1,0 +1,57 @@
+{ChildStatus, capture_child_env, file_view, get_variable} = @pkg.std.process_native
+{FileDescriptor} = @pkg.std.os
+{write_all} = @pkg.std.io
+
+create_directory: () bool = ffi(c.symbol("process.h", "process_begin"))
+remove_directory: () void = ffi(c.symbol("process.h", "process_end"))
+open_input: (name: Slice<u8>) i32 = ffi(c.symbol("process.h", "process_open_input"))
+create_file: (names: Slice<u8>, start: usize, length: usize) i32 = ffi(c.symbol("process.h", "process_create_file"))
+map_file: (fd: i32, limit: usize) bool = ffi(c.symbol("process.h", "process_map"))
+
+begin_job = () bool { create_directory() }
+end_job = () void { remove_directory() }
+output_bytes = () Slice<u8> { file_view() }
+
+environment = (name: Slice<u8>) Slice<u8> {
+    name.len() == 0 || contains_byte(name, 0) ? ""
+    get_variable(name)
+}
+
+map_input = (name: Slice<u8>, limit: usize) bool {
+    file = FileDescriptor(handle: open_input(name));
+    // Mapping drops the previous thread-local view even when open failed.
+    ok = map_file(file.handle, limit);
+    !file.valid() ? false
+    file.close();
+    ok
+}
+
+read_file = (name: Slice<u8>, limit: usize) Slice<u8> {
+    !map_input(name, limit) ? ""
+    file_view()
+}
+
+write_file = (names: Slice<u8>, start: usize, length: usize, content: Slice<u8>) bool {
+    file = FileDescriptor(handle: create_file(names, start, length));
+    !file.valid() ? false
+    written = file.write_all(content);
+    closed = file.close();
+    written ? | .Ok(_) => closed | .Err(_) => false
+}
+
+exit_kind = (child: ChildStatus) ProcessExit {
+    child.timeout ? ProcessExit.Timeout()
+    child.limit ? ProcessExit.OutputLimit()
+    child.code < 0 ? ProcessExit.Failed()
+    child.code == 0 ? ProcessExit.Success()
+    ProcessExit.Nonzero()
+}
+
+run_job = (args: Slice<u8>, seconds: u32, max_output: usize) Run {
+    run_job_with_env(args, "", seconds, max_output)
+}
+
+run_job_with_env = (args: Slice<u8>, variable: Slice<u8>, seconds: u32, max_output: usize) Run {
+    child = capture_child_env(args, variable, seconds, max_output);
+    Run(exit: exit_kind(child), elapsed_us: child.elapsed)
+}

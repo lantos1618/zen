@@ -1,0 +1,3 @@
+mask* = (value: u8) u8 { low_four<u8>(value) }
+extra* = () u8 { 0 }
+low_four = <T>(value: T) T { value & 0x0f }

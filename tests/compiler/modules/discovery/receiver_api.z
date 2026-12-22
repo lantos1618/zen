@@ -1,0 +1,8 @@
+Item* = { n*: usize }
+Failure* = { code*: usize }
+AdvanceTrait*<Item> = {
+    duplicate: (source: Item) Item,
+    next: (current: Ptr<Item>, step: Ptr<Item>) Res<Item, Failure>
+}
+
+item_value* = (item: Item) usize { item.n }

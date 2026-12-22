@@ -1,0 +1,270 @@
+{CheckedBody, CheckedGuardReturn, CheckedTest, CheckedMatch, CheckedStmt, StmtId} = @pkg.local.sema_checked_body
+{Arguments, PayloadBinding, ExprId, ResultSlot} = @pkg.local.operands
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{TypeId, TypeCode} = @pkg.local.primitives
+{SignatureTable, CheckedSignature, ResultCases} = @pkg.local.signature_table
+{Records, records} = @pkg.local.storage
+{Span, empty_span} = @pkg.local.syntax
+{IrFlowId, IrLoop, IrArm, IrCaseTag, IrMatchArm, IrCapture, IrTestKind, IrTest, IrGuard,
+ IrMatch, IrFlowNode, IrFlowStep, VerifiedControl, verified_control} = @pkg.local.ir
+
+ControlBuilder = {
+    entry: IrFlowId,
+    steps:: Records<IrFlowStep>,
+    arms:: Records<IrMatchArm>,
+    tags:: Records<IrCaseTag>,
+
+    // Use the output slots as a set, then compact uncovered tags into the
+    // wildcard range. Explicit tags follow it in source order.
+    index_tags = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>, matched: CheckedMatch,
+                  layout: MatchLayout, start: usize) Res<CompileError> {
+        span = body.span_of(matched.subject);
+        count = layout.count;
+        (!body.has_arguments(matched.arms) || matched.arms.count == 0 || count < matched.arms.count) ?
+            Res.Some(invalid_flow(span))
+        slot :: usize = 0;
+        while(slot < count, {
+            !self.tags.push_mut(IrCaseTag(number: slot)) ? Res.Some(out_of_memory())
+            slot = slot + 1;
+        });
+        index :: usize = 0;
+        while(index < matched.arms.count, {
+            arm = body.argument(matched.arms, index);
+            (layout.is_result && (arm.slot != index || arm.binding.end == 0)) ? Res.Some(invalid_flow(span))
+            (arm.slot == count && arm.binding.end == 0 && index + 1 == matched.arms.count) ?
+                self.compact_tags(start, count)
+            (!(arm.slot < count) || self.tags.at(start + arm.slot).number == count ||
+                !self.tags.set_mut(start + arm.slot, IrCaseTag(number: count))) ? Res.Some(invalid_flow(span))
+            index = index + 1;
+        });
+        (index != count) ? Res.Some(invalid_flow(span))
+        self.tags.truncate_mut(start);
+        Res.None()
+    },
+
+    compact_tags = (self: MutPtr<ControlBuilder>, start: usize, count: usize) Res<CompileError> {
+        read ::= start;
+        write ::= start;
+        while(read < self.tags.len(), {
+            tag = self.tags.at(read);
+            keep = tag.number != count;
+            keep && !self.tags.set_mut(write, tag) ? Res.Some(invalid_flow(empty_span()))
+            write = write + keep.as_usize();
+            read = read + 1;
+        });
+        self.tags.truncate_mut(write);
+        Res.None()
+    },
+
+    lower_match = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>,
+                   matched: CheckedMatch, expected: TypeId) Res<IrFlowNode, CompileError> {
+        match_layout(body.table, body.type_of(matched.subject)) ? .Some(layout) =>
+            self.lower_match_arms(body, matched, layout, expected)
+        Res.Err(invalid_flow(body.span_of(matched.subject)))
+    },
+
+    lower_match_arms = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>,
+                        matched: CheckedMatch, layout: MatchLayout, expected: TypeId) Res<IrFlowNode, CompileError> {
+        start = self.tags.len();
+        self.index_tags(body, matched, layout, start) ? .Some(error) => Res.Err(error)
+        remaining = Arguments(start: start, count: self.tags.len() - start);
+        first = self.arms.len();
+        index :: usize = 0;
+        while(index < matched.arms.count, {
+            arm = body.argument(matched.arms, index);
+            type_id = match_payload(body.table, layout.cases, arm.slot);
+            exit = lower_arm(body, matched.subject, arm.value, expected, PayloadBinding(name: arm.binding, type_id: type_id)).try();
+            explicit = arm.slot < layout.count;
+            tags = explicit ? | true => Arguments(start: self.tags.len(), count: 1) | false => remaining;
+            explicit && !self.tags.push_mut(IrCaseTag(number: arm.slot)) ? Res.Err(out_of_memory())
+            !self.arms.push_mut(IrMatchArm(tags: tags, exit: exit)) ? Res.Err(out_of_memory())
+            index = index + 1;
+        });
+        Res.Ok(IrFlowNode.Match(IrMatch(subject: capture_value(body, matched.subject), is_result: layout.is_result.as_usize(),
+            arms: Arguments(start: first, count: matched.arms.count))))
+    },
+
+    lower_statement = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>,
+                       statement: CheckedStmt, expected: TypeId, index: usize) Res<IrFlowNode, CompileError> {
+        statement.node ?
+            | .Loop(loop) => lower_loop(body, loop.condition, loop.first, index)
+            | .Guard(guard) => lower_guard_exit(body, guard, expected)
+            | .Match(matched) => self.lower_match(body, matched, expected)
+            | .Return(value) => checked_value(body, value, expected, IrFlowNode.Return(value))
+            | .Let(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Let(binding))
+            | .Set(binding) => checked_value(body, binding.value, binding.type_id, IrFlowNode.Set(binding))
+            | .Evaluate(value) => checked_value(body, value, body.type_of(value), IrFlowNode.Evaluate(value))
+    },
+
+    store_step = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>,
+                  statement: CheckedStmt, expected: TypeId, index: usize) Res<CompileError> {
+        !(statement.next.index < index) ? Res.Some(invalid_flow(empty_span()))
+        lowered = self.lower_statement(body, statement, expected, index);
+        lowered ?
+            | .Ok(node) => self.append_step(IrFlowId(index: statement.next.index), node)
+            | .Err(error) => Res.Some(error)
+    },
+
+    append_step = (self: MutPtr<ControlBuilder>, next: IrFlowId, node: IrFlowNode) Res<CompileError> {
+        is_exit(node) && next.index != 0 ? Res.Some(invalid_flow(empty_span()))
+        (!self.claim(next) || !self.claim_body(node)) ? Res.Some(invalid_flow(empty_span()))
+        !self.steps.push_mut(IrFlowStep(next: next, node: node, claimed: 0)) ? Res.Some(out_of_memory())
+        Res.None()
+    },
+
+    build_steps = (self: MutPtr<ControlBuilder>, body: Ptr<CheckedBody>,
+                   expected: TypeId) Res<CompileError> {
+        count = body.statement_count();
+        index :: usize = 0;
+        while(index < count, {
+            index = index + 1;
+            statement = body.statement_at(StmtId(index: index));
+            self.store_step(body, statement, expected, index) ? .Some(error) => Res.Some(error)
+        });
+        Res.None()
+    },
+
+    // Each nonzero edge points backwards to an existing step. Claim it once
+    // as we build, so the only unclaimed step at the end must be the entry.
+    claim = (self: MutPtr<ControlBuilder>, id: IrFlowId) bool {
+        (id.index == 0) ? true
+        (self.steps.len() < id.index) ? false
+        step = self.steps.at(id.index - 1);
+        step.claimed == 0 && self.steps.set_mut(id.index - 1, IrFlowStep(next: step.next, node: step.node, claimed: 1))
+    },
+
+    claim_body = (self: MutPtr<ControlBuilder>, node: IrFlowNode) bool {
+        node ?
+            | .Loop(loop) => self.claim(loop.body)
+            | .Guard(guard) => guard.block.index == 0 || (self.claim(guard.block) && ends_in_exit(self.steps, guard.block))
+            | _ => true
+    },
+
+    verify_links = (self: Ptr<ControlBuilder>, pending: Res<CompileError>) Res<CompileError> {
+        pending ? .Some(error) => Res.Some(error)
+        count = self.steps.len();
+        (count == 0 || self.entry.index != count) ? Res.Some(invalid_flow(empty_span()))
+        index :: usize = 0;
+        while(index + 1 < count, {
+            (self.steps.at(index).claimed == 0) ? Res.Some(invalid_flow(empty_span()))
+            index = index + 1;
+        });
+        ends_in_exit(self.steps, self.entry) ? Res.None()
+        Res.Some(invalid_flow(empty_span()))
+    },
+}
+
+ends_in_exit = (steps: Ptr<Records<IrFlowStep>>, first: IrFlowId) bool {
+    tail ::= steps.at(first.index - 1);
+    while(tail.next.index != 0, {
+        tail = steps.at(tail.next.index - 1);
+    });
+    is_exit(tail.node)
+}
+
+invalid_flow = (span: Span) CompileError { error_at(DiagnosticCode.InvalidCheckedBody(), span) }
+out_of_memory = () CompileError { error_at(DiagnosticCode.AllocationFailed(), empty_span()) }
+
+has_type = (body: Ptr<CheckedBody>, value: ExprId, expected: TypeId) bool {
+    expected.index != 0 && body.type_of(value).index == expected.index
+}
+
+is_exit = (node: IrFlowNode) bool {
+    node ? | .Return(_) => true | .Match(_) => true | _ => false
+}
+
+capture_value* = (body: Ptr<CheckedBody>, id: ExprId) IrCapture {
+    IrCapture(value: id, type_id: body.type_of(id))
+}
+
+lower_test* = (body: Ptr<CheckedBody>, test: CheckedTest) IrTest {
+    subject = capture_value(body, test.subject);
+    kind = (test.binding.type_id.index == 0) ?
+        | true => IrTestKind.Boolean()
+        | false => optional_test_kind(subject.type_id);
+    IrTest(subject: subject, binding: test.binding, kind: kind)
+}
+
+optional_test_kind = (type_id: TypeId) IrTestKind {
+    (type_id.index == TypeCode.optional_address) ? IrTestKind.Address()
+    IrTestKind.Optional()
+}
+
+valid_test* = (body: Ptr<CheckedBody>, test: CheckedTest) bool {
+    binding = test.binding;
+    subject = body.type_of(test.subject);
+    (binding.type_id.index == 0) ? binding.name.end == 0 && subject.index == TypeCode.bool
+    binding.name.begin < binding.name.end &&
+        body.table.optional_payload_type(subject).index == binding.type_id.index
+}
+
+lower_arm = (body: Ptr<CheckedBody>, subject: ExprId, value: ExprId, expected: TypeId,
+             binding: PayloadBinding) Res<IrArm, CompileError> {
+    (!(subject.index < value.index) || !has_type(body, value, expected) ||
+        (binding.name.end != 0 && (!(binding.name.begin < binding.name.end) || binding.type_id.index == 0))) ?
+        Res.Err(invalid_flow(body.span_of(value)))
+    Res.Ok(IrArm(result: value, binding: binding))
+}
+
+MatchCases = | Result: ResultCases | Variant: CheckedSignature
+MatchLayout = { cases: MatchCases, count: usize, is_result: bool }
+
+match_payload = (signatures: Ptr<SignatureTable>, cases: MatchCases, slot: usize) TypeId {
+    cases ?
+        | .Result(result) => result_payload(result, slot)
+        | .Variant(variant) => signatures.variant_payload_type(variant, slot)
+}
+
+result_payload = (cases: ResultCases, slot: usize) TypeId {
+    (slot == ResultSlot.ok) ? cases.ok
+    cases.error
+}
+
+match_layout = (signatures: Ptr<SignatureTable>, type_id: TypeId) Res<MatchLayout> {
+    signatures.result_cases(type_id) ? .Some(cases) =>
+        Res.Some(MatchLayout(cases: MatchCases.Result(cases), count: ResultSlot.count, is_result: true))
+    signatures.record_for(type_id) ? .Some(variant) => variant_layout(variant)
+    Res.None()
+}
+
+variant_layout = (variant: CheckedSignature) Res<MatchLayout> {
+    (!variant.is_variant() || variant.constants.count == 0) ? Res.None()
+    Res.Some(MatchLayout(cases: MatchCases.Variant(variant), count: variant.constants.count, is_result: false))
+}
+
+checked_value = (body: Ptr<CheckedBody>, value: ExprId, expected: TypeId, node: IrFlowNode) Res<IrFlowNode, CompileError> {
+    has_type(body, value, expected) ? Res.Ok(node)
+    Res.Err(invalid_flow(body.span_of(value)))
+}
+
+lower_guard_exit = (body: Ptr<CheckedBody>, guard: CheckedGuardReturn,
+                    expected: TypeId) Res<IrFlowNode, CompileError> {
+    valid = guard.block.index == 0 ?
+        | true => guard.test.subject.index < guard.result.index && has_type(body, guard.result, expected)
+        | false => guard.result.index == 0;
+    (!valid || !valid_test(body, guard.test)) ? Res.Err(invalid_flow(body.span_of(guard.test.subject)))
+    block = IrFlowId(index: guard.block.index);
+    Res.Ok(IrFlowNode.Guard(IrGuard(test: lower_test(body, guard.test), result: guard.result, block: block)))
+}
+
+lower_loop = (body: Ptr<CheckedBody>, condition: ExprId, first: StmtId, index: usize) Res<IrFlowNode, CompileError> {
+    (!(first.index < index) || body.type_of(condition).index != TypeCode.bool) ?
+        Res.Err(invalid_flow(body.span_of(condition)))
+    Res.Ok(IrFlowNode.Loop(IrLoop(condition: condition, body: IrFlowId(index: first.index))))
+}
+
+lower_control* = (body: Ptr<CheckedBody>, expected: TypeId) Res<VerifiedControl, CompileError> {
+    mem = body.table.mem();
+    flow ::= ControlBuilder(entry: IrFlowId(index: body.first_statement().index), steps: records<IrFlowStep>(mem),
+        arms: records<IrMatchArm>(mem), tags: records<IrCaseTag>(mem));
+    pending = flow.build_steps(body, expected);
+    error = flow.verify_links(pending);
+    control = verified_control(flow.entry, flow.steps, flow.arms, flow.tags);
+    error ? .Some(failure) => reject_control(control, failure)
+    Res.Ok(control)
+}
+
+reject_control = (control: VerifiedControl, error: CompileError) Res<VerifiedControl, CompileError> {
+    control.release();
+    Res.Err(error)
+}

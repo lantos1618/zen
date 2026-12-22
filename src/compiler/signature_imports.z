@@ -1,0 +1,966 @@
+{no_type, read_scalar_type, TypeCode, TypeId} = @pkg.local.primitives
+{Records, records} = @pkg.local.storage
+{NamedTypeApplication, TypeSpelling, read_named_type_application} = @pkg.local.ast_types
+{DiagnosticCode, DiagnosticSource, error_at, header_error_at, source_error_at, CompileError} = @pkg.local.diagnostic
+{ImplSource} = @pkg.local.impls
+{ArgumentSource, Specialization, SpecializationParameter, read_specialization_parameter} = @pkg.local.sema_generics
+{CatalogLookup, catalog_module_of, catalog_source_module, catalog_record_selected, catalog_type_visible, find_catalog_declaration,
+ find_header_export, ResolvedImport, MetaName, runtime_entry} = @pkg.local.imports
+{catalog_entry_registered, catalog_function_origin, empty_parameters,
+ callable_signature, no_native_binding, collect_constants, js_namespace,
+ RecordUnit} = @pkg.local.signature_entries
+{append_catalog_dependency, collect_record_instances, collect_catalog_declaration_types, catalog_bound_error,
+ collect_record, is_generic_header_record, matches_specialization_parameter, scalar_catalog_impl, selected_template_record,
+ implements_trait, TraitDeclaration, TraitMatch} = @pkg.local.signature_records
+{DeclarationOrigin, ModuleSources, interface_record_origin, CheckedSignature,
+ FunctionId, NativeBinding, SignatureBuilder, CollectionMethod} = @pkg.local.signature_table
+{append_imported_callable, catalog_record_type, collect_js_namespace} = @pkg.local.signature_types
+{parameter_target, bounded_receiver} = @pkg.local.signature_lookup
+{AstId, ModuleAst} = @pkg.local.ast_module
+{empty_span, Span} = @pkg.local.syntax
+
+import_spelling = (sources: ModuleSources, source: DiagnosticSource) Slice<u8> {
+    source ? | .Header => sources.header.text | _ => sources.local.text
+}
+
+register_catalog_function* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>,
+                             item: ResolvedImport) Res<void, CompileError> {
+    node = item.node;
+    ast = unit.file().ast;
+    function = ast.value(node);
+    js_namespace(unit.file(), node) ? {
+        selected = RecordUnit(sources: unit.sources, origin: DeclarationOrigin.InterfaceFunction());
+        collect_js_namespace(storage, selected, node)
+    }
+    ast.is_declaration(node) && (ast.is_record(function) || ast.is_constant_value(function) ||
+        ast.is_variant(function)) ? Res.Ok(void)
+    spelling = import_spelling(unit.sources, item.source);
+    name = item.name;
+    ast.is_function(function) && ast.type_parameters(function) != ast.len() ? Res.Ok(void)
+    sibling = catalog_source_module(unit.sources, ast.member_name(node)) && ast.is_function(function);
+    !(sibling || (ast.is_signature(function) && ast.type_parameters(function) == ast.len())) ?
+        Res.Err(unit.issue(DiagnosticCode.UnsupportedSyntax(), ast.span(node)))
+    storage.lookup_signature(unit.sources, spelling, name, no_type()) ? .Some(_) =>
+        Res.Err(source_error_at(DiagnosticCode.DuplicateImport(), item.source, name))
+    append_imported_callable(storage, unit, node, DeclarationOrigin.InterfaceFunction(), no_type())
+}
+
+collect_requested_template* = (storage: MutPtr<SignatureBuilder>, header: Ptr<RecordUnit>,
+                              imported: Ptr<RecordUnit>) Res<void, CompileError> {
+    // Preserve declaration order within each pass. Templates can use later constants.
+    collect_declarations(storage, header, DeclarationPass.Constants()).try();
+    collect_declarations(storage, header, DeclarationPass.Templates()).try();
+    file = imported.file();
+    imported_ast = file.ast;
+    collect_object_dependencies(storage, imported).try();
+    collect_source_siblings(storage, imported).try();
+    !has_callable_catalog(imported_ast) ? Res.Ok(void)
+    storage.call_count() == 0 && !imported_ast.is_interface_boundary(0) ? Res.Ok(void)
+    candidates ::= records<CatalogCallable>(storage.mem);
+    result = index_callables(candidates, file) ?
+        | true => collect_callables(storage, imported, candidates)
+        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
+    candidates.release();
+    result.try();
+    collect_impl_imports(storage, imported).try();
+    storage.clear_calls();
+    Res.Ok(void)
+}
+
+// Sibling function bodies run in this compilation. Resolve the types used
+// by their signatures, including arguments to private JS namespaces.
+collect_sibling_types = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, row: usize) Res<void, CompileError> {
+    file = unit.file();
+    tree = file.ast;
+    value = tree.value(row);
+    !(tree.is_function(value) || tree.is_signature(value) || js_namespace(file, row)) ? Res.Ok(void)
+    !catalog_source_module(unit.sources, tree.member_name(row)) ? Res.Ok(void)
+    tree.is_function(value) && !index_sibling_calls(storage, file, tree.body(value)) ?
+        Res.Err(call_index_error(tree, row, CallSource.Catalog()))
+    collect_catalog_declaration_types(storage, unit, row)
+}
+
+collect_method_types* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>) Res<void, CompileError> {
+    ast = unit.file().ast;
+    !ast.is_interface_boundary(0) ? collect_impl_imports(storage, unit)
+    collect_declarations(storage, unit, DeclarationPass.SiblingTypes()).try();
+    collect_impl_imports(storage, unit)
+}
+
+// Resolve selected methods' argument and result types before freezing the
+// layouts. A receiver can refer to records the caller never imports by name.
+collect_impl_imports = (storage: MutPtr<SignatureBuilder>, imported: Ptr<RecordUnit>) Res<void, CompileError> {
+    storage.call_count() == 0 ? Res.Ok(void)
+    imported_ast = imported.file().ast;
+    implementation ::= next_implementation(imported_ast, imported_ast.first(0));
+    while(implementation < imported_ast.len(), {
+        collect_imported_impl(storage, imported, implementation).try();
+        implementation = next_implementation(imported_ast, imported_ast.after(implementation));
+    });
+    Res.Ok(void)
+}
+
+// A selected binding can return a foreign object whose name is private
+// to its module. Its members remain accessible through its nominal ID.
+collect_object_dependencies = (storage: MutPtr<SignatureBuilder>, imported: Ptr<RecordUnit>) Res<void, CompileError> {
+    support = RecordUnit(sources: imported.sources, origin: DeclarationOrigin.InterfaceSupport());
+    index :: usize = 0;
+    while(index < storage.nominal_count(), {
+        nominal = storage.nominal_slot(index);
+        nominal.signature_index == storage.len() ? Res.Ok(void)
+        record = storage.at(nominal.signature_index);
+        result = record.native.js_object() && record.is_catalog_private() ?
+            | true => collect_js_namespace(storage, support, nominal.declaration.index)
+            | false => Res.Ok(void);
+        result.try();
+        index = index + 1;
+    });
+    Res.Ok(void)
+}
+
+collect_source_siblings = (storage: MutPtr<SignatureBuilder>, imported: Ptr<RecordUnit>) Res<void, CompileError> {
+    file = imported.file();
+    !file.ast.is_interface_boundary(0) ? Res.Ok(void)
+    collect_declarations(storage, imported, DeclarationPass.Siblings()).try();
+    // Embedding a sibling's output doesn't export its implementation on the host.
+    // An ordinary call can still enqueue the same body through the backend.
+    sources = imported.sources;
+    row :: usize = 1;
+    while(row < sources.local.ast.len(), {
+        index = embedded_root(storage, sources, row);
+        index < storage.len() && storage.at(index).uses_interface_body() &&
+            !storage.set_linkage(index, no_native_binding(), 0) ?
+            Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+        row = row + 1;
+    });
+    mark_shader_calls(storage, sources)
+}
+
+embedded_root = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, member: usize) usize {
+    local = sources.local;
+    ast = local.ast;
+    !ast.is_member(member) ? table.len()
+    arg = ast.meta_argument(member);
+    arg == ast.len() || !ast.span(ast.property(member)).matches(local.text, MetaName.emit) ? table.len()
+    table.lookup_signature(sources, local.text, ast.span(arg), no_type()) ?
+        | .Some(id) => id.index
+        | .None => table.len()
+}
+
+// Selected functions are already visible. Keep remaining bodies private to the
+// catalog so a helper call cannot reach into the importing module.
+collect_sibling = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, row: usize) Res<void, CompileError> {
+    ast = unit.file().ast;
+    !ast.is_declaration(row) ? Res.Ok(void)
+    name = ast.member_name(row);
+    value = ast.value(row);
+    !catalog_source_module(unit.sources, name) ? Res.Ok(void)
+    ast.is_ffi(value) ? Res.Err(unit.issue(DiagnosticCode.UnknownFFIDeclaration(), name))
+    catalog_record_selected(unit.sources, row, name) ? Res.Ok(void)
+    support = RecordUnit(sources: unit.sources, origin: DeclarationOrigin.InterfaceSupport());
+    js_namespace(unit.file(), row) ? {
+        ast.host(ast.initializer(row)) != ast.len() ? Res.Ok(void)
+        collect_js_namespace(storage, support, row)
+    }
+    ast.is_string(value) ? collect_constants(storage, support, row)
+    !ast.is_function(value) && !ast.is_signature(value) ? Res.Ok(void)
+    sibling_index(storage, unit.sources, name) < storage.len() ?
+        Res.Err(unit.issue(DiagnosticCode.DuplicateFunction(), name))
+    append_imported_callable(storage, unit, row, DeclarationOrigin.InterfaceSupport(), no_type())
+}
+
+// Signatures share a hash index across siblings. Two private definitions
+// can use the same name only when they come from different modules.
+sibling_index = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, name: Span) usize {
+    text = sources.interface.text;
+    index ::= table.first_named(text, name);
+    while(index < table.len(), {
+        fn = table.at(index);
+        catalog_function_origin(fn.origin) && !fn.native.js_member() && fn.method_owner.index == 0 && name.same_name(text, fn.name) &&
+            catalog_module_of(sources, name) == catalog_module_of(sources, fn.name) ? index
+        index = table.next_named(index);
+    });
+    table.len()
+}
+
+// Only callers of GPU intrinsics belong exclusively to the shader. Other
+// exports in the same sibling remain callable by the host. The declaration
+// AST already contains direct calls from the selected target branches.
+ShaderUse = { required: usize }
+
+mark_shader_calls = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources) Res<void, CompileError> {
+    index :: usize = 0;
+    while(index < storage.len() && !storage.at(index).native.gpu(), { index = index + 1; });
+    index == storage.len() ? Res.Ok(void)
+    gpu ::= records<ShaderUse>(storage.mem);
+    ok ::= true;
+    while(ok && gpu.len() < storage.len(), {
+        required = storage.at(gpu.len()).native.gpu();
+        ok = gpu.push_mut(ShaderUse(required: required.as_usize()));
+    });
+    changed ::= true;
+    while(ok && changed, {
+        changed = false;
+        i ::= storage.len();
+        while(ok && i != 0, {
+            i = i - 1;
+            fn = storage.at(i);
+            found = fn.uses_interface_body() && gpu.at(i).required == 0 && calls_shader(storage, sources, gpu, fn.body);
+            ok = !found || (gpu.set_mut(i, ShaderUse(required: 1)) &&
+                (fn.exported == 0 || storage.set_linkage(i, fn.native, 0)));
+            changed = changed || found;
+        });
+    });
+    gpu.release();
+    !ok ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    Res.Ok(void)
+}
+
+calls_shader = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, gpu: Ptr<Records<ShaderUse>>, body: usize) bool {
+    ast = sources.interface.ast;
+    end = ast.after(body);
+    row ::= body + 1;
+    while(row < end, {
+        callee = ast.is_call(row) ? | true => ast.callee(row) | false => ast.len();
+        id = ast.is_identifier(callee) ? | true => sibling_index(table, sources, ast.span(callee)) | false => gpu.len();
+        id < gpu.len() && gpu.at(id).required != 0 ? true
+        row = row + 1;
+    });
+    false
+}
+
+// Nominal types are fixed before this pass. Only calls discovered in newly
+// instantiated bodies can enable other declarations. Preserve source order,
+// including calls to later declarations in the current pass.
+collect_callables = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>,
+                     candidates: Ptr<Records<CatalogCallable>>) Res<void, CompileError> {
+    first :: usize = 0;
+    while(first < storage.call_count(), {
+        end = storage.call_count();
+        index ::= next_requested(candidates, storage, first, 0);
+        while(index < candidates.len(), {
+            collect_catalog_callable(storage, unit, candidates.at(index)).try();
+            index = next_requested(candidates, storage, first, index + 1);
+        });
+        first = end;
+    });
+    Res.Ok(void)
+}
+
+CallSource = | Local | Catalog
+CallSite = { name: usize, member: bool }
+
+read_call = (ast: Ptr<ModuleAst>, key: usize) CallSite {
+    callee = ast.callee(key);
+    ast.is_member(callee) ? CallSite(name: ast.property(callee), member: true)
+    ast.is_identifier(callee) ? CallSite(name: callee, member: false)
+    CallSite(name: ast.len(), member: false)
+}
+
+// Local and catalog calls use different spelling pools.
+call_key = (text: Slice<u8>, name: Span, member: bool, source: CallSource) usize {
+    call_hash(name.symbol_hash(text), member, source)
+}
+
+call_hash = (hash: usize, member: bool, source: CallSource) usize {
+    family = hash * 2 + member.as_usize();
+    source ? | .Local => family * 2 | .Catalog => family * 2 + 1
+}
+
+has_callable_catalog = (ast: Ptr<ModuleAst>) bool {
+    ast.first(0) != ast.len() && (!ast.is_interface_boundary(0) || ast.has_header_boundary())
+}
+
+// Keep call sites so each lookup can check the original spelling and the
+// caller's visibility, including imports private to a sibling or template.
+index_local_calls* = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources) Res<void, CompileError> {
+    !has_callable_catalog(sources.interface.ast) ? Res.Ok(void)
+    local = sources.local;
+    index_calls(storage, local, local.ast.first(0), local.ast.len(), CallSource.Local())
+}
+
+index_calls = (self: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, start: usize, end: usize,
+               source: CallSource) Res<void, CompileError> {
+    key ::= start;
+    while(key < end, {
+        file.ast.is_call(key) && !record_call(self, file, key, source) ?
+            Res.Err(call_index_error(file.ast, key, source))
+        file.ast.is_array_literal(key) &&
+            !(self.add_call(member_call_key(CollectionMethod.empty, source), key) &&
+              self.add_call(member_call_key(CollectionMethod.append, source), key)) ?
+            Res.Err(call_index_error(file.ast, key, source))
+        key = key + 1;
+    });
+    Res.Ok(void)
+}
+
+// [] may call both collection methods. The expected type selects their
+// receiver later, once all function signatures have been collected.
+member_call_key = (name: Slice<u8>, source: CallSource) usize {
+    call_key(name, Span(begin: 0, end: name.len()), true, source)
+}
+
+collection_method = (text: Slice<u8>, name: Span) bool {
+    name.matches(text, CollectionMethod.empty) || name.matches(text, CollectionMethod.append)
+}
+
+call_index_error = (ast: Ptr<ModuleAst>, key: usize, source: CallSource) CompileError {
+    source ?
+        | .Local => error_at(DiagnosticCode.AllocationFailed(), empty_span())
+        | .Catalog => header_error_at(DiagnosticCode.AllocationFailed(), ast.span(key))
+}
+
+record_call = (self: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, key: usize, source: CallSource) bool {
+    ast = file.ast;
+    call = read_call(ast, key);
+    (call.name == ast.len()) ? true
+    hash = call_key(file.text, ast.span(call.name), call.member, source);
+    source ?
+        | .Local => self.add_call(hash, key)
+        | .Catalog => self.add_call(hash, call.name)
+}
+
+TemplateCall = | Function | Receiver | PublicMethod | PrivateMethod
+template_method = (kind: TemplateCall) bool { kind ? | .Function => false | _ => true }
+
+called_from_template = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, name: Span,
+                        kind: TemplateCall) bool {
+    count = storage.call_count();
+    (count == 0) ? false
+    file = sources.interface;
+    member = template_method(kind);
+    key = call_key(file.text, name, member, CallSource.Catalog());
+    index ::= storage.first_call(key);
+    while(index < count, {
+        site = storage.call_at(index);
+        member && file.ast.is_array_literal(site) && collection_method(file.text, name) ? true
+        template_call_matches(sources, name, file.ast.span(site), kind) ? true
+        index = storage.next_call(index);
+    });
+    false
+}
+
+template_call_matches = (sources: ModuleSources, name: Span, use: Span, kind: TemplateCall) bool {
+    !name.same_name(sources.interface.text, use) ? false
+    kind ?
+        | .Function => catalog_type_visible(sources, name, use)
+        | .Receiver => catalog_type_visible(sources, name, use)
+        | .PublicMethod => true
+        | .PrivateMethod => catalog_module_of(sources, name) == catalog_module_of(sources, use)
+}
+
+local_calls = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, name: Span, member: bool) bool {
+    key = call_key(sources.interface.text, name, member, CallSource.Local());
+    start = storage.first_call(key);
+    find_local_call(storage, sources, name, member, start) < storage.call_count()
+}
+
+find_local_call = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, name: Span, member: bool, start: usize) usize {
+    index ::= start;
+    count = storage.call_count();
+    while(index < count, {
+        local_call_matches(sources, name, storage.call_at(index), member) ? index
+        index = storage.next_call(index);
+    });
+    count
+}
+
+local_call_matches = (sources: ModuleSources, name: Span, key: usize, member: bool) bool {
+    file = sources.local;
+    file.ast.is_array_literal(key) ? member && collection_method(sources.interface.text, name)
+    call = read_call(file.ast, key);
+    member == call.member && call.name != file.ast.len() &&
+        file.ast.span(call.name).same_name_in(file.text, sources.interface.text, name)
+}
+
+requested_catalog_template = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                              member: bool, family: usize) bool {
+    name = item.name;
+    (local_calls(storage, unit.sources, name, false) && catalog_record_selected(unit.sources, item.node, name)) ||
+        called_from_template(storage, unit.sources, name, TemplateCall.Function()) ? true
+    !member ? false
+    ast = unit.file().ast;
+    exported = ast.exported(ast.name(item.node));
+    record = ast.member_name(family);
+    kind = exported ? | true => TemplateCall.PublicMethod() | false => TemplateCall.PrivateMethod();
+    called_from_template(storage, unit.sources, name, kind) ? true
+    !exported || !local_calls(storage, unit.sources, name, true) ? false
+    // A factory can return an instance without the caller naming its type.
+    catalog_record_selected(unit.sources, family, record) ||
+        (ast.type_parameters(ast.name(family)) != ast.len() &&
+            catalog_module_of(unit.sources, record) == catalog_module_of(unit.sources, name))
+}
+
+CatalogCallable = { node: usize, function: usize, name: Span, hash: usize, generic: usize }
+
+// Source siblings already have signatures. Their bodies request visible
+// header declarations through the same call index as instantiated templates.
+index_callables = (candidates: MutPtr<Records<CatalogCallable>>, file: Ptr<ImplSource>) bool {
+    ast = file.ast;
+    node ::= ast.first(0);
+    sibling ::= false;
+    while(node < ast.len(), {
+        sibling = ast.is_interface_boundary(node) ? | true => ast.is_source_boundary(node) | false => sibling;
+        function = ast.value(node);
+        definition = ast.is_function(function);
+        !sibling && (definition || ast.is_signature(function)) && !add_callable(candidates, file, node, function, definition) ? false
+        node = ast.after(node);
+    });
+    true
+}
+
+index_sibling_calls = (table: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, body: usize) bool {
+    index_calls(table, file, body, file.ast.after(body), CallSource.Catalog()) ? | .Err(_) => false | .Ok(_) => true
+}
+
+add_callable = (candidates: MutPtr<Records<CatalogCallable>>, file: Ptr<ImplSource>,
+                node: usize, function: usize, generic: bool) bool {
+    name = file.ast.member_name(node);
+    candidates.push_mut(CatalogCallable(node: node, function: function, name: name,
+        hash: name.symbol_hash(file.text), generic: generic.as_usize()))
+}
+
+// Hash matches only select candidates. Specialization still checks the
+// spelling, import visibility and receiver of the actual call.
+next_requested = (candidates: Ptr<Records<CatalogCallable>>, table: MutPtr<SignatureBuilder>,
+                  first: usize, start: usize) usize {
+    index ::= start;
+    while(index < candidates.len(), {
+        item = candidates.at(index);
+        recent_call(table, call_hash(item.hash, false, CallSource.Catalog()), first) ? index
+        item.generic != 0 && (recent_call(table, call_hash(item.hash, true, CallSource.Catalog()), first) ||
+            (first == 0 && (recent_call(table, call_hash(item.hash, false, CallSource.Local()), first) ||
+                recent_call(table, call_hash(item.hash, true, CallSource.Local()), first)))) ? index
+        index = index + 1;
+    });
+    candidates.len()
+}
+
+recent_call = (table: MutPtr<SignatureBuilder>, key: usize, first: usize) bool {
+    index ::= table.first_call(key);
+    while(index < first, { index = table.next_call(index); });
+    index < table.call_count()
+}
+
+next_implementation = (ast: Ptr<ModuleAst>, start: usize) usize {
+    node ::= start;
+    while(node < ast.len(), {
+        ast.is_impl(node) ? node
+        node = ast.after(node);
+    });
+    ast.len()
+}
+
+collect_catalog_callable = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>,
+                            item: CatalogCallable) Res<void, CompileError> {
+    ast = unit.file().ast;
+    (item.generic == 0) ? {
+        !called_from_template(storage, unit.sources, item.name, TemplateCall.Function()) ? Res.Ok(void)
+        catalog_entry_registered(storage, unit.file().text, item.name, no_type(), no_type()) ? Res.Ok(void)
+        append_imported_callable(storage, unit, item.node, DeclarationOrigin.InterfaceSupport(), no_type())
+    }
+    read_specialization_parameter(ast, item.function) ? .Some(parameter) =>
+        collect_instances(storage, unit, item, parameter)
+    Res.Ok(void)
+}
+
+collect_instances = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: CatalogCallable,
+                     parameter: SpecializationParameter) Res<void, CompileError> {
+    file = unit.file();
+    before = storage.len();
+    specialize_catalog_function(storage, unit, item, parameter).try();
+    // Each concrete instance has the same source call sites.
+    (storage.len() == before) ? Res.Ok(void)
+    body = file.ast.body(item.function);
+    index_calls(storage, file, body, file.ast.after(body), CallSource.Catalog())
+}
+
+// The receiver determines method visibility. A later parameter can supply
+// the type argument, e.g. read(socket, out: MutPtr<DynVec<A>>, limit).
+specialize_catalog_function = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                               parameter: SpecializationParameter) Res<void, CompileError> {
+    ast = unit.file().ast;
+    first = ast.first(ast.parameters(item.function));
+    target = parameter_target(unit, first);
+    receiver = read_named_type_application(ast, target);
+    template_family(unit, receiver, parameter.name) ? .Some(family) =>
+        specialize_catalog_record(storage, unit, item, parameter, family.index, family.index)
+    result = read_named_type_application(ast, ast.result(item.function));
+    template_family(unit, result, parameter.name) ? .Some(family) =>
+        specialize_catalog_record(storage, unit, item, parameter, ast.len(), family.index)
+    next ::= ast.next(first);
+    while(next < ast.len(), {
+        applied = read_named_type_application(ast, parameter_target(unit, next));
+        template_family(unit, applied, parameter.name) ? .Some(family) =>
+            specialize_catalog_record(storage, unit, item, parameter, concrete_receiver(unit, item, target), family.index)
+        next = ast.next(next);
+    });
+    requested_receiver(storage, unit, item, parameter) ? specialize_receivers(storage, unit, item, parameter)
+    specialize_explicit_calls(storage, unit, item, parameter)
+}
+
+requested_receiver = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                      parameter: SpecializationParameter) bool {
+    !bounded_receiver(unit, item.function, parameter) ? false
+    (local_calls(storage, unit.sources, item.name, true) && catalog_record_selected(unit.sources, item.node, item.name)) ||
+        called_from_template(storage, unit.sources, item.name, TemplateCall.Receiver())
+}
+
+// A call x.f() can infer T in f<T: Trait>(x: T). Signature collection
+// precedes expression checking, so register candidates for visible impls.
+// Only the selected instance enters the backend's dependency queue.
+specialize_receivers = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                        parameter: SpecializationParameter) Res<void, CompileError> {
+    file = unit.file();
+    bound = unit.imported_trait(parameter.trait);
+    (bound == file.ast.len()) ? Res.Err(unit.issue(DiagnosticCode.UnknownImplTrait(), parameter.trait))
+    trait = TraitDeclaration.ImportedTrait(AstId(index: bound));
+    specialize_explicit_calls(storage, unit, item, parameter).try();
+    index :: usize = 0;
+    while(index < storage.nominal_count(), {
+        row = storage.nominal_slot(index).signature_index;
+        row == storage.len() ? Res.Ok(void)
+        record = storage.at(row);
+        // Invalid implementations are excluded from inference. The selected
+        // instance still goes through check_template_bound before body checking.
+        available = implements_trait(unit.sources, record, trait) ? | .Ok(matched) => matched.found | .Err(_) => false;
+        result = available ?
+            | true => instantiate_template(storage, unit, item, empty_span(), parameter, record.result_type, no_type(), empty_span())
+            | false => Res.Ok(void);
+        result.try();
+        index = index + 1;
+    });
+    scalar :: usize = TypeCode.byte;
+    while(scalar < TypeCode.slice, {
+        ty = TypeId(index: scalar);
+        result = scalar_catalog_impl(unit.sources, ty, bound) != file.ast.len() ?
+            | true => instantiate_template(storage, unit, item, empty_span(), parameter, ty, no_type(), empty_span())
+            | false => Res.Ok(void);
+        result.try();
+        scalar = scalar + 1;
+    });
+    Res.Ok(void)
+}
+
+concrete_receiver = (unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>, target: usize) usize {
+    ast = unit.file().ast;
+    !ast.is_identifier(target) ? ast.len()
+    row = unit.imported_nominal(ast.span(target));
+    row == ast.len() || catalog_module_of(unit.sources, ast.member_name(row)) != catalog_module_of(unit.sources, item.name) ? ast.len()
+    row
+}
+
+template_family = (unit: Ptr<RecordUnit>, applied: Res<NamedTypeApplication>, parameter: Span) Res<AstId> {
+    applied ? .Some(application) => matching_template_family(unit, application, parameter)
+    Res.None()
+}
+
+matching_template_family = (unit: Ptr<RecordUnit>, application: NamedTypeApplication, parameter: Span) Res<AstId> {
+    file = unit.file();
+    !application.argument.same_name(file.text, parameter) ? Res.None()
+    file.ast.node_at(unit.imported_nominal(application.name))
+}
+
+// A factory may return Box<A> directly or as a fallible Res<Box<A>>.
+factory_result = (unit: Ptr<RecordUnit>, function: usize) Res<NamedTypeApplication> {
+    file = unit.file();
+    ast = file.ast;
+    result = ast.result(function);
+    args = ast.arguments(result);
+    ast.count(args) == 1 && ast.span(ast.name(result)).matches(file.text, TypeSpelling.result) ?
+        read_named_type_application(ast, ast.first(args))
+    read_named_type_application(ast, result)
+}
+
+// @meta(f).emit(output, allocator) implies a call to the selected standard
+// template. Its request record must exist before layout is frozen.
+collect_runtime_requests* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>) Res<void, CompileError> {
+    key = member_call_key(MetaName.emit, CallSource.Local());
+    local = unit.sources.local.ast;
+    index ::= storage.first_call(key);
+    while(index < storage.call_count(), {
+        call = storage.call_at(index);
+        local.span(read_call(local, call).name).matches(unit.sources.local.text, MetaName.emit) ?
+            install_runtime_requests(storage, unit)
+        index = storage.next_call(index);
+    });
+    Res.Ok(void)
+}
+
+install_runtime_requests = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>) Res<void, CompileError> {
+    file = unit.file();
+    ast = file.ast;
+    node = runtime_entry(unit.sources);
+    node == ast.len() ? Res.Ok(void)
+    function = ast.value(node);
+    first = ast.first(ast.parameters(function));
+    family = read_named_type_application(ast, parameter_target(unit, first)) ?
+        | .Some(application) => application.name | .None => empty_span();
+    bound = read_specialization_parameter(ast, function) ?
+        | .Some(parameter) => parameter.trait | .None => empty_span();
+    family.end == 0 || bound.end == 0 ? Res.Ok(void)
+    name = ast.member_name(node);
+    !storage.add_call(call_key(file.text, name, true, CallSource.Catalog()), ast.name(ast.name(node))) ?
+        Res.Err(unit.issue(DiagnosticCode.AllocationFailed(), name))
+    // Factory results can be allocators whose type the caller never names.
+    index :: usize = 0;
+    end = storage.nominal_count();
+    while(index < end, {
+        row = storage.nominal_slot(index).signature_index;
+        row == storage.len() ? Res.Ok(void)
+        candidate = storage.at(row);
+        supported = catalog_bound_error(unit, candidate, bound) ? | .None => true | .Some(_) => false;
+        result = supported ?
+            | true => append_catalog_dependency(storage, unit, family, candidate.result_type)
+            | false => Res.Ok(void);
+        result.try();
+        index = index + 1;
+    });
+    Res.Ok(void)
+}
+
+// A constructor such as make<A>() can be the only mention of Box<A>.
+// Install its concrete layout before freezing the type table.
+collect_factory_result* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize) Res<void, CompileError> {
+    ast = unit.file().ast;
+    function = ast.value(node);
+    !ast.is_function(function) ? Res.Ok(void)
+    parameter = read_specialization_parameter(ast, function) ? | .Some(value) => value.name | .None => empty_span();
+    parameter.end == 0 ? Res.Ok(void)
+    result = factory_result(unit, function);
+    template_family(unit, result, parameter) ? .Some(family) =>
+        collect_factory_calls(storage, unit, ast.member_name(node), ast.member_name(family.index))
+    Res.Ok(void)
+}
+
+collect_factory_calls = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, name: Span,
+                         family: Span) Res<void, CompileError> {
+    key = call_key(unit.file().text, name, false, CallSource.Local());
+    first = storage.first_call(key);
+    index ::= find_local_call(storage, unit.sources, name, false, first);
+    while(index < storage.call_count(), {
+        call = storage.call_at(index);
+        argument = explicit_argument(storage, unit, call);
+        result = argument.index != 0 ?
+            | true => append_catalog_dependency(storage, unit, family, argument)
+            | false => Res.Ok(void);
+        result.try();
+        next = storage.next_call(index);
+        index = find_local_call(storage, unit.sources, name, false, next);
+    });
+    Res.Ok(void)
+}
+
+// A bounded free function with a concrete result has no record family.
+// Its explicit type argument identifies each required specialization.
+specialize_explicit_calls = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                             parameter: SpecializationParameter) Res<void, CompileError> {
+    name = item.name;
+    (parameter.trait.end == 0) ? Res.Ok(void)
+    first = storage.first_call(call_hash(item.hash, false, CallSource.Local()));
+    index ::= catalog_record_selected(unit.sources, item.node, name) ?
+        | true => find_local_call(storage, unit.sources, name, false, first)
+        | false => storage.call_count();
+    while(index < storage.call_count(), {
+        call = storage.call_at(index);
+        explicit_request(storage, unit, item, parameter, call).try();
+        next = storage.next_call(index);
+        index = find_local_call(storage, unit.sources, name, false, next);
+    });
+    index = storage.first_call(call_hash(item.hash, false, CallSource.Catalog()));
+    while(index < storage.call_count(), {
+        site = storage.call_at(index);
+        forward_explicit_call(storage, unit, item, parameter, site).try();
+        index = storage.next_call(index);
+    });
+    Res.Ok(void)
+}
+
+// In outer<T> calling inner<T>, the argument belongs to the caller.
+// Only forward instances of that exact body, using its own import scope.
+forward_explicit_call = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                         parameter: SpecializationParameter, site: usize) Res<void, CompileError> {
+    file = unit.file();
+    ast = file.ast;
+    !template_call_matches(unit.sources, item.name, ast.span(site), TemplateCall.Function()) ? Res.Ok(void)
+    types = ast.type_arguments(ast.parent(site));
+    arg = ast.first(types);
+    (ast.count(types) != 1 || !ast.is_identifier(arg)) ? Res.Ok(void)
+    function ::= ast.parent(site);
+    while(function != 0 && !ast.is_function(function), { function = ast.parent(function); });
+    function == 0 ? Res.Ok(void)
+    body = ast.body(function);
+    !ast.span(arg).same_name(file.text, ast.binder(body)) ? Res.Ok(void)
+    caller = ast.member_name(ast.parent(function));
+    index ::= storage.first_named(file.text, caller);
+    while(index < storage.len(), {
+        entry = storage.at(index);
+        result = entry.is_interface_template() && entry.body == body ?
+            | true => instantiate_template(storage, unit, item, empty_span(), parameter, entry.argument_type, no_type(), empty_span())
+            | false => Res.Ok(void);
+        result.try();
+        index = storage.next_named(index);
+    });
+    Res.Ok(void)
+}
+
+explicit_argument = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, call: usize) TypeId {
+    source = unit.sources.local;
+    ast = source.ast;
+    types = ast.type_arguments(call);
+    argument_key = ast.first(types);
+    (ast.count(types) != 1 || !ast.is_identifier(argument_key)) ? no_type()
+    spelling = ast.span(argument_key);
+    scalar = read_scalar_type(source.text, spelling);
+    scalar.index != 0 ? scalar
+    storage.find_record_in(unit.sources, source.text, spelling)
+}
+
+explicit_request = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                    parameter: SpecializationParameter, call: usize) Res<void, CompileError> {
+    argument = explicit_argument(storage, unit, call);
+    (argument.index == 0) ? Res.Ok(void)
+    types = unit.sources.local.ast.type_arguments(call);
+    instantiate_template(storage, unit, item, empty_span(), parameter, argument, no_type(),
+        unit.sources.local.ast.span(unit.sources.local.ast.first(types)))
+}
+
+specialize_catalog_record = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                             parameter: SpecializationParameter, receiver: usize, family: usize) Res<void, CompileError> {
+    file = unit.file();
+    member = receiver != file.ast.len();
+    !requested_catalog_template(storage, unit, item, member, receiver) &&
+        (member || !requested_receiver(storage, unit, item, parameter)) ? Res.Ok(void)
+    concrete = (member && receiver != family) ?
+        | true => catalog_record_type(storage, unit.sources, file.ast.member_name(receiver))
+        | false => no_type();
+    name = file.ast.member_name(family);
+    // The name index preserves declaration order. Match the declaration span
+    // as well, since two modules can export a family with the same name.
+    index ::= storage.first_named(file.text, name);
+    while(index < storage.len(), {
+        record = storage.at(index);
+        owner = receiver == family ? | true => record.result_type | false => concrete;
+        match = interface_record_origin(record.origin) && record.name.begin == name.begin && record.argument_type.index != 0;
+        result = match ?
+            | true => instantiate_template(storage, unit, item, name, parameter, record.argument_type, owner, empty_span())
+            | false => Res.Ok(void);
+        result.try();
+        index = storage.next_named(index);
+    });
+    Res.Ok(void)
+}
+
+instantiate_template = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, item: Ptr<CatalogCallable>,
+                        family: Span, parameter: SpecializationParameter, argument: TypeId, owner: TypeId,
+                        scalar_name: Span) Res<void, CompileError> {
+    catalog_entry_registered(storage, unit.file().text, item.name, argument, owner) ? Res.Ok(void)
+    (argument.index != 0 && argument.index < TypeCode.slice) ?
+        append_scalar_template(storage, unit, item.node, family, parameter, argument, owner, scalar_name)
+    storage.find_nominal_type(argument) ? .Some(record) =>
+        append_template_binding(storage, unit, item.node, family, parameter, record.name,
+            record_argument_source(record), owner)
+    (family.end == 0) ? Res.Ok(void)
+    Res.Err(unit.issue(DiagnosticCode.MissingSpecialization(), item.name))
+}
+
+append_scalar_template = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize,
+                          family: Span, parameter: SpecializationParameter, scalar: TypeId,
+                          owner: TypeId, requested: Span) Res<void, CompileError> {
+    source = unit.sources.interface;
+    declared = unit.imported_trait(parameter.trait);
+    (declared == source.ast.len()) ? Res.Err(unit.issue(DiagnosticCode.UnknownImplTrait(), parameter.trait))
+    impl = scalar_catalog_impl(unit.sources, scalar, declared);
+    (impl == source.ast.len()) ? Res.Err(unit.issue(DiagnosticCode.UnsatisfiedTraitBound(), parameter.trait))
+    name = requested.end != 0 ? | true => requested | false => source.ast.span(source.ast.target(impl));
+    origin = requested.end != 0 ? | true => ArgumentSource.Local() | false => ArgumentSource.Interface();
+    append_template_binding(storage, unit, node, family, parameter, name, origin, owner)
+}
+
+append_template_binding = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize,
+                           family: Span, parameter: SpecializationParameter,
+                           argument_name: Span, argument_source: ArgumentSource, owner: TypeId) Res<void, CompileError> {
+    previous = storage.specialization();
+    binding = Specialization(record: family, parameter: parameter.name, trait: parameter.trait,
+        argument: argument_name, imported: true, argument_source: argument_source);
+    storage.set_specialization(binding);
+    append_imported_callable(storage, unit, node, DeclarationOrigin.InterfaceTemplate(), owner).try();
+    storage.set_specialization(previous);
+    Res.Ok(void)
+}
+
+record_argument_source = (argument: CheckedSignature) ArgumentSource {
+    interface_record_origin(argument.origin) ? ArgumentSource.Interface()
+    argument.origin ?
+        | .Implementation => ArgumentSource.Local()
+        | _ => ArgumentSource.Header()
+}
+
+collect_imported_impl = (storage: MutPtr<SignatureBuilder>, imported: Ptr<RecordUnit>, node: usize) Res<void, CompileError> {
+    ast = imported.file().ast;
+    target = ast.span(ast.target(node));
+    scalar = read_scalar_type(imported.file().text, target);
+    owner = scalar.index != 0 ? | true => scalar | false => catalog_record_type(storage, imported.sources, target);
+    (owner.index == 0) ? Res.Ok(void)
+    // A local method call may select only a directly imported receiver.
+    // A template can also call methods on the catalog's hidden dependencies.
+    trait = ast.span(ast.trait(node));
+    selected = find_catalog_declaration(imported.sources, imported.file().text, trait, 0,
+        CatalogLookup.SelectedTrait()) != ast.len();
+    record_direct = storage.find_nominal_type(owner) ? | .Some(record) => direct_receiver(record.origin) | .None => false;
+    direct = scalar.index != 0 ? | true => selected | false => record_direct;
+    member ::= ast.first(ast.body(node));
+    while(member < ast.len(), {
+        append_impl_import(storage, imported, member, owner, direct).try();
+        member = ast.next(member);
+    });
+    Res.Ok(void)
+}
+
+direct_receiver = (origin: DeclarationOrigin) bool { origin ? | .InterfaceRecord => true | _ => false }
+
+append_impl_import = (storage: MutPtr<SignatureBuilder>, imported: Ptr<RecordUnit>, node: usize,
+                      owner: TypeId, direct: bool) Res<void, CompileError> {
+    ast = imported.file().ast;
+    !ast.is_impl_signature(node) ? Res.Ok(void)
+    name = ast.member_name(node);
+    !(called_from_template(storage, imported.sources, name, TemplateCall.PublicMethod()) ||
+        (direct && local_calls(storage, imported.sources, name, true))) ? Res.Ok(void)
+    imported.origin ?
+        | .InterfaceDependency => collect_record_instances(storage, imported, imported, node, ast.after(node))
+        | _ => append_imported_callable(storage, imported, node, DeclarationOrigin.InterfaceMethod(), owner)
+}
+
+DeclarationPass = | Records | Constants | Templates | SiblingTypes | Siblings
+
+record_pass = (pass: DeclarationPass) bool { pass ? | .Records => true | _ => false }
+
+collect_records* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>) Res<void, CompileError> {
+    collect_declarations(storage, unit, DeclarationPass.Records())
+}
+
+collect_declarations = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, pass: DeclarationPass) Res<void, CompileError> {
+    ast = unit.file().ast;
+    // The first pass visits every declaration, even unselected header entries.
+    catalog = record_pass(pass) && interface_record_origin(unit.origin);
+    current ::= ast.first(0);
+    while(current < ast.len(), {
+        catalog && (ast.initializer(current) != ast.len() || ast.is_ffi(ast.value(current))) &&
+            !catalog_source_module(unit.sources, ast.member_name(current)) &&
+            !(ast.exported(ast.name(current)) && ast.is_record(ast.value(current)) && js_namespace(unit.file(), current)) ?
+            Res.Err(unit.issue(DiagnosticCode.UnsupportedHeaderSignature(), ast.span(current)))
+        collect_declaration(storage, unit, current, pass).try();
+        current = ast.next(current);
+    });
+    Res.Ok(void)
+}
+
+collect_declaration = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize, pass: DeclarationPass) Res<void, CompileError> {
+    pass ?
+        | .Records => collect_record(storage, unit, node)
+        | .SiblingTypes => collect_sibling_types(storage, unit, node)
+        | .Siblings => collect_sibling(storage, unit, node)
+        | .Constants => collect_constants(storage, unit, node)
+        | .Templates => collect_header_template(storage, unit, node)
+}
+
+collect_header_template = (storage: MutPtr<SignatureBuilder>, header: Ptr<RecordUnit>, node: usize) Res<void, CompileError> {
+    ast = header.file().ast;
+    js_namespace(header.file(), node) ? collect_js_namespace(storage, header, node)
+    function = ast.value(node);
+    generic = is_generic_header_record(header, node) && !selected_template_record(header, node, storage.specialization());
+    generic ? register_template(storage, header, node, ast.name(node))
+    !ast.is_function(function) ? Res.Ok(void)
+    !requests_constructor(storage, header, function) ? register_template(storage, header, node, function)
+    !matches_specialization_parameter(header, function, storage.specialization()) ?
+        Res.Err(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), ast.span(node)))
+    append_imported_callable(storage, header, node, DeclarationOrigin.HeaderTemplate(), no_type())
+}
+
+requests_constructor = (storage: MutPtr<SignatureBuilder>, header: Ptr<RecordUnit>, function: usize) bool {
+    binding = storage.specialization();
+    (binding.record.end == 0 || binding.imported) ? false
+    file = header.file();
+    ast = file.ast;
+    parameters = ast.parameters(function);
+    (ast.count(parameters) != 1) ? false
+    node = ast.first(parameters);
+    !ast.span(ast.type_key(node)).same_name(file.text, binding.parameter) ? false
+    read_named_type_application(ast, ast.result(function)) ? .Some(applied) =>
+        applied.name.same_name(file.text, binding.record) && applied.argument.same_name(file.text, binding.parameter)
+    false
+}
+
+register_template = (storage: MutPtr<SignatureBuilder>, header: Ptr<RecordUnit>, node: usize, owner: usize) Res<void, CompileError> {
+    file = header.file();
+    ast = file.ast;
+    text = file.text;
+    template_error(header, owner) ? .Some(error) => Res.Err(error)
+    name = ast.member_name(node);
+    storage.lookup_signature(header.sources, text, name, no_type()) ? .Some(_) =>
+        register_method_name(header, node, name)
+    entry = callable_signature(name, empty_parameters(), no_type(), DeclarationOrigin.HeaderGeneric(),
+        false, no_type(), no_type(), 0, no_native_binding());
+    storage.append_checked(text, entry, AstId(index: 0))
+}
+
+// The header records each spelling once. Instantiation keys methods by receiver.
+register_method_name = (header: Ptr<RecordUnit>, node: usize, name: Span) Res<void, CompileError> {
+    file = header.file();
+    ast = file.ast;
+    receiver = generic_receiver(header, node);
+    receiver == ast.len() ?
+        Res.Err(header_error_at(DiagnosticCode.DuplicateFunction(), name))
+    previous ::= ast.first(0);
+    while(previous < node, {
+        same = ast.is_declaration(previous) && name.same_name(file.text, ast.member_name(previous));
+        other = same ? | true => generic_receiver(header, previous) | false => ast.len();
+        same && (other == ast.len() || other == receiver) ?
+            Res.Err(header_error_at(DiagnosticCode.DuplicateFunction(), name))
+        previous = ast.next(previous);
+    });
+    Res.Ok(void)
+}
+
+generic_receiver = (unit: Ptr<RecordUnit>, node: usize) usize {
+    file = unit.file();
+    ast = file.ast;
+    fn = ast.value(node);
+    !ast.is_function(fn) ? ast.len()
+    binder = read_specialization_parameter(ast, fn) ? | .Some(parameter) => parameter.name | .None => empty_span();
+    target = parameter_target(unit, ast.first(ast.parameters(fn)));
+    applied = read_named_type_application(ast, target) ?
+        | .Some(type) => type
+        | .None => NamedTypeApplication(name: empty_span(), argument: empty_span());
+    binder.end == 0 || !binder.same_name(file.text, applied.argument) ? ast.len()
+    record = file.find_aggregate(applied.name);
+    !ast.is_record_declaration(record) || ast.type_parameters(ast.name(record)) == ast.len() ? ast.len()
+    record
+}
+
+template_error = (header: Ptr<RecordUnit>, owner: usize) Res<CompileError> {
+    ast = header.file().ast;
+    has_unbound_type_parameters(ast, owner) ? Res.None()
+    read_specialization_parameter(ast, owner) ? .Some(parameter) => bound_error(header, parameter.trait)
+    Res.Some(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), ast.span(owner)))
+}
+
+bound_error = (header: Ptr<RecordUnit>, trait: Span) Res<CompileError> {
+    file = header.file();
+    declaration = find_header_export(header.sources, file.text, trait, 0);
+    file.ast.is_trait_declaration(declaration) ? Res.None()
+    imported = find_catalog_declaration(header.sources, file.text, trait, 0, CatalogLookup.SelectedTrait());
+    imported != header.sources.interface.ast.len() ? Res.None()
+    Res.Some(header_error_at(DiagnosticCode.UnknownImplTrait(), trait))
+}
+
+has_unbound_type_parameters = (ast: Ptr<ModuleAst>, owner: usize) bool {
+    list = ast.type_parameters(owner);
+    parameter ::= ast.first(list);
+    (parameter == ast.len()) ? false
+    while(parameter < ast.len(), {
+        (ast.bound(parameter) != ast.len()) ? false
+        parameter = ast.next(parameter);
+    });
+    true
+}

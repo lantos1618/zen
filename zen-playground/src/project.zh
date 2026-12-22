@@ -1,0 +1,10 @@
+// Built for both the native server and the web editor.
+Project* = {
+    | main = "main.z"
+    | build = "build.z"
+    | index = "index.z"
+    | max_files: usize = 8
+    | max_stem: usize = 64
+}
+// A list of validated names concatenated in order. The .z suffix ends each name.
+available*: (names: Slice<u8>, name: Slice<u8>) bool

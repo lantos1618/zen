@@ -1,0 +1,113 @@
+{open, close} = @pkg.local.posix
+{Artifact} = @pkg.local.artifact
+{cli_phase, batch_take_object} = @pkg.local.batch_host
+{Mach, MachBytes, mach_bytes} = @pkg.local.macho_bytes
+{link_mac} = @pkg.local.macho_link
+{system_allocator} = @pkg.local.mem
+{native_stat} = @pkg.local.native_host
+{FileIdentity, same_file, open_output, close_output} = @pkg.local.output_file
+{descriptor, message} = @pkg.local.package_io
+{read_chunk} = @pkg.local.zen_host_file
+{load_byte, load_word, raw_alloc, raw_free, raw_string, raw_slice} = @pkg.local.zen_host_memory
+
+set_mode: (fd: i32, mode: u32) i32 = ffi(c.symbol("zen_host_posix.h", "fchmod"))
+
+Object = {
+    | chunk: usize = 16384
+    | prefix: usize = 4
+    | program_mode: u32 = 0x1ed
+    | pending = "zen-compiler: host objects not ready\n"
+    | unreadable = "cannot read object or output aliases input: "
+    | link_error = "could not link ARM64 Mach-O executable\n"
+    | buffer_error = "zen-compiler: could not buffer compiled object\n"
+}
+
+ObjectPack = { data:: MachBytes }
+
+// The packed stream and each nonempty object must fit the linker's u32 range.
+append_size = (pack: MutPtr<ObjectPack>, size: usize) bool {
+    size != 0 && !(Mach.word_limit - Object.prefix < pack.data.len()) &&
+        !(Mach.word_limit - Object.prefix - pack.data.len() < size) && pack.data.u32(size)
+}
+
+read_object = (pack: MutPtr<ObjectPack>, fd: i32, target: FileIdentity, chunk: usize) bool {
+    file = native_stat(fd, 0);
+    (!file.ok || !file.regular || same_file(target, FileIdentity(device: file.device, inode: file.inode,
+        known: true, memory: 0)) || !append_size(pack, file.size)) ? false
+    left ::= file.size;
+    while(left != 0, {
+        received = read_chunk(fd, chunk, Object.chunk);
+        (received < 2 || left < received - 1 || !pack.data.write(raw_slice(chunk, received - 1))) ? false
+        left = left - (received - 1);
+    });
+    // A changed length would invalidate the prefix, even on a concurrent append.
+    read_chunk(fd, chunk, 1) == 1
+}
+
+append_object = (pack: MutPtr<ObjectPack>, path: usize, target: FileIdentity, chunk: usize) bool {
+    fd = open(path, 0);
+    fd < 0 ? false
+    ok = read_object(pack, fd, target, chunk);
+    close(fd);
+    ok
+}
+
+// Only the success token from a concurrent host build authorizes opening
+// these paths. Until then they may still contain stale objects.
+collect_objects = (pack: MutPtr<ObjectPack>, target: FileIdentity, objects: usize, count: usize,
+                   wait: bool, chunk: usize) bool {
+    wait && (read_chunk(0, chunk, 1) != 2 || load_byte(chunk) != '1') ? message(Object.pending)
+    i :: usize = 0;
+    while(i < count, {
+        path = load_word(objects, i);
+        !append_object(pack, path, target, chunk) ? {
+            message(Object.unreadable);
+            message(raw_string(path));
+            message("\n")
+        }
+        i = i + 1;
+    });
+    true
+}
+
+stage_image = (output: MutPtr<OutputFile>, objects: Slice<u8>) bool {
+    cli_phase("objects");
+    fd = open_output(output);
+    fd < 0 ? false
+    ok = link_mac(descriptor(fd), objects) && set_mode(fd, Object.program_mode) == 0;
+    ok || message(Object.link_error);
+    cli_phase("link_signed");
+    close_output(output, fd) && ok
+}
+
+pack_module = (pack: MutPtr<ObjectPack>, batch: usize, index: usize) bool {
+    batch_take_object(batch, index) ? .Some(object) => {
+        bytes = object.into_bytes();
+        ok = append_size(pack, bytes.slice().len()) && pack.data.write(bytes.slice());
+        bytes.release();
+        ok
+    }
+    false
+}
+
+pack_modules = (pack: MutPtr<ObjectPack>, batch: usize, total: usize) bool {
+    i :: usize = 0;
+    while(i < total, {
+        !pack_module(pack, batch, i) ? message(Object.buffer_error)
+        i = i + 1;
+    });
+    true
+}
+
+stage_mac = (output: MutPtr<OutputFile>, objects: usize, count: usize, wait: bool,
+             batch: usize, total: usize) bool {
+    pack ::= ObjectPack(data: mach_bytes(system_allocator()));
+    chunk = raw_alloc(Object.chunk);
+    ready = chunk != 0 && collect_objects(pack, output.identity, objects, count, wait, chunk);
+    raw_free(chunk);
+    ok = ready && pack_modules(pack, batch, total);
+    bytes = pack.data.into_bytes();
+    staged = ok && stage_image(output, bytes.slice());
+    bytes.release();
+    staged
+}

@@ -1,0 +1,271 @@
+{strndup, getenv, fileno, tmpfile, fclose, fseek, feof, getdelim, posix_spawnp,
+ strerror, perror} = @pkg.local.posix
+{target} = @pkg.builtin
+{ascii_digit, ascii_letter} = @pkg.local.syntax
+{write_output} = @pkg.local.zen_host_file
+{raw_address, raw_string, raw_slice, raw_alloc, raw_free, load_byte, store_byte, load_word, store_word, process_environment} = @pkg.local.zen_host_memory
+
+stream_error: (file: usize) i32 = ffi(c.symbol("zen_host_posix.h", "ferror"))
+actions_init: (actions: usize) i32 = ffi(c.symbol("zen_host_posix.h", "posix_spawn_file_actions_init"))
+actions_destroy: (actions: usize) i32 = ffi(c.symbol("zen_host_posix.h", "posix_spawn_file_actions_destroy"))
+redirect: (actions: usize, fd: i32, to: i32) i32 = ffi(c.symbol("zen_host_posix.h", "posix_spawn_file_actions_adddup2"))
+spawn_exact: (pid: usize, program: usize, actions: usize, attr: usize, args: usize, env: usize) i32 =
+    ffi(c.symbol("zen_host_posix.h", "posix_spawn"))
+waitpid: (pid: i32, status: usize, options: i32) i32 = ffi(c.symbol("zen_host_posix.h", "waitpid"))
+last_error: () i32 = target.os ?
+    | .MacOS => ffi(.Load, c.symbol("errno.h", "__error"))
+    | .Linux => ffi(.Load, c.symbol("errno.h", "__errno_location"))
+    | _ => ffi(.Value, c.symbol("errno.h", "errno"))
+
+host_errno* = () i32 { last_error() }
+
+host_tool* = (key: usize, fallback: usize) usize {
+    value = getenv(key);
+    (value == 0 || load_byte(value) == 0) ? fallback
+    value
+}
+
+Spawn = {
+    | stderr: usize = 2
+    | action_bytes: usize = 128
+    | interrupted: i32 = 4
+    | failed: usize = 0xffffffffffffffff
+    | command_error = ": package command failed\n"
+    | tool_error = " failed\n"
+    | invalid_output = "invalid pkg-config output for "
+    | invalid_name = "invalid system library name: "
+}
+
+message = (prefix: Slice<u8>, text: usize) void {
+    write_output(Spawn.stderr, prefix);
+    write_output(Spawn.stderr, raw_string(text));
+    write_output(Spawn.stderr, "\n");
+}
+
+ProcessId = { value: i32 }
+process_id* = (address: usize) i32 { record_at<ProcessId>(raw_slice(address, 4), 0).value }
+
+ChildExit* = | Success | Failed | WaitError(i32)
+
+wait_for_child* = (pid: i32, status: usize) ChildExit {
+    result ::= waitpid(pid, status, 0);
+    while(result < 0 && last_error() == Spawn.interrupted, { result = waitpid(pid, status, 0); });
+    result < 0 ? ChildExit.WaitError(last_error())
+    // On Darwin and Linux the low 16 bits encode the signal and exit code.
+    result == pid && (load_word(status, 0) & 0xffff) == 0 ? ChildExit.Success()
+    ChildExit.Failed()
+}
+
+process_error* = (program: usize, code: i32) bool {
+    write_output(Spawn.stderr, raw_string(program));
+    message(": ", strerror(code));
+    false
+}
+
+// Keep argv and envp separate. Capture and build commands share the same
+// wait loop but only build programs can write the private graph descriptor.
+Command = {
+    args: usize, env: usize, input: i32, output: i32, builder: bool, failure: Slice<u8>,
+
+    start = (self: Command, pid: usize, actions: usize) i32 {
+        self.input < 0 ? self.launch(pid, actions)
+        to: i32 = self.builder ? | true => 3 | false => 0;
+        error = redirect(actions, self.input, to);
+        error != 0 ? error
+        self.launch(pid, actions)
+    },
+
+    launch = (self: Command, pid: usize, actions: usize) i32 {
+        error: i32 = self.output < 0 ? | true => 0 | false => redirect(actions, self.output, 1);
+        error != 0 ? error
+        name = load_word(self.args, 0);
+        self.builder ? spawn_exact(pid, name, actions, 0, self.args, self.env)
+        posix_spawnp(pid, name, actions, 0, self.args, self.env)
+    },
+
+    run = (self: Command) bool {
+        storage = raw_alloc(Spawn.action_bytes + 16);
+        storage == 0 ? false
+        ok = self.execute(storage, storage + Spawn.action_bytes);
+        raw_free(storage);
+        ok
+    },
+
+    execute = (self: Command, actions: usize, pid: usize) bool {
+        name = load_word(self.args, 0);
+        init = actions_init(actions);
+        init != 0 ? process_error(name, init)
+        error = self.start(pid, actions);
+        actions_destroy(actions);
+        error != 0 ? process_error(name, error)
+        wait_for_child(process_id(pid), pid + 8) ?
+            | .WaitError(code) => process_error(name, code)
+            | .Success => true
+            | .Failed => self.report_failure(name)
+    },
+
+    report_failure = (self: Command, name: usize) bool {
+        self.failure.len() == 0 ? false
+        write_output(Spawn.stderr, raw_string(name));
+        write_output(Spawn.stderr, self.failure);
+        false
+    },
+}
+
+spawnv* = (args: usize) bool {
+    Command(args: args, env: process_environment(), input: -1, output: -1, builder: false, failure: Spawn.command_error).run()
+}
+
+spawn_builder* = (path: usize, graph: usize) bool {
+    args = raw_alloc(16);
+    args == 0 ? false
+    store_word(args, 0, path);
+    ok = Command(args: args, env: process_environment(), input: fileno(graph), output: 2, builder: true, failure: Spawn.command_error).run();
+    raw_free(args);
+    ok
+}
+
+spawn_isolated* = (args: usize, env: usize, output: i32) bool {
+    Command(args: args, env: env, input: -1, output: output, builder: false, failure: "").run()
+}
+
+// A private temporary stream avoids both pipe backpressure and shared names.
+capture_tool* = (args: usize, input: usize) usize {
+    output = tmpfile();
+    output == 0 ? { perror(raw_address("tmpfile\0")); 0 }
+    fd: i32 = input == 0 ? | true => -1 | false => fileno(input);
+    command = Command(args: args, env: process_environment(), input: fd, output: fileno(output), builder: false, failure: Spawn.tool_error);
+    ok = command.run();
+    ok && fseek(output, 0, 0) == 0 ? output
+    fclose(output);
+    ok ? {
+        write_output(Spawn.stderr, raw_string(load_word(args, 0)));
+        write_output(Spawn.stderr, Spawn.tool_error);
+        0
+    }
+    0
+}
+
+free_args = (args: usize) void {
+    args == 0 ? {}
+    i :: usize = 0;
+    while(load_word(args, i) != 0, {
+        raw_free(load_word(args, i));
+        i = i + 1;
+    });
+    raw_free(args)
+}
+
+release_c_package* = (out: usize) void {
+    free_args(load_word(out, 0));
+    free_args(load_word(out, 1));
+    store_word(out, 0, 0);
+    store_word(out, 1, 0)
+}
+
+space = (c: u8) bool { c == ' ' || !(c < 9 || 13 < c) }
+
+valid_name = (name: Slice<u8>) bool {
+    (name.len() == 0 || name[0] == '-') ? false
+    i :: usize = 0;
+    while(i < name.len(), {
+        c = name[i];
+        !(ascii_letter(c) || ascii_digit(c) || c == '_' || c == '+' || c == '.' || c == '-') ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Decode quotes and escapes in place. No substitutions or shell operators.
+split_words = (args: usize, text: usize, size: usize) bool {
+    offset :: usize = 0;
+    count :: usize = 0;
+    while(offset < size, {
+        while(offset < size && space(load_byte(text + offset)), { offset = offset + 1; });
+        offset == size ? true
+        start = text + offset;
+        end ::= start;
+        quote :: u8 = 0;
+        while(offset < size && (quote != 0 || !space(load_byte(text + offset))), {
+            c = load_byte(text + offset);
+            offset = offset + 1;
+            close = quote != 0 && quote == c;
+            open = quote == 0 && (c == 39 || c == 34);
+            escape = c == 92 && quote != 39;
+            escape && offset == size ? false
+            quote = close ? | true => 0 | false => quote;
+            quote = open ? | true => c | false => quote;
+            end = (open || close) ? | true => end | false => write_flag(end, text + offset - 1 + escape.as_usize());
+            offset = offset + escape.as_usize();
+        });
+        quote != 0 ? false
+        arg = strndup(start, end - start);
+        arg == 0 ? false
+        store_word(args, count, arg);
+        count = count + 1;
+    });
+    true
+}
+
+write_flag = (to: usize, from: usize) usize {
+    store_byte(to, load_byte(from));
+    to + 1
+}
+
+split_flags = (file: usize, fields: usize) usize {
+    length = getdelim(fields, fields + 8, 0, file);
+    (feof(file) == 0 || stream_error(file) != 0) ? 0
+    size: usize = length == Spawn.failed ? | true => 0 | false => length;
+    0x1ffffffffffffffe < size ? 0
+    args = raw_alloc((size + 1) * 8);
+    args == 0 ? 0
+    split_words(args, load_word(fields, 0), size) ? args
+    free_args(args);
+    0
+}
+
+package_flags = (args: usize, option: Slice<u8>) usize {
+    store_word(args, 1, raw_address(option));
+    output = capture_tool(args, 0);
+    output == 0 ? 0
+    fields = raw_alloc(16);
+    flags: usize = fields == 0 ? | true => 0 | false => split_flags(output, fields);
+    fclose(output);
+    release_fields(fields);
+    flags != 0 ? flags
+    message(Spawn.invalid_output, load_word(args, 2));
+    0
+}
+
+release_fields = (fields: usize) void {
+    fields == 0 ? {}
+    raw_free(load_word(fields, 0));
+    raw_free(fields)
+}
+
+discover_c_packages* = (out: usize, names: usize) bool {
+    store_word(out, 0, 0);
+    store_word(out, 1, 0);
+    load_word(names, 0) == 0 ? true
+    count :: usize = 0;
+    while(load_word(names, count) != 0, {
+        name = load_word(names, count);
+        !valid_name(raw_string(name)) ? { message(Spawn.invalid_name, name); false }
+        count = count + 1;
+    });
+    args = raw_alloc((count + 3) * 8);
+    args == 0 ? false
+    store_word(args, 0, host_tool(raw_address("PKG_CONFIG\0"), raw_address("pkg-config\0")));
+    index :: usize = 0;
+    while(index < count, {
+        store_word(args, index + 2, load_word(names, index));
+        index = index + 1;
+    });
+    flags = package_flags(args, "--cflags\0");
+    libs: usize = flags == 0 ? | true => 0 | false => package_flags(args, "--libs\0");
+    raw_free(args);
+    libs == 0 ? { free_args(flags); false }
+    store_word(out, 0, flags);
+    store_word(out, 1, libs);
+    true
+}

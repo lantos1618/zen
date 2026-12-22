@@ -1,0 +1,138 @@
+{SystemAllocator, DynVec, dyn_vec, system_allocator} = @pkg.local.mem
+{BuildOptions, Optimization, TargetOs} = @pkg.local.build
+{RetainedProgram} = @pkg.local.retained
+{RetainedTable, read_table, function_count, emit_table} = @pkg.local.retained_table
+{IrReader, ir_reader} = @pkg.local.ir_wire
+{read_names} = @pkg.local.ir_spellings
+{ModuleSources, ModuleNames, RetainedBodies, FunctionId} = @pkg.local.signature_table
+{EmitScope, EmitProduct} = @pkg.local.backend
+{CompileOutput} = @pkg.local.outputs
+{artifact_output} = @pkg.local.registry
+{Index, new_index, view_index} = @pkg.local.index
+{ImplSource} = @pkg.local.impls
+{ModuleAst} = @pkg.local.ast_module
+{Span} = @pkg.local.syntax
+{Artifact} = @pkg.local.artifact
+
+// Only the native emitter library links this entry point. Every call owns its
+// decoding scratch. Backend views expire before the buffers are released.
+optimization = (level: u8) Optimization {
+    level == RetainedProgram.off ? Optimization.Off()
+    level == RetainedProgram.standard ? Optimization.Standard()
+    Optimization.Native()
+}
+
+target = (code: u8) TargetOs {
+    code == RetainedProgram.posix ? TargetOs.Posix()
+    code == RetainedProgram.macos ? TargetOs.MacOS()
+    code == RetainedProgram.linux ? TargetOs.Linux()
+    code == RetainedProgram.web ? TargetOs.Web()
+    TargetOs.Windows()
+}
+
+read_modules = (reader: MutPtr<IrReader>, modules: MutPtr<Index>) bool {
+    n = reader.count();
+    i :: usize = 0;
+    while(i < n, {
+        key = reader.word();
+        id = reader.word();
+        !reader.ok() || !modules.add(key, id) ? false
+        i = i + 1;
+    });
+    reader.ok()
+}
+
+read_offsets = (reader: MutPtr<IrReader>, offsets: MutPtr<Index>, count: usize, root: usize) bool {
+    index ::= reader.word();
+    index != root || !(root < count) ? false
+    seen :: usize = 0;
+    while(index < count, {
+        offset = reader.word();
+        (!reader.ok() || !(seen < count) || !offsets.add(index, offset)) ? false
+        seen = seen + 1;
+        index = reader.word();
+    });
+    index == count && reader.ok() && offsets.sort()
+}
+
+Image = {
+    local:: DynVec<SystemAllocator>, header:: DynVec<SystemAllocator>, imports:: DynVec<SystemAllocator>,
+    modules:: Index, offsets:: Index,
+
+    read = (self: MutPtr<Image>, reader: MutPtr<IrReader>, count: usize, root: usize) bool {
+        read_modules(reader, self.modules) && read_offsets(reader, self.offsets, count, root) &&
+            read_names(reader, self.local) && read_names(reader, self.header) && read_names(reader, self.imports) &&
+            reader.remaining() != 0
+    },
+
+    emit = (self: Image, state: RetainedTable, data: Slice<u8>, base: usize,
+            output: CompileOutput, scope: EmitScope) Res<DynVec<SystemAllocator>> {
+        local = self.local;
+        header = self.header;
+        imports = self.imports;
+        modules = self.modules.into_bytes();
+        offsets = self.offsets.into_bytes();
+        result = dispatch(state, output, scope, data, base, offsets.slice(), modules.slice(),
+            local.slice(), header.slice(), imports.slice());
+        offsets.release();
+        modules.release();
+        local.release();
+        header.release();
+        imports.release();
+        result
+    },
+
+    release = (self: Image) void {
+        self.local.release();
+        self.header.release();
+        self.imports.release();
+        self.modules.release();
+        self.offsets.release()
+    },
+}
+
+dispatch = (state: RetainedTable, output: CompileOutput, scope: EmitScope, data: Slice<u8>, base: usize,
+            offsets: Slice<u8>, modules: Slice<u8>, local: Slice<u8>, header: Slice<u8>, imports: Slice<u8>) Res<DynVec<SystemAllocator>> {
+    empty = view_index("");
+    names = ModuleNames(local: empty, header: empty, interface: empty);
+    bodies = RetainedBodies(data: data, base: base, offsets: view_index(offsets));
+    ast = ModuleAst(entries: "", base: 0, length: 0, bodies: "");
+    sources = ModuleSources(path: "", local: ImplSource(text: local, ast: ast),
+        header: ImplSource(text: header, ast: ast), interface: ImplSource(text: imports, ast: ast),
+        import_ranges: "", modules: view_index(modules), exports: empty, names: names, retained: bodies);
+    emit_table(state, sources, output, scope) ?
+        | .Ok(result) => Res.Some(result.into_bytes())
+        | .Err(_) => Res.None()
+}
+
+load = (reader: MutPtr<IrReader>, mem: SystemAllocator, state: RetainedTable,
+        output: CompileOutput, scope: EmitScope) Res<DynVec<SystemAllocator>> {
+    image ::= Image(local: dyn_vec<SystemAllocator>(mem), header: dyn_vec<SystemAllocator>(mem),
+        imports: dyn_vec<SystemAllocator>(mem), modules: new_index(mem), offsets: new_index(mem));
+    count = function_count(state);
+    image.read(reader, count, scope.root.index) ? image.emit(state, reader.data, reader.position(), output, scope)
+    image.release();
+    state.release();
+    Res.None()
+}
+
+render_retained* = (program: Slice<u8>) Res<DynVec<SystemAllocator>> {
+    version = RetainedProgram.version;
+    prefix = Span(begin: 0, end: version.len());
+    (program.len() < version.len() || !prefix.matches(program, version)) ? Res.None()
+    reader ::= ir_reader(program, version.len());
+    width = reader.count();
+    name = reader.take(width);
+    level = reader.byte();
+    os = reader.byte();
+    debug = reader.byte();
+    root = reader.word();
+    (!reader.ok() || RetainedProgram.native < level || RetainedProgram.windows < os || 1 < debug) ? Res.None()
+    choice = artifact_output(program, name);
+    !choice.known ? Res.None()
+    options = BuildOptions(optimization: optimization(level), target_os: target(os), debug: debug == 1);
+    scope = EmitScope(request: name, root: FunctionId(index: root), build: options, product: EmitProduct.Library());
+    mem = system_allocator();
+    read_table(reader, mem) ? .Some(state) => load(reader, mem, state, choice.output, scope)
+    Res.None()
+}

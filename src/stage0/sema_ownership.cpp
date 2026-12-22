@@ -1,0 +1,376 @@
+#include "sema_body.hpp"
+
+#include "overloaded.hpp"
+
+#include <algorithm>
+#include <set>
+
+namespace zen::sema_detail {
+namespace {
+
+std::size_t owner_parts(const ValueType& type, const CheckedModule& module) {
+    return storage_shape(type, module).owners;
+}
+
+bool owns_storage(const ValueType& type, const CheckedModule& module) {
+    return owner_parts(type, module) != 0;
+}
+
+using LiveOwners = std::set<std::pair<std::size_t, std::size_t>>;
+
+struct RecordLoan {
+    std::optional<std::size_t> owner;
+    bool writable;
+};
+
+class OwnershipChecker {
+public:
+    OwnershipChecker(const Function& ast, const CheckedFunction& fn, const CheckedModule& module)
+        : ast_(ast), fn_(fn), module_(module) {}
+
+    void check() {
+        LiveOwners live;
+        for (std::size_t i = 0; i < fn_.parameters.size(); ++i) {
+            add_owner(i, fn_.parameters[i], live);
+        }
+        statements(fn_.statements, live);
+        check_return(*fn_.tail, live);
+    }
+
+private:
+    const Function& ast_;
+    const CheckedFunction& fn_;
+    const CheckedModule& module_;
+    std::vector<RecordLoan> loans_;
+
+    std::size_t local(ExprId id) const { return fn_.parameters.size() + id; }
+
+    void bind_owner(const TaggedArm& arm, LiveOwners& live) const {
+        if (arm.binding && owns_storage(fn_.expressions.at(*arm.binding).type, module_)) {
+            add_owner(local(*arm.binding), fn_.expressions.at(*arm.binding).type, live);
+        }
+    }
+
+    void check_return(ExprId value, LiveOwners& live) {
+        expression(value, live);
+        require_no_live_owners(live);
+    }
+
+    void require_no_live_owners(const LiveOwners& live) const {
+        if (live.empty()) return;
+        const auto id = live.begin()->first;
+        const auto span = id < fn_.parameters.size() ? ast_.parameters.at(id).name
+            : fn_.expressions.at(id - fn_.parameters.size()).span;
+        throw Diagnostic{DiagnosticCode::UnreleasedOwner, span};
+    }
+
+    bool add_owner(std::size_t slot, const ValueType& type, LiveOwners& live) const {
+        const auto count = owner_parts(type, module_);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!live.insert({slot, i}).second) return false;
+        }
+        return true;
+    }
+
+    const ValueType& owner_type(std::size_t slot) const {
+        if (slot < fn_.parameters.size()) return fn_.parameters[slot];
+        return fn_.expressions.at(slot - fn_.parameters.size()).type;
+    }
+
+    void use_owner(std::size_t slot, Span span, LiveOwners& live, bool move,
+                   std::size_t offset, std::size_t count) const {
+        for (std::size_t i = offset; i < offset + count; ++i) {
+            const auto present = move ? live.erase({slot, i}) : live.count({slot, i});
+            if (!present) throw Diagnostic{DiagnosticCode::UseAfterMove, span};
+        }
+    }
+
+    void use_field(ExprId id, ReadField field, LiveOwners& live, bool move) {
+        const auto& expr = fn_.expressions.at(id);
+        const auto& member = module_.records.at(field.record.index).fields.at(field.index);
+        const auto count = member.owned_integer ? 1 : owner_parts(expr.type, module_);
+        if (count == 0) {
+            const auto& receiver = fn_.expressions.at(field.receiver);
+            return expression(field.receiver, live, !owns_storage(receiver.type, module_));
+        }
+        std::size_t offset = 0;
+        const auto* root = &expr;
+        while (const auto* projection = std::get_if<ReadField>(&root->node)) {
+            const auto receiver = projection->receiver;
+            root = &fn_.expressions.at(receiver);
+            if (std::holds_alternative<RecordPtr>(root->type)) {
+                // A borrowed receiver exposes the raw integer without transferring its slot.
+                if (move && !member.owned_integer) throw Diagnostic{DiagnosticCode::MoveThroughBorrow, expr.span};
+                return expression(receiver, live);
+            }
+            const auto& fields = module_.records.at(projection->record.index).fields;
+            offset += fields[projection->index].owner_offset;
+        }
+
+        const auto slot = binding_slot(root->node);
+        if (!slot) {
+            if (move && count != owner_parts(root->type, module_)) {
+                throw Diagnostic{DiagnosticCode::UnreleasedOwner, expr.span};
+            }
+            return expression(field.receiver, live, move);
+        }
+        use_owner(*slot, expr.span, live, move, offset, count);
+    }
+
+    std::optional<std::size_t> binding_slot(const CheckedNode& node) const {
+        if (const auto* ref = std::get_if<ParameterRef>(&node)) return ref->index;
+        if (const auto* ref = std::get_if<LocalRef>(&node)) return local(ref->definition);
+        if (const auto* ref = std::get_if<MutableLocalRef>(&node)) return local(ref->initializer);
+        return std::nullopt;
+    }
+
+    std::optional<std::size_t> record_root(ExprId id) const {
+        const auto& expr = fn_.expressions.at(id);
+        if (const auto* borrow = std::get_if<BorrowRecord>(&expr.node)) {
+            return std::visit(Overloaded{
+                [](ParameterRef ref) { return static_cast<std::size_t>(ref.index); },
+                [&](LocalRef ref) { return local(ref.definition); },
+                [&](MutableLocalRef ref) { return local(ref.initializer); },
+            }, borrow->source);
+        }
+        if (const auto* field = std::get_if<ReadField>(&expr.node)) return record_root(field->receiver);
+        if (const auto* binding = std::get_if<LocalRef>(&expr.node);
+            binding && std::holds_alternative<RecordPtr>(expr.type)) {
+            return record_root(binding->definition);
+        }
+        return binding_slot(expr.node);
+    }
+
+    std::optional<RecordLoan> record_loan(ExprId id) const {
+        const auto& expr = fn_.expressions.at(id);
+        if (const auto* pointer = std::get_if<RecordPtr>(&expr.type)) {
+            return RecordLoan{record_root(id), pointer->writable};
+        }
+        if (!std::holds_alternative<ByteSliceType>(expr.type)) return std::nullopt;
+        if (const auto* view = std::get_if<RecordBytes>(&expr.node)) {
+            return RecordLoan{record_root(view->value), false};
+        }
+        const auto* call = std::get_if<CheckedCall>(&expr.node);
+        if (!call || call->arguments.count == 0) return std::nullopt;
+        const auto first = fn_.arguments.at(call->arguments.begin);
+        if (std::holds_alternative<RecordPtr>(fn_.expressions.at(first).type)) return record_loan(first);
+        return std::nullopt;
+    }
+
+    void check_borrow(ExprId id, LiveOwners& live) const {
+        if (const auto loan = record_loan(id); loan && loan->owner) {
+            const auto owner = *loan->owner;
+            use_owner(owner, fn_.expressions.at(id).span, live, false, 0, owner_parts(owner_type(owner), module_));
+        }
+    }
+
+    void check_loan_conflict(RecordLoan loan, Span span) const {
+        const auto overlaps = [&](RecordLoan active) {
+            const bool same_storage = !active.owner || !loan.owner || active.owner == loan.owner;
+            return same_storage && (active.writable || loan.writable);
+        };
+        if (std::any_of(loans_.begin(), loans_.end(), overlaps)) {
+            throw Diagnostic{DiagnosticCode::ConflictingRecordBorrow, span};
+        }
+    }
+
+    bool defer_receiver_loan(const CheckedCall& call) const {
+        const auto arguments = call.arguments;
+        if (!call.propagates) return false;
+        if (arguments.count < 2) return false;
+        const auto first = fn_.arguments.begin() + arguments.begin;
+        const auto& receiver = fn_.expressions.at(*first);
+        const auto* pointer = std::get_if<RecordPtr>(&receiver.type);
+        if (!pointer || !pointer->writable || !std::holds_alternative<ParameterRef>(receiver.node)) return false;
+        return std::none_of(first + 1, first + arguments.count, [&](ExprId id) {
+            return storage_shape(fn_.expressions.at(id).type, module_).borrows_bytes;
+        });
+    }
+
+    void check_call(const CheckedCall& call, LiveOwners& live) {
+        const auto* native = std::get_if<NativeFunctionId>(&call.callee);
+        const auto [begin, count] = call.arguments;
+        const auto outer_loans = loans_.size();
+        const bool defer_receiver = defer_receiver_loan(call);
+        bool staged_owner = false;
+        // An earlier argument's view stays live while later arguments are evaluated.
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto arg = fn_.arguments.at(begin + i);
+            const auto& value = fn_.expressions.at(arg);
+            if (staged_owner && propagates_error(value.node)) {
+                throw Diagnostic{DiagnosticCode::TryAfterOwnedArgument, value.span};
+            }
+            const bool read_pointer = native &&
+                std::holds_alternative<NativeReadPointer>(module_.natives.at(native->index).parameters[i]);
+            expression(arg, live, !read_pointer);
+            staged_owner = staged_owner || (call.propagates && !read_pointer && owns_storage(value.type, module_));
+            // A forwarded receiver's loan can wait for argument evaluation if it cannot leave a view.
+            if (i == 0 && defer_receiver) continue;
+            if (const auto loan = record_loan(arg)) {
+                check_loan_conflict(*loan, fn_.expressions.at(arg).span);
+                loans_.push_back(*loan);
+            }
+        }
+        if (defer_receiver) {
+            const auto receiver = fn_.arguments.at(begin);
+            check_loan_conflict(*record_loan(receiver), fn_.expressions.at(receiver).span);
+        }
+        for (std::size_t i = 0; i < count; ++i) check_borrow(fn_.arguments.at(begin + i), live);
+        loans_.resize(outer_loans);
+    }
+
+    void statements(const std::vector<CheckedStmt>& body, LiveOwners& live) {
+        for (const auto& stmt : body) {
+            std::visit(Overloaded{
+                [&](ExprId id) {
+                    expression(id, live);
+                    const auto& expr = fn_.expressions.at(id);
+                    if (owns_storage(expr.type, module_)) throw Diagnostic{DiagnosticCode::UnreleasedOwner, expr.span};
+                },
+                [&](const CheckedLet& binding) {
+                    expression(binding.value, live);
+                    add_owner(local(binding.value), fn_.expressions.at(binding.value).type, live);
+                },
+                [&](const CheckedAssignment& assignment) {
+                    expression(assignment.value, live);
+                    const bool added = add_owner(local(assignment.local.initializer), assignment.type, live);
+                    if (!added && !assignment.initializes) {
+                        throw Diagnostic{DiagnosticCode::OverwriteLiveOwner, fn_.expressions.at(assignment.value).span};
+                    }
+                },
+                [&](const CheckedGuard& guard) {
+                    expression(guard.condition, live);
+                    auto returning = live;
+                    if (guard.pattern) bind_owner(*guard.pattern, returning);
+                    statements(guard.body, returning);
+                    check_return(guard.value, returning);
+                },
+                [&](const CheckedLoop& loop) {
+                    auto iteration = live;
+                    expression(loop.condition, iteration);
+                    const auto span = fn_.expressions.at(loop.condition).span;
+                    if (iteration != live) throw Diagnostic{DiagnosticCode::InconsistentOwnership, span};
+                    statements(loop.body, iteration);
+                    if (iteration != live) throw Diagnostic{DiagnosticCode::InconsistentOwnership, span};
+                },
+            }, stmt.node);
+        }
+    }
+
+    void expression(ExprId id, LiveOwners& live, bool move = true) {
+        const auto& expr = fn_.expressions.at(id);
+        const auto use = [&](std::size_t slot) {
+            use_owner(slot, expr.span, live, move, 0, owner_parts(expr.type, module_));
+        };
+        if (!move && !std::holds_alternative<ParameterRef>(expr.node) &&
+            !std::holds_alternative<LocalRef>(expr.node) && !std::holds_alternative<MutableLocalRef>(expr.node) &&
+            !std::holds_alternative<ReadField>(expr.node)) {
+            throw Diagnostic{DiagnosticCode::UnreleasedOwner, expr.span};
+        }
+        const auto arguments = [&](ArgumentRange range) {
+            for (std::size_t i = 0; i < range.count; ++i) expression(fn_.arguments.at(range.begin + i), live);
+        };
+        std::visit(Overloaded{
+            [&](ParameterRef ref) { use(ref.index); },
+            [&](LocalRef ref) { use(local(ref.definition)); },
+            [&](MutableLocalRef ref) { use(local(ref.initializer)); },
+            [&](BorrowRecord) { check_borrow(id, live); },
+            [](IntegerConstant) {}, [](FloatConstant) {}, [](StaticBytes const&) {},
+            [](BooleanLiteral) {}, [](UnitValue) {}, [](const BorrowByteVec&) {},
+            [&](const BinaryExpr& binary) { expression(binary.left, live); expression(binary.right, live); },
+            [&](Negate negate) { expression(negate.operand, live); },
+            [&](LogicalExpr op) {
+                expression(op.left, live);
+                auto right = live;
+                expression(op.right, right);
+                if (right != live) throw Diagnostic{DiagnosticCode::InconsistentOwnership, expr.span};
+            },
+            [&](LogicalNot op) { expression(op.operand, live); },
+            [&](Widen widen) { expression(widen.value, live); },
+            [&](const CheckedCall& call) { check_call(call, live); },
+            [&](const TaggedValue& value) { if (value.payload) expression(*value.payload, live); },
+            [&](TryResult attempt) {
+                expression(attempt.operand, live);
+                require_no_live_owners(live);
+            },
+            [&](const MatchExpr& match) {
+                expression(match.subject, live);
+                const auto& type = fn_.expressions.at(match.subject).type;
+                std::vector<bool> handled(match.has_fallback() ? tagged_case_count(type, module_.variants) : 0);
+                const auto require_discardable = [&](std::uint32_t index, Span pattern) {
+                    const auto payload = tagged_payload(type, module_.variants, index);
+                    if (payload && owns_storage(*payload, module_)) {
+                        throw Diagnostic{DiagnosticCode::UnreleasedOwner, pattern};
+                    }
+                };
+                std::optional<LiveOwners> after;
+                const auto check_arm = [&](ExprId value, LiveOwners branch) {
+                    expression(value, branch);
+                    if (after && *after != branch) {
+                        throw Diagnostic{DiagnosticCode::InconsistentOwnership, expr.span};
+                    }
+                    after = std::move(branch);
+                };
+                for (const auto& arm : match.arms) {
+                    auto branch = live;
+                    if (arm.pattern) {
+                        const auto& pattern = *arm.pattern;
+                        if (!handled.empty()) handled.at(pattern.case_index) = true;
+                        if (pattern.ignores_payload) require_discardable(pattern.case_index, pattern.tag);
+                        bind_owner(pattern, branch);
+                    } else {
+                        for (std::uint32_t index = 0; index < handled.size(); ++index) {
+                            if (!handled[index]) require_discardable(index, arm.span);
+                        }
+                    }
+                    check_arm(arm.value, std::move(branch));
+                }
+                live = std::move(*after);
+            },
+            [&](const MakeFixedVec& vec) { arguments(vec.elements); },
+            [&](BorrowHeapSlice slice) {
+                expression(slice.address, live, false);
+                expression(slice.length, live);
+            },
+            [&](StoreByte store) {
+                expression(store.address, live);
+                expression(store.offset, live);
+                expression(store.byte, live);
+            },
+            [&](CopyBytes copy) {
+                expression(copy.destination, live);
+                expression(copy.offset, live);
+                expression(copy.source, live);
+                expression(copy.begin, live);
+                expression(copy.count, live);
+                check_borrow(copy.source, live);
+            },
+            [&](RecordBytes view) { expression(view.value, live); },
+            [&](ReadRecord read) {
+                expression(read.bytes, live);
+                expression(read.index, live);
+                check_borrow(read.bytes, live);
+            },
+            [&](SliceLength slice) { expression(slice.slice, live); },
+            [&](const MakeRecord& record) {
+                for (const auto& field : record.fields) expression(field.value, live);
+            },
+            [&](ReadField field) { use_field(id, field, live, move); },
+            [&](ReplaceRecord replace) {
+                expression(replace.receiver, live);
+                expression(replace.value, live);
+                check_borrow(replace.receiver, live);
+                if (const auto loan = record_loan(replace.receiver)) check_loan_conflict(*loan, expr.span);
+            },
+            [&](IndexExpr index) { expression(index.array, live); expression(index.index, live); },
+        }, expr.node);
+    }
+};
+
+}  // namespace
+
+void check_ownership(const Function& ast, const CheckedFunction& function, const CheckedModule& module) {
+    OwnershipChecker(ast, function, module).check();
+}
+
+}  // namespace zen::sema_detail

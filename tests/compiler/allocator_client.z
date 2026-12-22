@@ -1,0 +1,47 @@
+{AllocatorTrait, Allocation, Layout, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{append_text, append_bytes, append_usize, reserved_buffer} = @pkg.std.io
+{json_reader, JsonReader, quoted} = @pkg.std.json
+{FileDescriptor} = @pkg.std.os
+{Socket} = @pkg.std.sock
+{argument} = @pkg.std.process
+
+// An oversized request must fail even if the system has memory available.
+Limited* = { limit: usize }
+Limited.impl(AllocatorTrait, {
+    allocate* = (self: MutPtr<Limited>, layout: Layout) Res<Allocation> {
+        self.limit < layout.size ? Res.None()
+        backing ::= system_allocator();
+        backing.allocate(layout)
+    },
+    free* = (self: MutPtr<Limited>, allocation: Allocation) void {
+        backing ::= system_allocator();
+        backing.free(allocation)
+    }
+})
+
+// No DynVec or GrowFailure annotation supplies a type argument for the compiler.
+// Both method and function calls must infer it from the actual output buffer.
+check = (input: JsonReader) bool {
+    reader ::= input;
+    small ::= reserved_buffer<Limited>(Limited(limit: 4), 32);
+    normal ::= dyn_vec<SystemAllocator>(system_allocator());
+    socket = Socket(fd: FileDescriptor(handle: -1));
+    ok = small.capacity() == 0 && !socket.read(small, 0) && !socket.read(normal, 0) &&
+        append_text(small, "old") && reader.string(small) && small.len() == 1 && small.slice()[0] == 'x' &&
+        append_bytes(small, "abc", 1, 1) && append_usize(small, 42) && small.len() == 4 &&
+        !append_text(small, "!") && small.len() == 4 && small.slice()[3] == '2' &&
+        !argument(small, "", "z") && !quoted(small, "extra") &&
+        reader.string(normal) && normal.len() == 5 && append_text(normal, "!") &&
+        argument(normal, "", "z") && quoted(normal, "extra") &&
+        !reader.string(small) && small.len() == 0 && append_text(small, "ok");
+    normal.release();
+    small.release();
+    ok
+}
+
+main* = () u8 {
+    text = "\"x\" \"12345\" \"12345\"";
+    ok = json_reader(text, 0, text.len()) ? | .Some(input) => check(input) | .None => false;
+    ok ? 0
+    1
+}

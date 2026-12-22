@@ -1,0 +1,53 @@
+{print_text, print_number} = @pkg.local.runner
+{Index, new_index} = @pkg.local.index
+{system_allocator} = @pkg.local.mem
+
+milliseconds = (ns: usize) void {
+    rounded = ns / 10000 + (ns % 10000 / 5000);
+    print_number(rounded / 100, 0);
+    print_text(".");
+    print_number(rounded % 100, 2)
+}
+
+// Keep raw nanoseconds until display. Sort a single series at a time so
+// the original run order and phase associations survive reporting.
+save* = (samples: MutPtr<Index>, series: usize, ns: usize) bool {
+    samples.add(series, ns)
+}
+
+report* = (samples: Ptr<Index>, series: usize, label: Slice<u8>) bool {
+    ordered ::= new_index(system_allocator());
+    ok = collect_samples(ordered, samples, series, label) && ordered.sort() && summary(ordered);
+    ordered.release();
+    ok
+}
+
+collect_samples = (ordered: MutPtr<Index>, samples: Ptr<Index>, series: usize, label: Slice<u8>) bool {
+    print_text(label);
+    print_text(" [ ");
+    i :: usize = 0;
+    while(i < samples.len(), {
+        entry = samples.at(i);
+        entry.key == series && !show_sample(ordered, entry.value) ? false
+        i = i + 1;
+    });
+    true
+}
+
+summary = (ordered: Ptr<Index>) bool {
+    (ordered.len() == 0) ? false
+    low = ordered.at((ordered.len() - 1) / 2).key;
+    high = ordered.at(ordered.len() / 2).key;
+    print_text("] ms, median ");
+    milliseconds(low + (high - low) / 2);
+    print_text(" best ");
+    milliseconds(ordered.at(0).key);
+    print_text("\n");
+    true
+}
+
+show_sample = (ordered: MutPtr<Index>, ns: usize) bool {
+    milliseconds(ns);
+    print_text(" ");
+    ordered.add(ns, 0)
+}

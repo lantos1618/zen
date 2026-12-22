@@ -1,0 +1,8 @@
+bad = () Slice<u8> {
+    bytes = Vec<u8, 1>(0xab);
+    forward(bytes.slice())
+}
+
+forward = (view: Slice<u8>) Slice<u8> {
+    view
+}

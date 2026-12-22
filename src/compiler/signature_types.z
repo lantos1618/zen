@@ -1,0 +1,594 @@
+{BodySource, BlockAst} = @pkg.local.ast_body
+{ParameterReader, MethodGroupAst, read_method_group, ParameterAst, read_callable_declaration,
+ read_header_item, CallableAst, signature_member, duplicate_member, read_parameters} = @pkg.local.ast
+{TypeCode, read_scalar_type, no_type, TypeId} = @pkg.local.primitives
+{DiagnosticCode, error_at, header_error_at, CompileError} = @pkg.local.diagnostic
+{TypeApplication, TypeSpelling, TypeSyntax, builtin_application_type, read_named_application_node,
+ single_named_argument, NamedTypeApplication, read_type_at, is_builtin_type_name} = @pkg.local.ast_types
+{ImplSource} = @pkg.local.impls
+{IndexView, IndexEntry} = @pkg.local.index
+{catalog_module_of, catalog_source_module, catalog_type_visible, find_header_export, imports_standard} = @pkg.local.imports
+{catalog_function_origin, callable_signature, no_native_binding, read_native_binding, RecordUnit, js_namespace, read_js_namespace, js_signature, scalar_signature} = @pkg.local.signature_entries
+{argument_spelling, FunctionId, NativeBinding, NativeAbi, math_operation, CheckedParameter, Parameters, TypeAnnotation, TypeForm,
+ declaration_error, interface_record_origin, CheckedSignature, ModuleSources, DeclarationOrigin,
+ SignatureBuilder} = @pkg.local.signature_table
+{ModuleAst, AstId} = @pkg.local.ast_module
+{Span, empty_span} = @pkg.local.syntax
+{Specialization} = @pkg.local.sema_generics
+
+ParameterMode* = | Definition | Header | Template | Catalog
+
+unit_type = (returns: bool) TypeId {
+    returns ? TypeId(index: TypeCode.unit)
+    no_type()
+}
+
+builtin_for_signature = (type_id: TypeId, returns: bool) TypeId {
+    (type_id.index == TypeCode.owned_address && returns) ? no_type()
+    (type_id.index == TypeCode.optional_word || type_id.index == TypeCode.optional_address) && !returns ? no_type()
+    type_id
+}
+
+type_annotation = (form: u8, type_id: TypeId) TypeAnnotation {
+    TypeAnnotation(form: form, type_id: type_id, error_type: no_type())
+}
+
+resolved_annotation = (type_id: TypeId) TypeAnnotation { type_annotation(TypeForm.resolved, type_id) }
+
+resolve_type_annotation = (table: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, sources: ModuleSources,
+                           annotation: TypeSyntax, mode: ParameterMode, returns: bool) TypeAnnotation {
+    annotation ?
+        | .Named(name) => resolved_annotation(named_type(table, file.text, sources, name, mode))
+        | .Unit => resolved_annotation(unit_type(returns))
+        | .Applied(application) => resolve_application(table, file, sources, application, mode, returns)
+        | _ => resolved_annotation(no_type())
+}
+
+named_type* = (table: MutPtr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources, name: Span, mode: ParameterMode) TypeId {
+    builtin = read_scalar_type(source, name);
+    (builtin.index != 0) ? builtin
+    record_type_in(table, source, sources, name, mode)
+}
+
+record_type_in = (table: MutPtr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources, name: Span,
+                   mode: ParameterMode) TypeId {
+    mode ?
+        | .Definition => table.find_record_in(sources, source, name)
+        | .Header => table.header_record_type(sources, source, name)
+        | .Template => template_record_type(table, sources, source, name)
+        | .Catalog => catalog_record_type(table, sources, name)
+}
+
+template_record_type = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, name: Span) TypeId {
+    binding = table.specialization();
+    name.same_name_in(source, template_spelling(sources, binding), binding.parameter) ?
+        template_argument_type(table, sources, binding)
+    binding.imported ? catalog_record_type(table, sources, name)
+    table.header_record_type(sources, source, name)
+}
+
+template_argument_type = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, binding: Specialization) TypeId {
+    scalar = read_scalar_type(argument_spelling(sources, binding), binding.argument);
+    (scalar.index != 0) ? scalar
+    binding.argument_source ?
+        | .Local => table.find_record_in(sources, sources.local.text, binding.argument)
+        | .Interface => catalog_record_type(table, sources, binding.argument)
+        | .Header => table.header_record_type(sources, sources.header.text, binding.argument)
+}
+
+record_type_at = (table: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, sources: ModuleSources,
+                  node: AstId, mode: ParameterMode) TypeId {
+    read_named_application_node(file.ast, node) ? .Some(application) =>
+        specialized_record_type(table, file.text, sources, application, mode)
+    record_type_in(table, file.text, sources, file.ast.span_at(node), mode)
+}
+
+specialized_record_type* = (table: MutPtr<SignatureBuilder>, source: Slice<u8>, sources: ModuleSources,
+                            application: NamedTypeApplication, mode: ParameterMode) TypeId {
+    argument_type = named_type(table, source, sources, application.argument, mode);
+    instance = record_instance_type(table, sources, source, application.name, argument_type, mode);
+    (instance.index != 0) ? instance
+    binding = table.specialization();
+    (binding.record.end == 0) ? no_type()
+    !matches_specialization_argument(source, application.argument, sources, binding, template_mode(mode)) ? no_type()
+    table.lookup_signature(sources, source, application.name, no_type()) ? .Some(id) =>
+        applied_record_type(table.at(id.index))
+    no_type()
+}
+
+template_mode = (mode: ParameterMode) bool { mode ? | .Template => true | _ => false }
+
+matches_specialization_argument* = (source: Slice<u8>, name: Span, sources: ModuleSources, binding: Specialization,
+                                   in_template: bool) bool {
+    name.same_name_in(source, argument_spelling(sources, binding), binding.argument) ||
+        (in_template && name.same_name_in(source, template_spelling(sources, binding), binding.parameter))
+}
+
+record_instance_type* = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, name: Span,
+                        argument_type: TypeId, mode: ParameterMode) TypeId {
+    (argument_type.index == 0) ? no_type()
+    catalog = searches_catalog(table, mode);
+    matching_record_type(table, sources, source, name, argument_type, catalog)
+}
+
+searches_catalog = (table: MutPtr<SignatureBuilder>, mode: ParameterMode) bool {
+    mode ?
+        | .Catalog => true
+        | .Template => table.specialization().imported
+        | _ => false
+}
+
+matching_record_type = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, name: Span,
+                        argument_type: TypeId, catalog: bool) TypeId {
+    index ::= table.first_named(source, name);
+    while(index < table.len(), {
+        record = table.at(index);
+        matches_record(sources, record, source, name, argument_type, catalog) ? record.result_type
+        index = table.next_named(index);
+    });
+    no_type()
+}
+
+// Both the builder and the frozen table walk hash chains. A matching hash
+// alone does not establish spelling, specialization or visibility.
+matches_record* = (sources: ModuleSources, record: CheckedSignature, source: Slice<u8>, name: Span,
+                  argument: TypeId, catalog: bool) bool {
+    (record.argument_type.index != argument.index || !record.is_nominal()) ? false
+    !record.name.same_name_in(sources.declaration_source(record), source, name) ? false
+    catalog ? interface_record_origin(record.origin) && catalog_type_visible(sources, record.name, name)
+    record.origin ? | .InterfaceDependency => false | _ => true
+}
+
+applied_record_type = (record: CheckedSignature) TypeId {
+    (record.generic != 0) ? record.record_type()
+    no_type()
+}
+
+resolve_application = (table: MutPtr<SignatureBuilder>, file: Ptr<ImplSource>, sources: ModuleSources,
+                       application: TypeApplication, mode: ParameterMode, returns: bool) TypeAnnotation {
+    source = file.text;
+    tree = file.ast;
+    builtin = builtin_for_signature(builtin_application_type(source, tree, application), returns);
+    (builtin.index != 0) ? resolved_annotation(builtin)
+    form = wrapper_form(source, application.name, returns);
+    cursor ::= application.first;
+    multiple = cursor.advance_sibling(tree);
+    multiple && (form != TypeForm.optional || tree.next(cursor.index) != tree.len()) ?
+        resolved_annotation(no_type())
+    multiple && tree.is_unit(application.first.index) ?
+        result_annotation(TypeId(index: TypeCode.unit), record_type_at(table, file, sources, cursor, mode))
+    payload = form != TypeForm.resolved ?
+        | true => record_type_at(table, file, sources, application.first, mode)
+        | false => no_type();
+    multiple ? result_annotation(payload, record_type_at(table, file, sources, cursor, mode))
+    (payload.index != 0) ? type_annotation(form, payload)
+    single_named_argument(tree, application) ? .Some(named) =>
+        resolved_annotation(specialized_record_type(table, source, sources, named, mode))
+    resolved_annotation(no_type())
+}
+
+wrapper_form = (source: Slice<u8>, name: Span, returns: bool) u8 {
+    name.matches(source, TypeSpelling.result) ? TypeForm.optional
+    returns ? TypeForm.resolved
+    name.matches(source, TypeSpelling.shared) ? TypeForm.shared
+    name.matches(source, TypeSpelling.mutable) ? TypeForm.mutable
+    TypeForm.resolved
+}
+
+result_annotation = (payload: TypeId, error: TypeId) TypeAnnotation {
+    (payload.index == 0 || error.index == 0) ? resolved_annotation(no_type())
+    TypeAnnotation(form: TypeForm.result, type_id: payload, error_type: error)
+}
+
+same_type_annotation = (left: TypeAnnotation, right: TypeAnnotation) bool {
+    left.form == right.form && left.type_id.index == right.type_id.index && left.error_type.index == right.error_type.index
+}
+
+duplicate_parameter = (table: MutPtr<SignatureBuilder>, start: usize, source: Slice<u8>, name: Span) bool {
+    index ::= start;
+    while(index < table.parameter_count(), {
+        table.parameter_at(index).name.same_name(source, name) ? true
+        index = index + 1;
+    });
+    false
+}
+
+from_header = (mode: ParameterMode) bool { mode ? | .Header => true | _ => false }
+from_definition = (mode: ParameterMode) bool { mode ? | .Definition => true | _ => false }
+
+invalid_parameter = (file: Ptr<ImplSource>, mode: ParameterMode, code: DiagnosticCode, span: Span) CompileError {
+    from_definition(mode) || file.ast.is_interface_boundary(0) ? error_at(code, span)
+    header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), span)
+}
+
+header_parameter_matches = (table: MutPtr<SignatureBuilder>, sources: ModuleSources, node: ParameterAst,
+                            annotation: TypeAnnotation, body: ParameterAst) bool {
+    actual = resolve_type_annotation(table, sources.local, sources, body.annotation, ParameterMode.Header(), false);
+    body.immutable && same_type_annotation(annotation, actual) &&
+        body.name.same_name_in(sources.local.text, sources.header.text, node.name)
+}
+
+// In paired declarations the header supplies the public type and the
+// implementation supplies the parameter's source span. Check both once.
+collect_parameters = (reader: MutPtr<SignatureBuilder>, sources: ModuleSources, file: Ptr<ImplSource>,
+                      declaration: ParameterReader, body: ParameterReader, mode: ParameterMode) Res<Parameters, CompileError> {
+    paired = from_header(mode);
+    start = reader.parameter_count();
+    cursor ::= declaration;
+    body_cursor ::= body;
+    while(cursor.valid() && (!paired || body_cursor.valid()), {
+        node = cursor.read(file.ast);
+        !node.immutable ? Res.Err(invalid_parameter(file, mode, DiagnosticCode.ExpectedImmutableParameter(), node.span))
+        annotation = resolve_type_annotation(reader, file, sources, node.annotation, mode, false);
+        (annotation.type_id.index == 0) ? Res.Err(invalid_parameter(file, mode, DiagnosticCode.UnsupportedParameterType(), node.type_span))
+        actual = paired ? | true => body_cursor.read(sources.local.ast) | false => node;
+        paired && !header_parameter_matches(reader, sources, node, annotation, actual) ?
+            Res.Err(error_at(DiagnosticCode.InterfaceParameterMismatch(), actual.span))
+        duplicate = paired ?
+            | true => duplicate_parameter(reader, start, sources.local.text, actual.name)
+            | false => duplicate_parameter(reader, start, file.text, node.name);
+        duplicate ? {
+            from_definition(mode) ? Res.Err(error_at(DiagnosticCode.DuplicateParameter(), node.name))
+            Res.Err(header_error_at(DiagnosticCode.DuplicateParameter(), node.name))
+        }
+        type_id = reader.intern_type(annotation, actual.name).try();
+        parameter = CheckedParameter(name: actual.name, type_id: type_id);
+        reader.append_parameter(parameter).try();
+        cursor.advance(file.ast);
+        paired && body_cursor.advance(sources.local.ast);
+    });
+    (paired && (cursor.valid() || body_cursor.valid())) ?
+        Res.Err(error_at(DiagnosticCode.InterfaceParameterMismatch(), body.span))
+    Res.Ok(Parameters(start: start, count: reader.parameter_count() - start))
+}
+
+read_definition = (signatures: MutPtr<SignatureBuilder>, sources: ModuleSources,
+                   declaration: CallableAst, owner: TypeId) Res<CheckedSignature, CompileError> {
+    declaration.generic ? Res.Err(error_at(DiagnosticCode.UnsupportedGenericFunction(), declaration.span))
+    !declaration.valid ? Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), declaration.span))
+    tree = sources.header.ast;
+    eligible = owner.index == 0 && !declaration.native && tree.len() != 0;
+    header_row = eligible ?
+        | true => find_header_export(sources, sources.local.text, declaration.spelling, 0)
+        | false => tree.len();
+    (header_row < tree.len() && tree.is_signature(tree.value(header_row))) ?
+        read_header_definition(signatures, sources, declaration, header_row, no_type())
+    declaration.exported && tree.len() != 0 ? Res.Err(error_at(DiagnosticCode.HeaderMismatch(), declaration.spelling))
+    read_callable(signatures, sources, sources.local, declaration, ParameterMode.Definition(),
+        owner, DeclarationOrigin.Implementation())
+}
+
+// A local function called sin is an ordinary function. Only a prototype
+// supplied by the standard module can use the backend's math translation.
+standard_math = (sources: ModuleSources, origin: DeclarationOrigin, name: Span) bool {
+    file = sources.interface;
+    module = file.ast.span(catalog_module_of(sources, name));
+    !module.matches(file.text, "math") ? false
+    origin ?
+        | .InterfaceFunction => imports_standard(sources.local, "math") || imports_standard(sources.header, "math")
+        | .InterfaceSupport => imports_standard(file, "math")
+        | _ => false
+}
+
+// Local and imported callables resolve their result before collecting
+// parameters. Paired declarations need an extra comparison against the body.
+read_callable = (reader: MutPtr<SignatureBuilder>, sources: ModuleSources, file: Ptr<ImplSource>,
+                 declaration: CallableAst, mode: ParameterMode, owner: TypeId,
+                 origin: DeclarationOrigin) Res<CheckedSignature, CompileError> {
+    local = from_definition(mode);
+    result = declaration.result_span;
+    local && result.end == 0 ? Res.Err(error_at(DiagnosticCode.MissingReturnType(), declaration.span))
+    annotation = resolve_type_annotation(reader, file, sources, declaration.result, mode, true);
+    type_id = reader.intern_type(annotation, result).try();
+    // A standalone catalog may contain both .z siblings and .zh interfaces.
+    definition = local || (file.ast.is_interface_boundary(0) && catalog_source_module(sources, declaration.spelling));
+    type_id.index == 0 && definition ? Res.Err(error_at(DiagnosticCode.UnsupportedReturnType(), result))
+    type_id.index == 0 ? Res.Err(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), result))
+    params = declaration.parameters;
+    parameters = collect_parameters(reader, sources, file, params, params, mode).try();
+    name = declaration.spelling;
+    definition && declaration.native ? {
+        declaration.exported ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
+        native = read_native_binding(reader, sources, file, name, declaration.initializer, parameters, type_id).try();
+        Res.Ok(callable_signature(name, parameters, type_id, origin, false, no_type(), no_type(), 0, native))
+    }
+    owner.index != 0 && !reader.method_receiver_matches(parameters, owner, type_id) ?
+        Res.Err(declaration_error(origin, DiagnosticCode.InvalidImplReceiver(), name))
+    template = template_mode(mode);
+    argument = template ? | true => imported_argument(reader, sources) | false => no_type();
+    body = (definition || template) ? | true => declaration.body | false => 0;
+    exported = !template && (!definition || declaration.exported);
+    math = !definition && !template && declaration.native && owner.index == 0 && standard_math(sources, origin, name);
+    math && (!math_operation(file.text, name, parameters.count) || !scalar_signature(reader, parameters, type_id, true)) ?
+        Res.Err(declaration_error(origin, DiagnosticCode.UnsupportedHeaderSignature(), name))
+    binding = math ? | true => NativeBinding(header: empty_span(), symbol: empty_span(), abi: NativeAbi.Math())
+                     | false => no_native_binding();
+    Res.Ok(callable_signature(name, parameters, type_id, origin, exported, owner, argument, body, binding))
+}
+
+imported_argument = (table: MutPtr<SignatureBuilder>, sources: ModuleSources) TypeId {
+    binding = table.specialization();
+    binding.imported ? template_argument_type(table, sources, binding)
+    no_type()
+}
+
+template_spelling* = (sources: ModuleSources, binding: Specialization) Slice<u8> {
+    binding.imported ? sources.interface.text
+    sources.header.text
+}
+
+local_declaration = (sources: ModuleSources, spelling: Slice<u8>, name: Span, definition: bool) bool {
+    tree = sources.local.ast;
+    names = sources.names.local;
+    hash = name.symbol_hash(spelling);
+    position ::= names.lower_bound(hash);
+    while(position < names.count, {
+        item = names.at(position);
+        (item.key != hash) ? false
+        key = item.value;
+        tree.is_declaration(key) && (!definition || tree.is_function(tree.value(key)) || tree.is_ffi(tree.value(key))) &&
+            tree.member_name(key).same_name_in(sources.local.text, spelling, name) ? true
+        position = position + 1;
+    });
+    false
+}
+
+check_header_declaration* = (sources: ModuleSources, row: usize) Res<CompileError> {
+    tree = sources.header.ast;
+    tree.exported(tree.name(row)) && tree.is_record(tree.value(row)) && js_namespace(sources.header, row) ?
+        check_header_name(sources, row, tree.member_name(row), false)
+    read_header_item(tree, row) ?
+        | .Import => Res.None()
+        | .Export(name) => check_header_name(sources, row, name, false)
+        | .Prototype(name) => check_header_name(sources, row, name, true)
+        | .Invalid(span) => Res.Some(header_error_at(DiagnosticCode.ExpectedHeaderSignature(), span))
+}
+
+check_header_name = (sources: ModuleSources, row: usize, name: Span, signature: bool) Res<CompileError> {
+    header_source = sources.header.text;
+    tree = sources.header.ast;
+    next = tree.next(row);
+    duplicate = find_header_export(sources, header_source, name, next);
+    // register_template checks generic methods against their receiver families.
+    duplicate != tree.len() && !(tree.is_function(tree.value(row)) && tree.is_function(tree.value(duplicate))) ?
+        Res.Some(header_error_at(DiagnosticCode.DuplicateFunction(), tree.span(duplicate)))
+    signature && !local_declaration(sources, header_source, name, true) ?
+        Res.Some(header_error_at(DiagnosticCode.MissingFunctionBody(), name))
+    Res.None()
+}
+
+read_header_definition = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, definition: CallableAst,
+                          header_row: usize, owner: TypeId) Res<CheckedSignature, CompileError> {
+    prototype = read_callable_declaration(sources.header.ast, header_row);
+    result = definition.result_span;
+    (result.end == 0) ? Res.Err(error_at(DiagnosticCode.MissingReturnType(), definition.signature))
+    declared = resolve_type_annotation(self, sources.header, sources, prototype.result, ParameterMode.Header(), true);
+    implemented = resolve_type_annotation(self, sources.local, sources, definition.result, ParameterMode.Header(), true);
+    (declared.type_id.index == 0) ? Res.Err(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), prototype.result_span))
+    (prototype.generic || definition.generic) ?
+        Res.Err(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), prototype.span))
+    !same_type_annotation(declared, implemented) ? Res.Err(error_at(DiagnosticCode.InterfaceResultMismatch(), result))
+    result_type = self.intern_type(declared, result).try();
+    parameters = collect_parameters(self, sources, sources.header, prototype.parameters, definition.parameters, ParameterMode.Header()).try();
+    owner.index != 0 && !self.method_receiver_matches(parameters, owner, result_type) ?
+        Res.Err(error_at(DiagnosticCode.InvalidImplReceiver(), definition.spelling))
+    Res.Ok(callable_signature(definition.spelling, parameters, result_type, DeclarationOrigin.Implementation(),
+        true, owner, no_type(), definition.body, no_native_binding()))
+}
+
+catalog_record_type* = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, name: Span) TypeId {
+    matching_record_type(storage, sources, sources.interface.text, name, no_type(), true)
+}
+
+import_mode = (origin: DeclarationOrigin) ParameterMode {
+    origin ?
+        | .HeaderTemplate => ParameterMode.Template()
+        | .InterfaceTemplate => ParameterMode.Template()
+        | _ => ParameterMode.Catalog()
+}
+
+append_imported_callable* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, node: usize,
+                             origin: DeclarationOrigin, owner: TypeId) Res<void, CompileError> {
+    file = unit.file();
+    declaration = read_callable_declaration(file.ast, node);
+    mode = import_mode(origin);
+    result = read_callable(storage, unit.sources, file, declaration, mode, owner, origin);
+    append_callable(storage, file.text, origin, result)
+}
+
+append_callable = (table: MutPtr<SignatureBuilder>, text: Slice<u8>, origin: DeclarationOrigin,
+                   result: Res<CheckedSignature, CompileError>) Res<void, CompileError> {
+    result ?
+        | .Ok(entry) => table.append_checked(text, entry, AstId(index: 0))
+        | .Err(error) => Res.Err(declaration_error(origin, error.code, Span(begin: error.begin, end: error.end)))
+}
+
+collect_methods* = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, row: usize) Res<void, CompileError> {
+    group = read_method_group(sources.local.ast, row);
+    group.paired && !sources.local.valid_impl(row) ?
+        Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), group.span))
+    owner = named_type(storage, sources.local.text, sources, group.target, ParameterMode.Definition());
+    group.paired && owner.index == 0 ? Res.Err(error_at(DiagnosticCode.InvalidImplReceiver(), group.target))
+    member ::= group.next(sources.local.ast, 0);
+    (member != 0 && owner.index == 0) ? Res.Err(error_at(DiagnosticCode.InvalidImplReceiver(), group.span))
+    while(member != 0, {
+        declaration = read_callable_declaration(sources.local.ast, member);
+        entry = group.paired ?
+            | true => read_paired_method(storage, sources, group, member, declaration, owner)
+            | false => read_inline_method(storage, sources, group, declaration, owner);
+        append_local_function(storage, sources, entry.try()).try();
+        member = group.next(sources.local.ast, member);
+    });
+    Res.Ok(void)
+}
+
+read_paired_method = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, group: MethodGroupAst,
+                      member: usize, declaration: CallableAst, owner: TypeId) Res<CheckedSignature, CompileError> {
+    (sources.header.ast.len() == 0 && declaration.exported && owner.index < TypeCode.slice) ?
+        read_definition(storage, sources, declaration, owner)
+    (sources.header.ast.len() == 0 && declaration.exported) ?
+        read_inline_method(storage, sources, read_method_group(sources.local.ast, sources.local.find_aggregate(group.target)),
+            declaration, owner)
+    !sources.local.valid_impl_member(member, false) ? Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), declaration.span))
+    (sources.header.ast.len() == 0 && sources.local.ast.trait(group.key) == sources.local.ast.len()) ?
+        read_definition(storage, sources, declaration, owner)
+    header = sources.local.find_impl_method(sources.header, group.key, member);
+    (header == sources.header.ast.len()) ? Res.Err(error_at(DiagnosticCode.MissingImplSignature(), declaration.span))
+    read_header_definition(storage, sources, declaration, header, owner)
+}
+
+read_inline_method = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, group: MethodGroupAst,
+                      declaration: CallableAst, owner: TypeId) Res<CheckedSignature, CompileError> {
+    group.generic ? Res.Err(error_at(DiagnosticCode.ExpectedImplMember(), declaration.span))
+    (declaration.exported && (sources.header.ast.len() != 0 || !group.exported)) ?
+        Res.Err(error_at(DiagnosticCode.HeaderMismatch(), declaration.span))
+    read_definition(storage, sources, declaration, owner)
+}
+
+other_declaration = (unit: Ptr<RecordUnit>, declaration: usize, name: Span) bool {
+    file = unit.file();
+    module = catalog_module_of(unit.sources, name);
+    ast = file.ast;
+    row ::= ast.first(0);
+    while(row < ast.len(), {
+        row != declaration && ast.is_declaration(row) && name.same_name(file.text, ast.member_name(row)) &&
+            (!catalog_function_origin(unit.origin) || catalog_module_of(unit.sources, ast.member_name(row)) == module) ? true
+        row = ast.next(row);
+    });
+    false
+}
+
+// A definition without an inline signature takes its exact scalar ABI from
+// the authored interface. Keep the symbol and name spans in the implementation.
+collect_header_ffi* = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, row: usize,
+                       header: usize) Res<void, CompileError> {
+    file = sources.local;
+    name = file.ast.member_name(row);
+    proto = read_callable_declaration(sources.header.ast, header);
+    (!proto.valid || proto.generic) ? Res.Err(header_error_at(DiagnosticCode.UnsupportedHeaderSignature(), proto.span))
+    sig = read_callable(storage, sources, sources.header, proto, ParameterMode.Catalog(), no_type(), DeclarationOrigin.Header()).try();
+    native = read_native_binding(storage, sources, file, name, file.ast.value(row), sig.parameters, sig.result_type).try();
+    !scalar_signature(storage, sig.parameters, sig.result_type, false) ?
+        Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
+    !native.exact() ? Res.Err(error_at(DiagnosticCode.UnsupportedFFIAdapter(), name))
+    entry = callable_signature(name, sig.parameters, sig.result_type, DeclarationOrigin.Implementation(),
+        true, no_type(), no_type(), 0, native);
+    append_local_function(storage, sources, entry)
+}
+
+namespace_conflict = (table: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, name: Span) bool {
+    file = unit.file();
+    catalog_function_origin(unit.origin) ? {
+        unit.origin ?
+            | .InterfaceFunction => local_declaration(unit.sources, file.text, name, false)
+            | _ => false
+    }
+    table.lookup_signature(unit.sources, file.text, name, no_type()) ? .Some(_) => true
+    false
+}
+
+collect_js_namespace* = (storage: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, declaration: usize) Res<void, CompileError> {
+    file = unit.file();
+    ast = file.ast;
+    name = ast.member_name(declaration);
+    !ast.is_record(ast.value(declaration)) ?
+        Res.Err(unit.issue(DiagnosticCode.UnknownFFIDeclaration(), name))
+    (!ast.is_immutable_parameter(ast.operator(declaration)) || ast.type_key(declaration) != ast.len() ||
+        ast.type_parameters(ast.name(declaration)) != ast.len()) ?
+        Res.Err(unit.issue(DiagnosticCode.UnsupportedFFISignature(), name))
+    (is_builtin_type_name(file.text, name) || other_declaration(unit, declaration, name) ||
+        (ast.host(ast.initializer(declaration)) == ast.len() && namespace_conflict(storage, unit, name))) ?
+        Res.Err(unit.issue(DiagnosticCode.DuplicateRecordName(), name))
+    binding = read_js_namespace(unit, declaration).try();
+    mode = catalog_function_origin(unit.origin) ? | true => ParameterMode.Catalog() | false => ParameterMode.Definition();
+    owner = binding.js_object() ?
+        | true => record_type_in(storage, file.text, unit.sources, binding.symbol, mode)
+        | false => no_type();
+    binding.js_object() && owner.index == 0 ?
+        Res.Err(unit.issue(DiagnosticCode.UnsupportedFFISignature(), binding.symbol))
+    setter ::= false;
+    member ::= ast.first(ast.value(declaration));
+    while(member < ast.len(), {
+        next = ast.next(member);
+        duplicate_member(file.text, ast, next, ast.member_name(member)) ? .Some(duplicate) =>
+            Res.Err(unit.issue(DiagnosticCode.DuplicateFFIBinding(), duplicate))
+        result = read_js_member(storage, unit, member, binding, mode, owner, setter);
+        append_callable(storage, file.text, unit.origin, result).try();
+        setter = !setter && ast.is_mutable_marker(ast.mutability(member));
+        member = setter ? | true => member | false => next;
+    });
+    Res.Ok(void)
+}
+
+// Instance calls carry their receiver as parameter zero. A mutable property
+// contributes both a read and a write signature under the same member name.
+read_js_member = (reader: MutPtr<SignatureBuilder>, unit: Ptr<RecordUnit>, member: usize,
+                  binding: NativeBinding, mode: ParameterMode, owner: TypeId, setter: bool) Res<CheckedSignature, CompileError> {
+    file = unit.file();
+    ast = file.ast;
+    name = ast.member_name(member);
+    signature = ast.type_key(member);
+    method = ast.is_signature(signature);
+    invalid = error_at(DiagnosticCode.UnsupportedFFISignature(), ast.span(member));
+    method && !signature_member(ast, member) ? Res.Err(invalid)
+    !method && (ast.value(member) != ast.len() || ast.exported(ast.name(member)) ||
+        ast.type_parameters(ast.name(member)) != ast.len() ||
+        !(ast.is_immutable_parameter(ast.mutability(member)) || ast.is_mutable_marker(ast.mutability(member)))) ?
+        Res.Err(invalid)
+    result = method ? | true => ast.result(signature) | false => signature;
+    annotation = resolve_type_annotation(reader, file, unit.sources, read_type_at(ast, result), mode, true);
+    ty = reader.intern_type(annotation, ast.span(result)).try();
+    !method && ty.index == TypeCode.unit ? Res.Err(invalid)
+    start = reader.parameter_count();
+    receiver = owner.index != 0 ?
+        | true => reader.append_parameter(CheckedParameter(name: binding.symbol, type_id: owner))
+        | false => Res.Ok(void);
+    receiver.try();
+    method ? {
+        params = read_parameters(ast, signature);
+        args = collect_parameters(reader, unit.sources, file, params, params, mode).try();
+        js_callable(reader, unit.origin, name, binding, owner, start, ty, NativeAbi.JavaScriptMember())
+    }
+    !setter ? js_callable(reader, unit.origin, name, binding, owner, start, ty, NativeAbi.JavaScriptGet())
+    reader.append_parameter(CheckedParameter(name: name, type_id: ty)).try();
+    js_callable(reader, unit.origin, name, binding, owner, start, TypeId(index: TypeCode.unit), NativeAbi.JavaScriptSet())
+}
+
+js_callable = (table: MutPtr<SignatureBuilder>, origin: DeclarationOrigin, name: Span, binding: NativeBinding, owner: TypeId,
+               start: usize, returned: TypeId, abi: NativeAbi) Res<CheckedSignature, CompileError> {
+    arguments = Parameters(start: start, count: table.parameter_count() - start);
+    !js_signature(table, arguments, returned) ? Res.Err(error_at(DiagnosticCode.UnsupportedFFISignature(), name))
+    native = NativeBinding(header: binding.header, symbol: binding.symbol, abi: abi);
+    Res.Ok(callable_signature(name, arguments, returned, origin, false, owner, no_type(), 0, native))
+}
+
+// Capture the link identity while reading the declaration. No backend needs
+// to walk the syntax tree to recover it.
+nested_origin = (local: ImplSource, body: usize) DeclarationOrigin {
+    bodies = local.ast.expressions(local.text);
+    DeclarationOrigin.Nested(bodies.block(local.ast.body_root(body)).symbol_suffix)
+}
+
+collect_function* = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, declaration: CallableAst,
+                    nested: bool) Res<void, CompileError> {
+    nested && declaration.generic ? Res.Err(error_at(DiagnosticCode.UnsupportedGenericFunction(), declaration.span))
+    entry = nested ?
+        | true => read_callable(storage, sources, sources.local, declaration, ParameterMode.Definition(),
+            no_type(), nested_origin(sources.local, declaration.body))
+        | false => read_definition(storage, sources, declaration, no_type());
+    append_local_function(storage, sources, entry.try())
+}
+
+append_local_function = (storage: MutPtr<SignatureBuilder>, sources: ModuleSources, entry: CheckedSignature) Res<void, CompileError> {
+    entry.is_nested() ? storage.append_checked(sources.local.text, entry, AstId(index: 0))
+    name = entry.name;
+    method = entry.method_owner.index != 0;
+    storage.lookup_signature(sources, sources.local.text, name, entry.method_owner) ? .Some(_) =>
+        Res.Err(error_at(duplicate_function_code(method), name))
+    storage.append_checked(sources.local.text, entry, AstId(index: 0))
+}
+
+duplicate_function_code = (method: bool) DiagnosticCode {
+    method ? DiagnosticCode.DuplicateImplMethod()
+    DiagnosticCode.DuplicateFunction()
+}

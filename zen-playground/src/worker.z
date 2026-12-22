@@ -1,0 +1,72 @@
+{Reply, Preview} = @pkg.local.preview
+{has_export, call_main, mounted, call_pixel, allocate_frame, post_frame, reject_frame, post} = @pkg.local.runtime
+
+Limits = {
+    | max_rgb: usize = 0xffffff
+    | max_lines: usize = 100
+    | max_chars: usize = 4096
+    | truncated = "Console output limited to 100 lines."
+    | missing = "Export main*() to start this program."
+    | invalid = "pixel must return 0x000000 to 0xffffff."
+    | no_frame = "Unable to allocate preview frame."
+}
+
+start* = () void {
+    !has_export("main", 0) ? failed(Limits.missing)
+    result = call_main();
+    mounted() ? void
+    has_export("pixel", 3) ? render(0)
+    post(Reply.Result(), result)
+}
+
+failed* = (message: Slice<u8>) void { post(Reply.Error(), message) }
+line_limit* = () usize { Limits.max_chars }
+
+Console* = { lines: usize }
+
+new_console* = () Console { Console(lines: 0) }
+
+log* = (sink: MutPtr<Console>, line: Slice<u8>) void {
+    Limits.max_lines < sink.lines ? void
+    previous = sink.replace(Console(lines: sink.lines + 1));
+    previous.lines < Limits.max_lines ? post(Reply.Line(), line)
+    post(Reply.Line(), Limits.truncated)
+}
+
+Color = { rgb: usize }
+
+Frame = {
+    data: Res<OwnedPtr<u8>>,
+    // Zen records are little endian. The canvas expects RGBA.
+    write = (self: Frame, i: usize, bytes: Slice<u8>) Frame {
+        Frame(data: self.data.store_byte_unchecked(i, bytes[2])
+            .store_byte_unchecked(i + 1, bytes[1])
+            .store_byte_unchecked(i + 2, bytes[0])
+            .store_byte_unchecked(i + 3, 255))
+    },
+    invalid = (self: Frame) void {
+        self.data ? .Some(address) => reject_frame(Reply.Error(), Limits.invalid, address)
+        failed(Limits.no_frame)
+    }
+}
+
+render* = (frame: usize) void {
+    size = Preview.width * Preview.height * Preview.channels;
+    allocate_frame(size) ? .Some(address) => draw(frame, address, size)
+    failed(Limits.no_frame)
+}
+
+draw = (frame: usize, address: OwnedPtr<u8>, size: usize) void {
+    buffer ::= Frame(data: Res.Some(address));
+    i :: usize = 0;
+    while(i < size, {
+        pixel = i / Preview.channels;
+        rgb = call_pixel(pixel % Preview.width, pixel / Preview.width, frame);
+        Limits.max_rgb < rgb ? buffer.invalid()
+        color = Color(rgb: rgb);
+        buffer = buffer.write(i, record_bytes<Color>(color));
+        i = i + Preview.channels;
+    });
+    buffer.data ? .Some(bytes) => post_frame(Reply.Image(frame), bytes)
+    failed(Limits.no_frame)
+}

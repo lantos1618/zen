@@ -1,0 +1,11 @@
+count_lines* = (text: Slice<u8>) usize {
+    text.len() == 0 ? 0
+    newline = "\n";
+    lines ::= (text[text.len() - 1] != newline[0]).as_usize();
+    i :: usize = 0;
+    while(i < text.len(), {
+        lines = lines + (text[i] == newline[0]).as_usize();
+        i = i + 1;
+    });
+    lines
+}

@@ -1,0 +1,87 @@
+{BackendTrait, Dependencies, EmitScope, dependencies, failed_collection, unsupported_body} = @pkg.local.backend
+{SignatureTable} = @pkg.local.signature_table
+{CompileError} = @pkg.local.diagnostic
+{Artifact} = @pkg.local.artifact
+{LoweredBody, IndexedBody, ConstantPool, constant_pool, constant_view} = @pkg.local.ir
+{DynVec} = @pkg.local.mem
+{load_definition} = @pkg.local.ir_input
+
+Emission*<B: BackendTrait> = { target:: B, calls:: Dependencies }
+
+emission* = <B: BackendTrait>(target: B, table: Ptr<SignatureTable>, scope: EmitScope) Emission<B> {
+    Emission<B>(target: target, calls: dependencies(table, scope))
+}
+
+cancel = <B: BackendTrait>(state: Emission<B>, error: CompileError) Res<Artifact, CompileError> {
+    state.target.release();
+    state.calls.release();
+    Res.Err(error)
+}
+
+emit_checked = <B: BackendTrait>(state: MutPtr<Emission<B>>, table: Ptr<SignatureTable>, index: usize,
+                            body: Ptr<LoweredBody>, follow: bool) Res<CompileError> {
+    scope = state.calls.scope;
+    !state.target.supports(table, index, body) ? unsupported_body(scope, body, index)
+    follow && !state.calls.collect(body) ? failed_collection(scope)
+    state.target.emit(table, index, body)
+}
+
+emit_body = <B: BackendTrait>(state: MutPtr<Emission<B>>, table: Ptr<SignatureTable>, index: usize,
+                         input: IndexedBody, follow: bool, bytes: Slice<u8>, rows: Slice<u8>, count: usize) Res<CompileError> {
+    body = input.bind(table, index, constant_view(bytes, rows, count));
+    status = emit_checked<B>(state, table, index, body, follow);
+    body.release();
+    status
+}
+
+emit_definition = <B: BackendTrait>(state: MutPtr<Emission<B>>, table: Ptr<SignatureTable>,
+                               index: usize, follow: bool, pool: MutPtr<ConstantPool>) Res<CompileError> {
+    load_definition(table, index, state.calls.scope, pool) ?
+        | .Ok(body) => emit_pooled<B>(state, table, index, body, follow, pool)
+        | .Err(error) => Res.Some(error)
+}
+
+emit_pooled = <B: BackendTrait>(state: MutPtr<Emission<B>>, table: Ptr<SignatureTable>, index: usize,
+                              body: IndexedBody, follow: bool, pool: MutPtr<ConstantPool>) Res<CompileError> {
+    pool.len() == 0 ? emit_body<B>(state, table, index, body, follow, "", "", 0)
+    data = pool.take_data();
+    rows = pool.take_rows();
+    status = emit_body<B>(state, table, index, body, follow, data.slice(), rows.slice(), pool.len());
+    pool.resume(data, rows);
+    status
+}
+
+// Each emission gets its own pool, including nested @meta calls.
+run* = <B: BackendTrait>(input: Emission<B>, table: Ptr<SignatureTable>) Res<Artifact, CompileError> {
+    pool ::= constant_pool(table.mem());
+    result = run_in_pool<B>(input, table, pool);
+    pool.release();
+    result
+}
+
+run_in_pool = <B: BackendTrait>(input: Emission<B>, table: Ptr<SignatureTable>, pool: MutPtr<ConstantPool>) Res<Artifact, CompileError> {
+    state ::= input;
+    scope = state.calls.scope;
+    state.calls.prepare(table) ? .Some(error) => cancel<B>(state, error)
+    follow = !scope.embedded() || state.target.include_callees();
+    fn ::= state.calls.next_definition(table, 0);
+    while(!fn.done, {
+        emit_definition<B>(state, table, fn.index, follow, pool) ? .Some(error) => cancel<B>(state, error)
+        fn = state.calls.next_definition(table, fn.next);
+    });
+    data = pool.take_data();
+    rows = pool.take_rows();
+    output = finish_emission<B>(state, table, data.slice(), rows.slice(), pool.len());
+    data.release();
+    rows.release();
+    output
+}
+
+finish_emission = <B: BackendTrait>(state: Emission<B>, table: Ptr<SignatureTable>,
+                                  bytes: Slice<u8>, rows: Slice<u8>, count: usize) Res<Artifact, CompileError> {
+    target = state.target;
+    calls = state.calls.with_constants(constant_view(bytes, rows, count));
+    result = target.finish(table, calls);
+    calls.release();
+    result
+}

@@ -1,0 +1,8 @@
+bad = (bytes: Slice<u8>) u8 {
+    offset :: usize = 0;
+    while(offset < bytes.len(), {
+        byte = bytes[offset];
+        offset = offset + 1;
+    });
+    byte
+}

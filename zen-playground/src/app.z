@@ -1,0 +1,319 @@
+{Reply, Preview} = @pkg.local.preview
+{status, line, clear_console, panels, show_code, compile, start_worker, stop_worker,
+ arm_timeout, cancel_timeout, cancel_tick, schedule_tick, request_frame, paint, playback,
+ set_layout, start_wide, select_range, reduced_motion, visible, restore_files, file_count,
+ file_names, file_content, current_file, original_file, concat, show_file, create_file, delete_file,
+ FileAction, ask, warn} = @pkg.local.browser
+{Project, available} = @pkg.local.project
+{equal} = @pkg.std.bytes
+{diagnostic, utf16} = @pkg.local.editor
+
+insert: (value: Slice<u8>) void = ffi(js.import("editor", "insert"))
+
+Settings = {
+    | run_key = "Enter"
+    | close_key = "Escape"
+    | indent_key = "Tab"
+    | indent = "    "
+    | context_lines: usize = 3
+    | preview = "preview"
+    | web = "web"
+    | timeout_ms: usize = 3000
+    | frame_ms: usize = 50
+    | initial_source = "answer* = () usize { 42 }\n"
+}
+
+Text = {
+    | show_editor = "Show code"
+    | expand = "Hide code"
+    | ok = "ok"
+    | error = "error"
+    | dirty = "dirty"
+    | edited = "Edited · Run to update"
+    | loading = "Loading output…"
+    | shared = "Shared build"
+    | compiled = "✓ Built project in "
+    | starting = "Starting…"
+    | ready = "Web preview"
+    | failed = "Error"
+    | timeout = "Program stopped after 3 seconds. Check for an infinite loop."
+    | result = "main() → "
+    | play = "Play animation"
+    | pause = "Pause animation"
+    | create = "New module name"
+    | add_button = "Add module"
+    | remove_button = "Remove file"
+    | reset_button = "Reset project"
+    | discard = "Discard saved source edits for this example?"
+    | remove = "Remove the active file from this project?"
+    | invalid = "Use a unique module name, such as helpers."
+    | select = "Output selected"
+    | copied = "Output copied"
+}
+
+// Compile replies can arrive after a new request or an edit. Keep the
+// displayed animation independent of the source revision being edited.
+Build* = { revision: usize, preview: bool, dirty: bool }
+Frame* = | Empty | Image: usize
+Animation* = {
+    frame: Frame, paused: bool,
+
+    next = (self: Animation) void {
+        cancel_tick();
+        (self.paused || !visible()) ? void
+        self.frame ? | .Image(_) => schedule_tick(Settings.frame_ms) | .Empty => void
+    },
+
+    controls = (self: Animation) void {
+        self.paused ? playback(Text.play, "#play")
+        playback(Text.pause, "#pause")
+    },
+}
+Layout* = { wide: bool }
+Session* = { running: bool }
+App* = {
+    build:: Build, animation:: Animation, layout:: Layout, session:: Session,
+
+    stop = (self: MutPtr<App>) void {
+        cancel_tick();
+        cancel_timeout();
+        stop_worker();
+        self.session.replace(Session(running: false));
+        self.animation.replace(Animation(frame: Frame.Empty(), paused: true));
+    },
+
+    prepare = (self: MutPtr<App>, restart: bool) void {
+        self.session.running && !restart && !self.build.dirty ? void
+        self.stop()
+    },
+
+    dirty = (self: MutPtr<App>) void {
+        self.build.replace(Build(revision: self.build.revision + 1, preview: self.build.preview, dirty: true));
+        status(Text.edited, Text.dirty)
+    },
+}
+
+init* = () App {
+    App(layout: Layout(wide: false), build: Build(revision: 0, preview: true, dirty: false), session: Session(running: false),
+        animation: Animation(frame: Frame.Empty(), paused: true))
+}
+
+preview* = (app: MutPtr<App>) void { run(app, Settings.preview, true) }
+
+// Inspecting generated code leaves the session running. Run, source
+// changes and optimization changes start a fresh worker.
+run* = (app: MutPtr<App>, target: Slice<u8>, restart: bool) void {
+    app.prepare(restart);
+    preview = equal(target, Settings.preview);
+    id = app.build.revision + 1;
+    app.build.replace(Build(revision: id, preview: preview, dirty: false));
+    clear_console();
+    status(Text.loading, "");
+    preview ? compile(id, target, Settings.web)
+    compile(id, target, target)
+}
+
+fail* = (app: MutPtr<App>, message: Slice<u8>) void {
+    app.stop();
+    report(message)
+}
+
+report = (message: Slice<u8>) void {
+    panels(false, false, true);
+    status(Text.failed, Text.error);
+    line("", message, Text.error);
+    diagnostic(message)
+}
+
+compiled* = (app: MutPtr<App>, revision: usize, success: bool, text: Slice<u8>, elapsed: Slice<u8>) void {
+    revision != app.build.revision ? void
+    // Unsupported imports in another backend leave the live preview intact.
+    !success && !app.build.preview ? report(text)
+    !success ? fail(app, text)
+    panels(false, !app.build.preview, app.build.preview && !app.session.running);
+    !app.build.preview ? emit_code(text, elapsed)
+    app.session.running ? ready(app.build)
+    elapsed.len() != 0 ? { line(Text.compiled, elapsed, Text.ok); start(app, text) }
+    start(app, text)
+}
+
+start = (app: MutPtr<App>, text: Slice<u8>) void {
+    status(Text.starting, "");
+    app.animation.replace(Animation(frame: Frame.Empty(), paused: reduced_motion()));
+    app.animation.controls();
+    arm_timeout(Settings.timeout_ms);
+    start_worker(text)
+}
+
+emit_code = (text: Slice<u8>, elapsed: Slice<u8>) void {
+    show_code(text);
+    elapsed.len() == 0 ? status(Text.shared, Text.ok)
+    status(elapsed, Text.ok)
+}
+
+session_command* = () void { arm_timeout(Settings.timeout_ms) }
+
+session_reply* = (app: MutPtr<App>) void {
+    cancel_timeout();
+    app.session.running ? void
+    app.session.replace(Session(running: true));
+    !app.build.preview ? void
+    panels(false, false, false);
+    ready(app.build)
+}
+
+ready = (build: Build) void {
+    build.dirty ? void
+    status(Text.ready, Text.ok)
+}
+
+receive* = (app: MutPtr<App>, reply: Reply, bytes: Slice<u8>) void {
+    reply ?
+        | .Error => fail(app, bytes)
+        | .Result => result(app, bytes)
+        | .Line => line("", bytes, "")
+        | .Image(number) => frame(app, number, bytes)
+}
+
+result = (app: MutPtr<App>, value: Slice<u8>) void {
+    app.stop();
+    ready(app.build);
+    value.len() != 0 ? line(Text.result, value, "")
+    void
+}
+
+timeout* = (app: MutPtr<App>) void { fail(app, Text.timeout) }
+
+frame = (app: MutPtr<App>, number: usize, data: Slice<u8>) void {
+    cancel_timeout();
+    paint(number, data, Preview.width, Preview.height);
+    previous = app.animation.replace(Animation(frame: Frame.Image(number), paused: app.animation.paused));
+    app.animation.next();
+    previous.frame ? | .Image(_) => void | .Empty => first_frame(app.build)
+}
+
+first_frame = (build: Build) void {
+    ready(build);
+    panels(true, false, true);
+    line("", "pixel(x, y, frame) → 160 × 96", "info")
+}
+
+toggle* = (app: MutPtr<App>) void {
+    app.animation.replace(Animation(frame: app.animation.frame, paused: !app.animation.paused));
+    app.animation.controls();
+    app.animation.next()
+}
+
+visibility* = (app: Ptr<App>) void { app.animation.next() }
+
+send_frame = (number: usize) void {
+    arm_timeout(Settings.timeout_ms);
+    request_frame(number)
+}
+
+tick* = (app: Ptr<App>) void {
+    app.animation.frame ? | .Image(number) => send_frame(number + 1) | .Empty => void
+}
+
+rewind* = (app: Ptr<App>) void {
+    cancel_tick();
+    app.animation.frame ? | .Image(_) => send_frame(0) | .Empty => void
+}
+
+layout = (app: MutPtr<App>, wide: bool) void {
+    app.layout.replace(Layout(wide: wide));
+    wide ? set_layout(true, Text.show_editor, "#source-icon")
+    set_layout(false, Text.expand, "#expand-icon")
+}
+
+expand* = (app: MutPtr<App>) void { layout(app, !app.layout.wide) }
+
+// The return value tells the host whether to suppress the default key action.
+key* = (app: MutPtr<App>, name: Slice<u8>, command: bool, shift: bool, editing: bool) bool {
+    command && equal(name, Settings.run_key) ? run_shortcut(app)
+    equal(name, Settings.close_key) ? close_output(app)
+    !editing || shift || !equal(name, Settings.indent_key) ? false
+    insert(Settings.indent);
+    true
+}
+
+run_shortcut = (app: MutPtr<App>) bool { preview(app); true }
+close_output = (app: MutPtr<App>) bool { layout(app, false); false }
+
+jump* = (app: MutPtr<App>, file: Slice<u8>, content: Slice<u8>, start: usize, end: usize, row: usize) void {
+    layout(app, false);
+    open_file(file);
+    top :: usize = row < Settings.context_lines ? | true => 0 | false => row - Settings.context_lines;
+    select_range(utf16(content, start), utf16(content, end), top)
+}
+
+open_file* = (name: Slice<u8>) void {
+    show_file(name, !original_file(name), file_count() < Project.max_files)
+}
+
+load* = (app: MutPtr<App>) void {
+    open_file(Project.main);
+    layout(app, start_wide());
+    preview(app)
+}
+
+// Compare the actual draft with its original. Undo can restore the original even
+// if the displayed build still needs refreshing.
+files_changed = () bool {
+    !equal(file_names(false), file_names(true)) ? true
+    i :: usize = 0;
+    count = file_count();
+    while(i < count, {
+        !equal(file_content(false, i), file_content(true, i)) ? true
+        i = i + 1;
+    });
+    false
+}
+
+reset* = (app: MutPtr<App>) void {
+    files_changed() ? ask(FileAction.Reset(), Text.discard, Text.reset_button, false)
+    load(app)
+}
+
+add* = () void { ask(FileAction.Add(), Text.create, Text.add_button, true) }
+remove* = () void { ask(FileAction.Remove(), Text.remove, Text.remove_button, false) }
+
+submit* = (app: MutPtr<App>, action: FileAction, name: Slice<u8>) bool {
+    action ?
+        | .Add => add_module(app, name)
+        | .Remove => remove_file(app)
+        | .Reset => reset_project(app)
+}
+
+reset_project = (app: MutPtr<App>) bool { restore_files(); load(app); true }
+invalid_name = () bool { warn(Text.invalid); false }
+
+add_module = (app: MutPtr<App>, name: Slice<u8>) bool {
+    n = name.len();
+    1 < n && name[n - 2] == '.' && name[n - 1] == 'z' ? add_file(app, name)
+    add_file(app, concat(name, ".z"))
+}
+
+add_file = (app: MutPtr<App>, name: Slice<u8>) bool {
+    (!available(file_names(false), name) || !(file_count() < Project.max_files)) ? invalid_name()
+    create_file(name, Settings.initial_source);
+    open_file(name);
+    app.dirty();
+    true
+}
+
+remove_file = (app: MutPtr<App>) bool {
+    name = current_file();
+    original_file(name) ? false
+    delete_file(name);
+    open_file(Project.main);
+    app.dirty();
+    true
+}
+
+edited* = (app: MutPtr<App>) void { app.dirty() }
+
+copied* = (success: bool) void {
+    success ? status(Text.copied, Text.ok)
+    status(Text.select, "")
+}

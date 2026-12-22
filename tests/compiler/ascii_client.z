@@ -1,0 +1,39 @@
+{AsciiTrait, between, parse_decimal} = @pkg.std.ascii
+{equal} = @pkg.std.bytes
+
+has_value = (result: Res<usize>, expected: usize) bool {
+    result ? | .Some(n) => n == expected | .None => false
+}
+
+missing = (result: Res<usize>) bool { result ? | .Some(_) => false | .None => true }
+
+numbers = () bool {
+    has_value('F'.ascii_hex_value(), 15) && has_value('a'.ascii_hex_value(), 10) &&
+    has_value('0'.ascii_hex_value(), 0) && missing('G'.ascii_hex_value()) &&
+    '9'.is_ascii_hex_digit() && 'f'.is_ascii_hex_digit() && !'g'.is_ascii_hex_digit() &&
+    has_value(parse_decimal("x005y", 1, 4, 5), 5) && has_value(parse_decimal("0", 0, 1, 0), 0) &&
+    missing(parse_decimal("1", 0, 1, 0)) && missing(parse_decimal("12", 0, 2, 11)) &&
+    missing(parse_decimal("2x", 0, 2, 99)) && missing(parse_decimal("", 0, 0, 0)) &&
+    missing(parse_decimal("42", 1, 0, 42)) && missing(parse_decimal("42", 0, 3, 42)) &&
+    has_value(parse_decimal("18446744073709551615", 0, 20, 0xffffffffffffffff), 0xffffffffffffffff) &&
+    missing(parse_decimal("18446744073709551616", 0, 20, 0xffffffffffffffff))
+}
+
+check = () bool {
+    high: u8 = 0xe2;
+    between(0, 0, 0) && between(0xff, 0, 0xff) && !between('A', 'B', 'Z') &&
+    'A'.to_ascii_lower() == 'a' && 'Z'.to_ascii_lower() == 'z' && '['.to_ascii_lower() == '[' &&
+    high.to_ascii_lower() == high && !high.is_ascii_alphanumeric() && missing(high.ascii_hex_value()) &&
+    '0'.is_ascii_digit() && '9'.is_ascii_digit() && !'/'.is_ascii_digit() && !':'.is_ascii_digit() &&
+    'A'.is_ascii_upper() && 'Z'.is_ascii_upper() && !'a'.is_ascii_upper() && !high.is_ascii_upper() &&
+    'a'.is_ascii_letter() && 'Z'.is_ascii_letter() && !'@'.is_ascii_letter() && !'['.is_ascii_letter() &&
+    'q'.is_ascii_alphanumeric() && '0'.is_ascii_alphanumeric() && !'_'.is_ascii_alphanumeric() &&
+    equal("abc", "abc") && equal("", "") &&
+    !equal("abc", "ab") && !equal("a", "b")
+}
+
+main* = () u8 {
+    !numbers() ? 2
+    check() ? 0
+    1
+}

@@ -1,0 +1,54 @@
+{Span} = @pkg.local.syntax
+
+Flag = { | debug = "-g" | off = "-O0" | standard = "-O1" | native = "-O2"
+         | macos = "--target-os=macos" | linux = "--target-os=linux"
+         | web = "--target-os=web" | windows = "--target-os=windows" }
+
+// The unflagged build retains constant folding and register allocation.
+// All levels verify ownership and preserve checked arithmetic.
+compiler_build = () BuildOptions { BuildOptions(optimization: Optimization.Standard(), target_os: TargetOs.Posix(), debug: false) }
+
+// Native packages have a concrete host ABI. Standalone emission retains
+// the portable default unless an explicit target is supplied.
+package_build = (target: Slice<u8>) BuildOptions {
+    end :: usize = 0;
+    while(end < target.len() && target[end] != '_', { end = end + 1; });
+    name = Span(begin: 0, end: end);
+    options = compiler_build();
+    name.matches(target, "macos") ? options.with_target_os(TargetOs.MacOS())
+    name.matches(target, "linux") ? options.with_target_os(TargetOs.Linux())
+    name.matches(target, "web") ? options.with_target_os(TargetOs.Web())
+    options
+}
+
+build_flag = (options: BuildOptions, token: Slice<u8>) Res<BuildOptions> {
+    name = Span(begin: 0, end: token.len());
+    name.matches(token, Flag.debug) ? Res.Some(BuildOptions(optimization: options.optimization, target_os: options.target_os, debug: true))
+    name.matches(token, Flag.off) ? Res.Some(options.with_optimization(Optimization.Off()))
+    name.matches(token, Flag.standard) ? Res.Some(options.with_optimization(Optimization.Standard()))
+    name.matches(token, Flag.native) ? Res.Some(options.with_optimization(Optimization.Native()))
+    name.matches(token, Flag.macos) ? Res.Some(options.with_target_os(TargetOs.MacOS()))
+    name.matches(token, Flag.linux) ? Res.Some(options.with_target_os(TargetOs.Linux()))
+    name.matches(token, Flag.web) ? Res.Some(options.with_target_os(TargetOs.Web()))
+    name.matches(token, Flag.windows) ? Res.Some(options.with_target_os(TargetOs.Windows()))
+    Res.None()
+}
+
+optimize_ir = (level: Optimization) bool { level ? | .Off => false | _ => true }
+optimize_arm64 = (level: Optimization) bool { level ? | .Native => true | _ => false }
+
+BuildOptions.impl(BuildOptionsTrait, {
+    with_optimization = (self: BuildOptions, level: Optimization) BuildOptions {
+        BuildOptions(optimization: level, target_os: self.target_os, debug: self.debug)
+    },
+    with_target_os = (self: BuildOptions, os: TargetOs) BuildOptions {
+        BuildOptions(optimization: self.optimization, target_os: os, debug: self.debug)
+    },
+    ir_options = (self: BuildOptions) IrOptions {
+        enabled = optimize_ir(self.optimization);
+        IrOptions(propagate_constants: enabled, fold_constants: enabled)
+    },
+    arm64_options = (self: BuildOptions) Arm64Options {
+        Arm64Options(allocate_registers: optimize_ir(self.optimization), native: optimize_arm64(self.optimization), debug: self.debug)
+    },
+})

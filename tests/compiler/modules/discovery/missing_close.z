@@ -1,0 +1,4 @@
+log: (text: Slice<u8>) void = ffi(js.import("console", "log")
+
+/* One */ // Two
+x = () usize { 1 }

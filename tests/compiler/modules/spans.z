@@ -1,0 +1,5 @@
+Span* = { begin*: usize, end*: usize }
+
+make_span* = (begin: usize, end: usize) Span {
+    Span(begin: begin, end: end)
+}

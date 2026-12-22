@@ -1,0 +1,12 @@
+{FileIdentity} = @pkg.local.output_file
+{CompilerOptions, DriverSource, ModuleInput} = @pkg.local.package_host
+
+borrow_interface*: (cache: usize, source: MutPtr<DriverSource>) bool
+cache_interface*: (cache: usize, source: MutPtr<DriverSource>) bool
+identify_file*: (file: usize) FileIdentity
+adjacent_header*: (input: usize) Res<usize>
+
+open_inspection*: (options: Ptr<CompilerOptions>) usize
+inspection_catalog*: (sink: usize, catalog: DriverSource) void
+inspection_note*: (sink: usize) usize
+inspection_import_error*: (sink: usize) bool

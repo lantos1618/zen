@@ -1,0 +1,74 @@
+{Span, empty_span} = @pkg.local.syntax
+{target} = @pkg.builtin
+
+read_once: (fd: i32, address: usize, capacity: usize) usize = ffi(.Buffer, c.symbol("unistd.h", "read"))
+write_once: (fd: usize, bytes: Slice<u8>, offset: usize, length: usize) usize =
+    ffi(.ByteRange, c.symbol("unistd.h", "write"))
+last_error: () i32 = target.os ?
+    | .MacOS => ffi(.Load, c.symbol("errno.h", "__error"))
+    | .Linux => ffi(.Load, c.symbol("errno.h", "__errno_location"))
+    | _ => ffi(.Value, c.symbol("errno.h", "errno"))
+
+Io = {
+    | max_fd: usize = 0x7fffffff
+    | max_count: usize = 0x7fffffffffffffff
+    | error: usize = 0xffffffffffffffff
+    | interrupted: i32 = 4
+    | io_error: i32 = 5
+    | invalid: i32 = 22
+    | read_bias: usize = 1
+    | read_failed: usize = 0
+}
+
+interrupted = (count: usize) bool { count == Io.error && last_error() == Io.interrupted }
+
+// The C driver owns the destination. A biased count distinguishes EOF from a failed read.
+read_chunk* = (fd: i32, address: usize, capacity: usize) usize {
+    (fd < 0 || address == 0 || capacity == 0 || Io.max_count < capacity) ? Io.read_failed
+    count ::= read_once(fd, address, capacity);
+    while(interrupted(count), { count = read_once(fd, address, capacity); });
+    capacity < count ? Io.read_failed
+    count + Io.read_bias
+}
+
+write_output* = (fd: usize, bytes: Slice<u8>) bool {
+    write_status(fd, bytes) == 0
+}
+
+// Capture errno in the writing thread before freeing buffers or closing files.
+write_status* = (fd: usize, bytes: Slice<u8>) i32 {
+    (Io.max_fd < fd || Io.max_count < bytes.len()) ? Io.invalid
+    offset :: usize = 0;
+    while(offset < bytes.len(), {
+        remaining = bytes.len() - offset;
+        count ::= write_once(fd, bytes, offset, remaining);
+        while(interrupted(count), { count = write_once(fd, bytes, offset, remaining); });
+        count == Io.error ? last_error()
+        (count == 0 || remaining < count) ? Io.io_error
+        offset = offset + count;
+    });
+    0
+}
+
+PathSuffix = { | header = ".zh" | source = ".z" | separator: u8 = 0x2f }
+
+has_suffix = (path: Slice<u8>, suffix: Slice<u8>) bool {
+    end = path.len();
+    !(end < suffix.len()) && Span(begin: end - suffix.len(), end: end).matches(path, suffix)
+}
+
+// A path without the implementation suffix has no adjacent header candidate.
+source_stem* = (path: Slice<u8>) usize {
+    path.has_suffix(PathSuffix.source) ? path.len() - PathSuffix.source.len()
+    path.len()
+}
+
+header_suffix* = () Slice<u8> { PathSuffix.header }
+
+interface_name* = (path: Slice<u8>) Span {
+    !path.has_suffix(PathSuffix.header) ? empty_span()
+    end = path.len() - PathSuffix.header.len();
+    start ::= end;
+    while(start != 0 && path[start - 1] != PathSuffix.separator, { start = start - 1; });
+    Span(begin: start, end: end)
+}

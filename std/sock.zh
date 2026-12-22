@@ -1,0 +1,94 @@
+{Allocation, AllocatorTrait, DynVec} = @pkg.std.mem
+{WriterTrait} = @pkg.std.io
+{FileDescriptor, OwnedDescriptor, ReadChunk, ReaderTrait, adopt_descriptor_unchecked} = @pkg.std.os
+{sock_received} = @pkg.std.sock_native
+
+AddressFamily* = | IPv4 | IPv6
+SocketKind* = | Stream | Datagram
+Shutdown* = | Read | Write | Both
+
+// Put the descriptor in nonblocking mode before using try_* methods. Darwin
+// can block a send on a full socket even with MSG_DONTWAIT.
+// Bytes reports the transferred prefix. WouldBlock means retry on readiness.
+// Closed is stream EOF. An empty request returns Bytes(0).
+SocketProgress* = | Bytes: usize | WouldBlock | Closed | Failed
+AcceptError* = | Retry | Failed
+
+// Check fd.valid() after opening a socket. Close each live descriptor once.
+// A successful mailbox handoff transfers that responsibility to the receiver.
+Socket* = { fd*: FileDescriptor }
+// Parse one to five decimal digits, including 0 and 99999. The caller may
+// retain an out-of-range number for diagnostics before validating a port.
+parse_port_number*: (text: Slice<u8>) Res<usize>
+// A valid TCP or UDP port is at most 65535. Zero requests an ephemeral port.
+parse_port*: (text: Slice<u8>) Res<usize>
+open_socket*: (family: AddressFamily, kind: SocketKind) Socket
+listen_local*: (port: usize, backlog: i32) Socket
+
+Socket.impl(ReaderTrait, {
+    read_into*: (self: Socket, storage: Allocation) Res<ReadChunk, Allocation>
+})
+
+Socket.impl(WriterTrait, {
+    write_some*: (self: Socket, text: Slice<u8>, start: usize, length: usize) Res<usize>
+})
+
+SocketTrait*<T> = {
+    port: (self: T) usize,
+    accept: (self: T) Res<OwnedDescriptor>,
+    try_accept: (self: T) Res<OwnedDescriptor, AcceptError>,
+    write: (self: T, text: Slice<u8>) bool,
+    write_range: (self: T, text: Slice<u8>, start: usize, length: usize) bool,
+    try_write: (self: T, text: Slice<u8>, start: usize, length: usize) SocketProgress,
+    shutdown: (self: T, mode: Shutdown) bool,
+    finish: (self: T) void,
+    close: (self: T) void
+}
+
+Socket.impl(SocketTrait, {
+    port*: (self: Socket) usize,
+    // The caller owns each accepted descriptor. try_accept distinguishes an
+    // empty queue (Retry) from a persistent error (Failed).
+    accept*: (self: Socket) Res<OwnedDescriptor>,
+    try_accept*: (self: Socket) Res<OwnedDescriptor, AcceptError>,
+    write*: (self: Socket, text: Slice<u8>) bool,
+    write_range*: (self: Socket, text: Slice<u8>, start: usize, length: usize) bool,
+    try_write*: (self: Socket, text: Slice<u8>, start: usize, length: usize) SocketProgress,
+    shutdown*: (self: Socket, mode: Shutdown) bool,
+    // finish shuts down writes and discards queued input before closing.
+    finish*: (self: Socket) void,
+    close*: (self: Socket) void
+})
+
+// Only a positive count acquires a receive buffer. Return it after appending,
+// even on failure. These hooks support generic vector methods.
+receive_unchecked*: (fd: FileDescriptor, limit: usize, wait: bool) usize
+try_receive_unchecked*: (fd: FileDescriptor, limit: usize) SocketProgress
+release_receive_unchecked*: () void
+
+// Append up to limit bytes with the caller's allocator.
+// EOF, errors and a zero limit return false.
+read* = <A: AllocatorTrait>(self: Socket, out: MutPtr<DynVec<A>>, limit: usize) bool {
+    limit == 0 ? false
+    count = receive_unchecked(self.fd, limit, true);
+    count != 0 && out.append_received(count)
+}
+
+// Bytes counts newly appended data. If allocation fails after a receive,
+// Failed leaves the vector intact but the socket has consumed those bytes.
+try_read* = <A: AllocatorTrait>(self: Socket, out: MutPtr<DynVec<A>>, limit: usize) SocketProgress {
+    limit == 0 ? SocketProgress.Bytes(0)
+    result = try_receive_unchecked(self.fd, limit);
+    result ? | .Bytes(n) => append_progress<A>(out, n) | _ => result
+}
+
+append_progress = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, count: usize) SocketProgress {
+    out.append_received(count) ? SocketProgress.Bytes(count)
+    SocketProgress.Failed()
+}
+
+append_received = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, count: usize) bool {
+    appended = out.append_range_into(sock_received(), 0, count);
+    release_receive_unchecked();
+    appended
+}

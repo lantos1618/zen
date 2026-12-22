@@ -1,0 +1,25 @@
+{DynVec, SystemAllocator} = @pkg.local.mem
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{empty_span} = @pkg.local.syntax
+{write_status} = @pkg.local.zen_host_file
+
+// Own the completed bytes until the driver writes them or embeds a copy.
+Artifact* = {
+    bytes: DynVec<SystemAllocator>,
+
+    into_bytes* = (output: Artifact) DynVec<SystemAllocator> { output.bytes },
+    release* = (output: Artifact) void { output.bytes.release() },
+
+    write_to* = (output: Artifact, fd: usize) i32 {
+        status = write_status(fd, output.bytes.slice());
+        output.release();
+        status
+    },
+
+    flush* = (output: Artifact, fd: usize) Res<CompileError> {
+        output.write_to(fd) == 0 ? Res.None()
+        Res.Some(error_at(DiagnosticCode.WriteFailed(), empty_span()))
+    },
+}
+
+artifact* = (bytes: DynVec<SystemAllocator>) Artifact { Artifact(bytes: bytes) }

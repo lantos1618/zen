@@ -1,0 +1,11 @@
+// Single-precision math shared by native, JavaScript and shader code.
+sin*: (x: f32) f32
+cos*: (x: f32) f32
+sqrt*: (x: f32) f32
+abs*: (x: f32) f32
+floor*: (x: f32) f32
+exp*: (x: f32) f32
+log*: (x: f32) f32
+min*: (x: f32, y: f32) f32
+max*: (x: f32, y: f32) f32
+atan2*: (y: f32, x: f32) f32

@@ -1,0 +1,3 @@
+Left = { right: Right }
+Right = { left: Left }
+probe = () u8 { 0 }

@@ -1,0 +1,2 @@
+{Token} = @pkg.local.token
+Box* = { token*: Token }

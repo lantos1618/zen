@@ -1,0 +1,6 @@
+// The driver owns argv and the captured bytes. Read diagnostics before
+// starting the next captured process.
+argument*: (index: usize) Slice<u8>
+// Negative for a launcher error, zero for success, positive for child failure.
+spawn*: (command: Slice<u8>, capture: bool) i32
+diagnostics*: () Slice<u8>

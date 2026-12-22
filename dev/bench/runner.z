@@ -1,0 +1,75 @@
+{spawn, diagnostics} = @pkg.local.os
+{write} = @pkg.local.os_posix
+
+// The runner targets Darwin arm64. Keep the same raw clock as the compiler.
+Darwin = { | monotonic_raw: i32 = 4 }
+clock_ns: (clock: i32) usize = ffi(c.symbol("time.h", "clock_gettime_nsec_np"))
+put: (byte: u8) usize = ffi(c.symbol("stdio.h", "putchar"))
+
+monotonic_ns* = () usize { clock_ns(Darwin.monotonic_raw) }
+
+print_text* = (text: Slice<u8>) void {
+    i :: usize = 0;
+    while(i < text.len(), {
+        put(text[i]);
+        i = i + 1;
+    });
+}
+
+print_number* = (value: usize, width: usize) void {
+    digits = "0123456789";
+    divisor :: usize = 1;
+    count :: usize = 1;
+    while(9 < value / divisor, {
+        divisor = divisor * 10;
+        count = count + 1;
+    });
+    while(count < width, {
+        put(digits[0]);
+        count = count + 1;
+    });
+    while(divisor != 0, {
+        put(digits[value / divisor % 10]);
+        divisor = divisor / 10;
+    });
+}
+
+// strndup receives the pointer and length of a native byte slice. The C
+// strings stay local to this call, since setenv copies both strings.
+duplicate: (text: Slice<u8>) usize = ffi(c.symbol("string.h", "strndup"))
+release: (address: usize) void = ffi(c.symbol("stdlib.h", "free"))
+set_variable: (name: usize, value: usize, overwrite: i32) i32 = ffi(c.symbol("stdlib.h", "setenv"))
+unset_variable: (name: usize) i32 = ffi(c.symbol("stdlib.h", "unsetenv"))
+
+environment* = (key: Slice<u8>, value: Slice<u8>) bool {
+    name = duplicate(key);
+    name == 0 ? false
+    text :: usize = value.len() == 0 ? | true => 0 | false => duplicate(value);
+    ok = value.len() == 0 ?
+        | true => unset_variable(name) == 0
+        | false => text != 0 && set_variable(name, text, 1) == 0;
+    release(text);
+    release(name);
+    ok
+}
+
+report_error = (text: Slice<u8>) bool {
+    offset :: usize = 0;
+    while(offset < text.len(), {
+        count = write(2, text, offset) ? | .Some(n) => n | .None => 0;
+        count == 0 ? false
+        offset = offset + count;
+    });
+    true
+}
+
+launch* = (command: Slice<u8>, capture: bool) bool {
+    status = spawn(command, capture);
+    status < 0 ? false
+    status == 0 ? true
+    report_error("Failed running ");
+    report_error(command);
+    report_error("\n");
+    capture ? { report_error(diagnostics()); false }
+    false
+}

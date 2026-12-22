@@ -1,2 +1,0 @@
-Unused = { value :: u8 = 300 }
-main = () {}

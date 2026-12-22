@@ -1,8 +1,0 @@
-// MUST FAIL: an enum's variants joined by `,`. In a body `|` joins an
-// enum's variants and `,` a struct's fields, and a payload is written
-// `Circle: Circle`, so `Circle(Circle),` is neither a variant nor a field.
-Shape* = {
-    Circle(Circle),
-    Rect(Rect),
-    Unit
-}

@@ -1,0 +1,90 @@
+{Head} = @pkg.local.http_policy
+{problem, respond} = @pkg.local.reply
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.std.mem
+{append_text, append_bytes} = @pkg.std.io
+{from_word_unchecked} = @pkg.std.atomic_words
+{HttpStatus} = @pkg.std.http
+{equal_range} = @pkg.std.bytes
+{AsciiTrait} = @pkg.std.ascii
+
+Morph = {
+    | endpoint = "https://api.morphllm.com/v1/chat/completions"
+    | bearer = "Bearer "
+    | authorization = "Authorization: "
+    | connect_seconds: usize = 10
+    | seconds: usize = 80
+    | reply_limit: usize = 1048576
+    | token_limit: usize = 256
+    | forbidden = "Open the playground locally to use Morph."
+    | invalid = "Expected a Bearer API key."
+    | failed = "Morph request failed."
+    | json = "application/json"
+}
+
+Curl = { address: usize }
+Curl = ffi(.Opaque, c.symbol("curl/curl.h", "CURL"))
+Transfer = { status: usize, length: usize, address: usize, timed_out: bool }
+Transfer = ffi(.Struct, c.symbol("https.h", "HttpTransfer"))
+
+new_session: () Curl = ffi(.CImport, c.symbol("curl/curl.h", "curl_easy_init"))
+cleanup: (session: Curl) void = ffi(.CImport, c.symbol("curl/curl.h", "curl_easy_cleanup"))
+post: (session: Curl, url: Slice<u8>, authorization: Slice<u8>, request: Slice<u8>, start: usize, length: usize,
+       limit: usize, seconds: usize, connect: usize) Transfer = ffi(.CImport, c.symbol("https.h", "https_post"))
+
+free: (bytes: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
+
+valid_key = (data: Slice<u8>, start: usize, end: usize) bool {
+    key = start + Morph.bearer.len();
+    !(key < end) || Morph.token_limit < end - key || !data.equal_range(start, key, Morph.bearer) ? false
+    i ::= key;
+    while(i < end, {
+        c = data[i];
+        !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') ? false
+        i = i + 1;
+    });
+    true
+}
+
+// Do not pass through arbitrary headers, redirects or provider error bodies.
+failure = (code: usize) usize {
+    code == HttpStatus.unauthorized || code == HttpStatus.forbidden || code == HttpStatus.too_many_requests ||
+        code == HttpStatus.bad_request || code == HttpStatus.gateway_timeout ? code
+    HttpStatus.bad_gateway
+}
+
+Body = {
+    address: Res<OwnedPtr<u8>>,
+    release = (self: Body) void {
+        self.address ? .Some(address) => free(address)
+    },
+    reply = (self: Ptr<Body>, out: MutPtr<DynVec<SystemAllocator>>, code: usize, size: usize) bool {
+        code != HttpStatus.ok || size == 0 ? problem(out, failure(code), Morph.failed)
+        respond(out, code, Morph.json, self.address.slice_unchecked(size))
+    }
+}
+
+morph* = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>) bool {
+    !head.has_origin ? problem(out, HttpStatus.forbidden, Morph.forbidden)
+    head.body < head.auth_end || !valid_key(data, head.auth_begin, head.auth_end) ? problem(out, HttpStatus.unauthorized, Morph.invalid)
+    head.length == 0 || data.len() < head.body || data.len() - head.body < head.length ?
+        problem(out, HttpStatus.bad_request, Morph.failed)
+    header ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = append_text(header, Morph.authorization) &&
+        append_bytes(header, data, head.auth_begin, head.auth_end - head.auth_begin);
+    result = ok ? | true => request(out, head, data, header.slice()) | false => problem(out, HttpStatus.bad_gateway, Morph.failed);
+    header.release();
+    result
+}
+
+request = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>, auth: Slice<u8>) bool {
+    session = new_session();
+    session.address == 0 ? problem(out, HttpStatus.bad_gateway, Morph.failed)
+    transfer = post(session, Morph.endpoint, auth, data, head.body, head.length,
+        Morph.reply_limit, Morph.seconds, Morph.connect_seconds);
+    cleanup(session);
+    body = Body(address: from_word_unchecked(transfer.address));
+    code = transfer.timed_out ? | true => HttpStatus.gateway_timeout | false => transfer.status;
+    ok = body.reply(out, code, transfer.length);
+    body.release();
+    ok
+}

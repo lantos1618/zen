@@ -1,0 +1,29 @@
+// The DOM passes the context through. gpu.z declares the methods used to draw.
+RenderingContext*: {} = ffi(.Object, js.import("GPUCanvasContext"))
+
+Canvas*: {
+    width:: u32, height:: u32, tabIndex:: i32,
+    setAttribute: (key: Slice<u8>, value: Slice<u8>) void,
+    getContext: (kind: Slice<u8>) Res<RenderingContext>
+} = ffi(.Object, js.import("HTMLCanvasElement"))
+
+View*: {
+    appendChild: (child: Canvas) void
+} = ffi(.Object, js.import("HTMLElement"))
+
+document*: {
+    getElementById: (id: Slice<u8>) Res<View>,
+    createElement: (name: Slice<u8>) Canvas
+} = ffi(js.import("document"))
+
+// The playground awaits GPU promises and schedules browser events.
+preview*: {
+    start: (canvas: Canvas, context: RenderingContext, shader: Slice<u8>, group: usize, binding: usize) void,
+    unavailable: () void
+} = ffi(js.import("preview"))
+
+resize* = (canvas: Canvas, width: u32, height: u32) void {
+    canvas.width == width && canvas.height == height ? void
+    canvas.width = width;
+    canvas.height = height;
+}

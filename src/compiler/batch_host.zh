@@ -1,0 +1,42 @@
+{CompilerOptions, ModuleInput, DriverSource, Snapshot} = @pkg.local.package_host
+{OutputFile} = @pkg.local.output_file
+{Artifact} = @pkg.local.artifact
+{PreparedModule, ImportedAst} = @pkg.local.compiler
+{CompileError} = @pkg.local.diagnostic
+{HostJobs, ObjectCache} = @pkg.local.native_host
+
+// A job is checked out by one worker at a time. The host owns the stable
+// arrays behind these handles and the opaque storage for each prepared tree.
+BatchImage* = { output*:: OutputFile, objects*: usize, pending*:: HostJobs, count*: usize, wait*: bool, memory*: bool, cache*: ObjectCache }
+JobFlags* = { native*: bool, memory*: bool, generated*: bool, prefetch*: bool, cache*: ObjectCache }
+JobStatus* = { work*: usize, ok*: bool, reused*: bool }
+WriteFailure* = { path*: usize, code*: i32 }
+JobIssue* = | None | Compile: CompileError | Write: WriteFailure
+JobError* = { issue*: JobIssue }
+BatchJob* = {
+    options*:: CompilerOptions, input*:: ModuleInput, header*:: OutputFile,
+    projected*:: DriverSource, path*: usize, flags*: JobFlags, status*:: JobStatus,
+    snapshot*:: Snapshot, error*:: JobError,
+}
+
+cli_prepare_writes*: () bool
+cli_phase*: (name: Slice<u8>) void
+open_batch_cache*: (options: Ptr<CompilerOptions>) usize
+close_batch_cache*: (cache: usize, success: bool) void
+batch_new*: (count: usize, objects: usize, memory: bool) usize
+batch_free*: (batch: usize) void
+batch_read*: (batch: usize, index: usize) BatchJob
+batch_write*: (batch: usize, index: usize, job: BatchJob) void
+batch_set_cache*: (options: MutPtr<CompilerOptions>, cache: usize) void
+batch_cache*: (batch: usize, cache: usize, count: usize, parsed: usize) void
+batch_prefetch*: (cache: usize, source: DriverSource) bool
+batch_store_object*: (batch: usize, index: usize, artifact: Artifact) void
+batch_take_object*: (batch: usize, index: usize) Res<Artifact>
+batch_store_tree*: (batch: usize, index: usize, tree: PreparedModule) void
+batch_take_tree*: (batch: usize, index: usize) Res<PreparedModule>
+batch_adopt*: (source: MutPtr<DriverSource>, artifact: Artifact) void
+
+batch_parallel*: (batch: usize, count: usize, workers: usize, emit: bool) bool
+batch_next*: (queue: usize) usize
+batch_imports*: (cache: usize, catalog: DriverSource) ImportedAst
+report_compile_error*: (options: Ptr<CompilerOptions>, catalog: Ptr<DriverSource>, error: CompileError) void

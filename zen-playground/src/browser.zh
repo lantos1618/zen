@@ -1,0 +1,41 @@
+// Browser capabilities. Text crosses as UTF-8 and positions as usize.
+token*: (style: Slice<u8>, start: usize, end: usize) void
+source_line*: (source: Slice<u8>, start: usize, stop: usize, column: usize) void
+position*: (line: usize, column: usize) void
+location*: (message: Slice<u8>, name_end: usize, start: usize, end: usize, detail: usize) void
+
+start_wide*: () bool
+set_layout*: (wide: bool, label: Slice<u8>, href: Slice<u8>) void
+select_range*: (start: usize, end: usize, top: usize) void
+status*: (label: Slice<u8>, style: Slice<u8>) void
+line*: (prefix: Slice<u8>, message: Slice<u8>, style: Slice<u8>) void
+clear_console*: () void
+panels*: (canvas: bool, code: bool, console: bool) void
+show_code*: (output: Slice<u8>) void
+compile*: (id: usize, target: Slice<u8>, emit: Slice<u8>) void
+
+start_worker*: (directory: Slice<u8>) void
+stop_worker*: () void
+arm_timeout*: (milliseconds: usize) void
+cancel_timeout*: () void
+cancel_tick*: () void
+schedule_tick*: (milliseconds: usize) void
+request_frame*: (frame: usize) void
+paint*: (frame: usize, data: Slice<u8>, width: usize, height: usize) void
+playback*: (label: Slice<u8>, icon: Slice<u8>) void
+reduced_motion*: () bool
+visible*: () bool
+
+restore_files*: () void
+file_count*: () usize
+file_names*: (original: bool) Slice<u8>
+file_content*: (original: bool, index: usize) Slice<u8>
+concat*: (left: Slice<u8>, right: Slice<u8>) Slice<u8>
+original_file*: (name: Slice<u8>) bool
+current_file*: () Slice<u8>
+show_file*: (name: Slice<u8>, removable: bool, can_add: bool) void
+create_file*: (name: Slice<u8>, contents: Slice<u8>) void
+delete_file*: (name: Slice<u8>) void
+FileAction* = | Add | Remove | Reset
+ask*: (action: FileAction, title: Slice<u8>, button: Slice<u8>, needs_name: bool) void
+warn*: (label: Slice<u8>) void

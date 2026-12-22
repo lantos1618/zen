@@ -1,0 +1,2 @@
+{Mailbox, Address} = @pkg.std.mailbox
+start_actor*: (inbox: Mailbox, parent: Address, kind: usize, argument: usize) bool

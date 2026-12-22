@@ -1,0 +1,20 @@
+html* = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WebGPU preview</title>
+  <link rel="stylesheet" href="preview.css">
+  <script src="/runtime.js" defer></script>
+</head>
+<body>
+  <div id="view">
+    <span>Drag to rotate</span>
+    <button type="button"><svg viewBox="0 0 24 24" aria-hidden="true">
+      <path class="pause" d="M8 4v16m8-16v16" stroke="currentColor" stroke-width="4"/>
+      <path class="play" d="M6 4v16l13-8z" fill="currentColor"/>
+    </svg></button>
+  </div>
+  <div role="status">Starting WebGPU…</div>
+</body>
+</html>
+"""

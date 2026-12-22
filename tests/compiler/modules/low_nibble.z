@@ -1,0 +1,4 @@
+low_nibble = (value: u8) u8 {
+    mask = 0x0f;
+    value & mask
+}

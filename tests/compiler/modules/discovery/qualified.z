@@ -1,0 +1,2 @@
+{Token} = @pkg.local.nested.token
+probe* = () u8 { 1 }

@@ -1,0 +1,3 @@
+Span = { begin: usize, end: usize }
+
+probe* = (span: Span) usize { span.middle }

@@ -1,0 +1,222 @@
+{token, position, location, source_line} = @pkg.local.browser
+{equal_range} = @pkg.std.bytes
+{AsciiTrait, between, parse_decimal} = @pkg.std.ascii
+
+Style = {
+    | comment = "comment"
+    | string = "string"
+    | number = "number"
+    | keyword = "keyword"
+    | ty = "type"
+    | function = "func"
+    | operator = "op"
+}
+
+word = (c: u8) bool { c.is_ascii_alphanumeric() || c == '_' }
+operator = (c: u8) bool {
+    c == '?' || c == '*' || c == '|' || c == '=' || c == '<' || c == '>' ||
+    c == '!' || c == '&' || c == '+' || c == '-'
+}
+
+at = (text: Slice<u8>, i: usize, c: u8) bool { i < text.len() && text[i] == c }
+
+word_end = (text: Slice<u8>, start: usize) usize {
+    i ::= start;
+    while(i < text.len() && word(text[i]), { i = i + 1; });
+    i
+}
+
+digits = (text: Slice<u8>, start: usize, end: usize, hex: bool) bool {
+    i ::= start;
+    while(i < end, {
+        c = text[i];
+        valid = hex ? | true => c.is_ascii_hex_digit() | false => c.is_ascii_digit();
+        !valid ? false
+        i = i + 1;
+    });
+    start < end
+}
+
+three_byte_code = (text: Slice<u8>, i: usize) usize {
+    !(i + 2 < text.len()) || !between(text[i], 0xe0, 0xef) ? 0
+    ((text[i] & 0x0f).as_usize() << 12) | ((text[i + 1] & 0x3f).as_usize() << 6) | (text[i + 2] & 0x3f).as_usize()
+}
+
+separator = (code: usize) bool { code == 0x2028 || code == 0x2029 }
+
+// Match the browser's whitespace set, including nonbreaking spaces and Unicode separators.
+space_width = (text: Slice<u8>, i: usize) usize {
+    c = text[i];
+    c < 0x80 ? (c == ' ' || between(c, '\t', '\r')).as_usize()
+    c == 0xc2 && at(text, i + 1, 0xa0) ? 2
+    code = three_byte_code(text, i);
+    code == 0x1680 || !(code < 0x2000 || 0x200a < code) || separator(code) ||
+        code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff ? 3
+    0
+}
+
+skip_space = (text: Slice<u8>, start: usize) usize {
+    i ::= start;
+    while(i < text.len(), {
+        width = space_width(text, i);
+        width == 0 ? i
+        i = i + width;
+    });
+    i
+}
+
+paint = (style: Slice<u8>, start: usize, end: usize) usize {
+    token(style, start, end);
+    end
+}
+
+highlight_word = (text: Slice<u8>, start: usize) usize {
+    end = word_end(text, start);
+    c = text[start];
+    c.is_ascii_digit() && digits(text, start, end, false) ? paint(Style.number, start, end)
+    c == '0' && at(text, start + 1, 'x') && digits(text, start + 2, end, true) ?
+        paint(Style.number, start, end)
+    c.is_ascii_digit() ? end
+    c.is_ascii_upper() || text.equal_range(start, end, "usize") || text.equal_range(start, end, "bool") ||
+        text.equal_range(start, end, "void") ||
+        ((c == 'u' || c == 'i' || c == 'f') && digits(text, start + 1, end, false)) ?
+        paint(Style.ty, start, end)
+    text.equal_range(start, end, "while") || text.equal_range(start, end, "true") || text.equal_range(start, end, "false") ||
+        text.equal_range(start, end, "comptime") || text.equal_range(start, end, "ffi") ?
+        paint(Style.keyword, start, end)
+    next = skip_space(text, end + at(text, end, '*').as_usize());
+    declaration = at(text, next, '=') || at(text, next, ':');
+    at(text, next, '(') || (declaration && at(text, skip_space(text, next + 1), '(')) ?
+        paint(Style.function, start, end)
+    end
+}
+
+comment = (text: Slice<u8>, start: usize) usize {
+    i ::= start + 2;
+    while(i < text.len() && text[i] != '\n', { i = i + 1; });
+    paint(Style.comment, start, i)
+}
+
+annotation = (text: Slice<u8>, start: usize) usize {
+    i ::= start + 1;
+    while(i < text.len() && (word(text[i]) || text[i] == '.'), { i = i + 1; });
+    i == start + 1 ? i
+    paint(Style.keyword, start, i)
+}
+
+plain = (text: Slice<u8>, start: usize) usize {
+    c = text[start];
+    word(c) ? highlight_word(text, start)
+    c == '/' && at(text, start + 1, '/') ? comment(text, start)
+    c == '@' ? annotation(text, start)
+    i ::= start + 1;
+    !operator(c) ? i
+    while(i < text.len() && operator(text[i]), { i = i + 1; });
+    paint(Style.operator, start, i)
+}
+
+line_break = (text: Slice<u8>, i: usize) bool {
+    at(text, i, '\n') || at(text, i, '\r') || separator(three_byte_code(text, i))
+}
+
+scan = (text: Slice<u8>, start: usize) usize {
+    text[start] != '"' ? plain(text, start)
+    i ::= start + 1;
+    while(i < text.len(), {
+        text[i] == '"' ? paint(Style.string, start, i + 1)
+        text[i] == '\\' && line_break(text, i + 1) ? unquoted(text, start + 1, i)
+        i = i + 1 + (text[i] == '\\').as_usize();
+    });
+    unquoted(text, start + 1, text.len())
+}
+
+// No closing quote in this range. Avoid searching again from every escaped quote.
+unquoted = (text: Slice<u8>, start: usize, end: usize) usize {
+    i ::= start;
+    while(i < end, { i = plain(text, i); });
+    i
+}
+
+highlight* = (text: Slice<u8>) void {
+    i :: usize = 0;
+    while(i < text.len(), { i = scan(text, i); });
+}
+
+// Count UTF-16 units on lead bytes. A truncated prefix decodes as one replacement character.
+utf16_width = (c: u8, available: usize) usize {
+    c < 0x80 ? 1
+    c < 0xc0 ? 0
+    c < 0xf0 || available < 4 ? 1
+    2
+}
+
+Point = { units: usize, line: usize, column: usize }
+
+point = (text: Slice<u8>, end: usize, pos: usize) Point {
+    limit = end < text.len() ? | true => end | false => text.len();
+    i :: usize = 0;
+    units :: usize = 0;
+    line :: usize = 1;
+    start :: usize = 0;
+    while(i < limit && units < pos, {
+        units = units + utf16_width(text[i], limit - i);
+        newline = text[i] == '\n';
+        line = line + newline.as_usize();
+        start = newline ? | true => units | false => start;
+        i = i + 1;
+    });
+    offset = pos < units ? | true => pos | false => units;
+    Point(units: offset, line: line, column: offset - start + 1)
+}
+
+utf16* = (text: Slice<u8>, end: usize) usize { point(text, end, text.len()).units }
+line_at* = (text: Slice<u8>, end: usize) usize { point(text, end, text.len()).line }
+
+cursor* = (text: Slice<u8>, pos: usize) void {
+    p = point(text, text.len(), pos);
+    position(p.line, p.column)
+}
+
+Offset = { value: usize, next: usize }
+Source = {
+    | max_offset: usize = 0xffffffff
+    | tab_width: usize = 4
+}
+
+// Diagnostics use UTF-8 offsets. Count display columns independently of
+// the UTF-16 positions used to select the error in the textarea.
+excerpt* = (text: Slice<u8>, offset: usize) void {
+    text.len() < offset ? void
+    start ::= offset;
+    while(start != 0 && text[start - 1] != '\n', { start = start - 1; });
+    end ::= start;
+    column :: usize = 0;
+    while(end < text.len() && !line_break(text, end), {
+        c = text[end];
+        width = c == '\t' ? | true => Source.tab_width - column % Source.tab_width
+            | false => utf16_width(c, text.len() - end);
+        column = column + (end < offset).as_usize() * width;
+        end = end + 1;
+    });
+    source_line(text, start, end, column)
+}
+
+read_offset = (text: Slice<u8>, start: usize, delimiter: u8) Offset {
+    i ::= start;
+    while(i < text.len() && text[i].is_ascii_digit(), { i = i + 1; });
+    !at(text, i, delimiter) ? Offset(value: 0, next: 0)
+    text.parse_decimal(start, i, Source.max_offset) ?
+        | .Some(n) => Offset(value: n, next: i + 1)
+        | .None => Offset(value: 0, next: 0)
+}
+
+// The compiler reports "file.z:begin-end: details" using byte offsets.
+diagnostic* = (message: Slice<u8>) void {
+    dot = word_end(message, 0);
+    dot == 0 || !at(message, dot, '.') || !at(message, dot + 1, 'z') || !at(message, dot + 2, ':') ? void
+    start = read_offset(message, dot + 3, '-');
+    start.next == 0 ? void
+    end = read_offset(message, start.next, ':');
+    end.next == 0 || end.value < start.value ? void
+    location(message, dot + 2, start.value, end.value, end.next)
+}

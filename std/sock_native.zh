@@ -1,0 +1,19 @@
+// Values come from the platform headers. The enum tags exported by sock.zh
+// have no relationship to the system's integer constants.
+SocketConstants* = {
+    ipv4*: i32, ipv6*: i32,
+    stream*: i32, datagram*: i32,
+    read*: i32, write*: i32, both*: i32
+}
+sock_constants*: () SocketConstants
+
+SocketAccept* = { handle*: i32, retry*: bool }
+sock_accept*: (fd: i32) SocketAccept
+
+// Capture the result before the caller's allocator can run another operation.
+SocketAttempt* = { count*: usize, blocked*: bool, failed*: bool }
+sock_send*: (fd: i32, text: Slice<u8>, start: usize, length: usize, wait: bool) SocketAttempt
+sock_receive*: (fd: i32, limit: usize, wait: bool) SocketAttempt
+
+// Only a positive receive creates a view. Release views in reverse call order.
+sock_received*: () Slice<u8>

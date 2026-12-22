@@ -1,0 +1,16 @@
+HttpLimit* = {
+    | header: usize = 8192
+    | body: usize = 131072
+    | model: usize = 524288
+    | morph_path = "/examples/mini-pi/morph"
+}
+
+// Offsets borrow the request buffer. A complete header can precede a partial body.
+Head* = {
+    status*: usize, post*: bool, path_begin*: usize, path_end*: usize,
+    auth_begin*: usize, auth_end*: usize, has_origin*: bool,
+    body*: usize, length*: usize,
+}
+
+parse*: (bytes: Slice<u8>, port: usize) Head
+path_is*: (head: Head, bytes: Slice<u8>, path: Slice<u8>) bool

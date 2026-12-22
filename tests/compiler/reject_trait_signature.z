@@ -1,0 +1,9 @@
+Reader = { fd: usize }
+
+CounterTrait<T> = {
+    count: (reader: T, needle: u8) Res<usize>
+}
+
+Reader.impl(CounterTrait, { count = wrong_count })
+
+wrong_count = (self: Reader, needle: u16) Res<usize> { Res.None() }

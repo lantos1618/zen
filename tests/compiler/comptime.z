@@ -1,0 +1,56 @@
+{total} = @pkg.local.support
+triangular = (n: usize) usize {
+    sum :: usize = 0;
+    i :: usize = 0;
+    while(i < n, {
+        sum = total(sum, i);
+        i = i + 1;
+    });
+    sum
+}
+factorial = (n: usize) usize {
+    n == 0 ? 1
+    n * factorial(n - 1)
+}
+pick = (x: i8) i8 {
+    x < 0 ? { x / 2 }
+    x
+}
+identity = (s: Slice<u8>) Slice<u8> { s }
+Layout = { group: usize, binding: usize }
+Config = { layout: Layout, name: Slice<u8> }
+layout = (n: usize) Layout { Layout(binding: n + 1, group: n * 2) }
+config = () Config { Config(name: "hello", layout: layout(2)) }
+sum = (v: Layout) usize { v.group + v.binding }
+
+answer* = () usize {
+    n: usize = 10;
+    comptime triangular(n) + factorial(5)
+}
+negative* = () i8 { comptime pick(-128) }
+lazy* = () bool { comptime (true || 1 / 0 == 0) }
+bytes* = () Slice<u8> { comptime identity("Z\0n") }
+indexed* = () u8 { comptime identity("Zen")[1] }
+nested* = () usize { comptime records() }
+records* = () usize {
+    c = comptime config();
+    n = comptime sum(layout(5));
+    n + c.name.len() + c.layout.binding
+}
+artifact* = () Slice<u8> { comptime @meta(total).emit(Output.TextIr) }
+plain* = () Slice<u8> { @meta(total).emit(Output.TextIr) }
+artifact_size* = () usize { comptime plain().len() }
+lines = (bytes: Slice<u8>) usize {
+    count :: usize = 0;
+    i :: usize = 0;
+    while(i < bytes.len(), {
+        count = count + (bytes[i] == 10).as_usize();
+        i = i + 1;
+    });
+    count
+}
+same_ir* = () bool {
+    info = @meta(total);
+    expected = comptime lines(info.ir());
+    expected != 0 && lines(info.ir()) == expected
+}

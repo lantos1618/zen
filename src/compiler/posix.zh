@@ -1,0 +1,31 @@
+// Memory and environment
+memcpy*: (destination: usize, source: usize, count: usize) usize
+strndup*: (text: usize, length: usize) usize
+getenv*: (name: usize) usize
+
+// Streams
+fileno*: (file: usize) i32
+tmpfile*: () usize
+fclose*: (file: usize) i32
+fseek*: (file: usize, offset: usize, whence: i32) i32
+feof*: (file: usize) i32
+getdelim*: (line: usize, capacity: usize, delimiter: i32, file: usize) usize
+
+// Paths and descriptors
+access*: (path: usize, mode: i32) i32
+realpath*: (path: usize, destination: usize) usize
+open*: (path: usize, flags: i32) i32
+close*: (fd: i32) i32
+mkdir*: (path: usize, mode: u32) i32
+mkdtemp*: (template: usize) usize
+mkstemp*: (template: usize) i32
+link*: (source: usize, destination: usize) i32
+unlink*: (path: usize) i32
+rename*: (source: usize, destination: usize) i32
+readdir*: (dir: usize) usize
+closedir*: (dir: usize) i32
+
+// Process control and diagnostics
+posix_spawnp*: (pid: usize, program: usize, actions: usize, attributes: usize, argv: usize, env: usize) i32
+strerror*: (code: i32) usize
+perror*: (name: usize) void

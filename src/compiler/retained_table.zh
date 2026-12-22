@@ -1,0 +1,27 @@
+{SystemAllocator, ReleasableTrait} = @pkg.local.mem
+{EmitScope} = @pkg.local.backend
+{CompileOutput} = @pkg.local.outputs
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+{IrWriter, IrReader} = @pkg.local.ir_wire
+{Spellings} = @pkg.local.ir_spellings
+{Records} = @pkg.local.storage
+{SignatureTable, ModuleSources, TableInfo, CheckedSignature, CheckedParameter, CheckedConstant,
+ CheckedRecordField, RecordId, LayoutFlags, TypeSlot} = @pkg.local.signature_table
+
+RetainedTable* = {
+    info: TableInfo,
+    entries:: Records<CheckedSignature>, parameters:: Records<CheckedParameter>, constants:: Records<CheckedConstant>,
+    fields:: Records<CheckedRecordField>, nodes:: Records<TypeSlot>, order:: Records<RecordId>, flags:: Records<LayoutFlags>,
+}
+
+RetainedTable.impl(ReleasableTrait, {
+    release*: (state: RetainedTable) void
+})
+
+write_table*: (out: MutPtr<IrWriter>, table: Ptr<SignatureTable>) bool
+table_spellings*: (pool: MutPtr<Spellings>, table: Ptr<SignatureTable>) bool
+read_table*: (reader: MutPtr<IrReader>, mem: SystemAllocator) Res<RetainedTable>
+emit_table*: (state: RetainedTable, sources: ModuleSources, output: CompileOutput, scope: EmitScope) Res<Artifact, CompileError>
+
+function_count*: (state: Ptr<RetainedTable>) usize

@@ -1,0 +1,109 @@
+// The playground mounts this fragment in its trusted page. Model credentials
+// and chat text stay outside the editable worker.
+html* = """<svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="actor-1" viewBox="0 0 24 24">
+    <path fill="currentColor" stroke="none" d="M6 3h3v3h6V3h3v3h2v3h2v9h-3v3h-3v-3H8v3H5v-3H2V9h2V6h2z"/>
+    <path fill="#241940" stroke="none" d="M6 10h12v5H6z"/><path fill="currentColor" stroke="none" d="M8 11h2v3H8zm6 0h2v3h-2z"/>
+  </symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 21V3m-8 8 8-8 8 8"/></symbol>
+  <symbol id="chat-icon" viewBox="0 0 24 24"><path d="M6 17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-5 4zM8 9h8M8 12h5"/></symbol>
+  <symbol id="issue" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8 12 3 3 5-6"/></symbol>
+</svg>
+<button id="connect" aria-label="Model settings" title="Model settings"><svg><use href="#chat-icon"/></svg><span>Connect model</span></button>
+<div id="chat">
+  <div class="workspace">
+    <section class="sprint" aria-label="Sprint board">
+      <div class="sprint-head">
+        <div class="sprint-title">
+          <h2>Sprint board</h2>
+          <div class="progress"><progress aria-label="Sprint progress"></progress><span id="completion"></span></div>
+        </div>
+        <button id="new-issue"><svg><use href="#plus"/></svg>New issue</button>
+      </div>
+      <div id="lanes"></div>
+    </section>
+    <section class="thread" aria-label="Actor messages">
+      <div class="thread-head">
+        <svg><use href="#chat-icon"/></svg><h2 id="chat-title">Agent chat</h2>
+        <button id="spawn"><svg><use href="#plus"/></svg><span>Spawn agent</span></button>
+      </div>
+      <div class="recipients">
+        <div id="agents" role="group" aria-label="Message recipient"></div>
+        <button id="agent-settings" aria-label="Agent settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+          Settings
+        </button>
+      </div>
+      <div id="conversation" role="log" aria-live="polite"></div>
+      <div id="chat-status" role="status"></div>
+      <details id="usage">
+        <summary>Total tokens <strong id="token-total"></strong><span id="token-calls"></span></summary>
+        <div id="token-split"></div>
+        <div id="token-note"></div>
+      </details>
+      <form id="composer" autocomplete="off">
+        <textarea id="command" rows="2" maxlength="4000" aria-label="Message" required></textarea>
+        <button aria-label="Send message"><svg><use href="#up"/></svg></button>
+      </form>
+    </section>
+  </div>
+</div>
+<dialog id="connection" class="settings" aria-labelledby="connection-title">
+  <form autocomplete="off">
+    <h2 id="connection-title"><svg><use href="#actor-1"/></svg>Connect a model</h2>
+    <label>Provider
+      <select id="provider">
+        <option value="morph">Morph</option>
+        <option value="router">OpenRouter</option>
+        <option value="local">Ollama · Local</option>
+      </select>
+    </label>
+    <label><span id="model-label">Model</span><input id="model" required maxlength="128" spellcheck="false"></label>
+    <label id="key-row"><span id="key-label">Morph API key</span>
+      <input id="api-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required maxlength="256">
+    </label>
+    <p id="provider-note"></p>
+    <div id="connection-error" role="alert"></div>
+    <div class="actions">
+      <button type="button" id="disconnect" hidden>Disconnect</button>
+      <button type="button" id="later">Skip for now</button>
+      <button type="submit" class="primary">Connect</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="new-agent" class="settings" aria-labelledby="spawn-title">
+  <form autocomplete="off">
+    <h2 id="spawn-title">Spawn agent</h2>
+    <label>Agent name<input id="agent-name" required maxlength="24" pattern="[A-Za-z][A-Za-z0-9_\\-]{0,23}" aria-describedby="name-note" spellcheck="false"></label>
+    <p id="name-note">Start with a letter. Use letters, digits, underscores or hyphens.</p>
+    <label>Instructions
+      <textarea id="agent-instructions" rows="4" maxlength="1500" aria-describedby="instructions-note"></textarea>
+    </label>
+    <p id="instructions-note">Leave blank to use the default instructions.</p>
+    <fieldset>
+      <legend>Permissions</legend>
+      <div id="agent-permissions"></div>
+      <p>Chat requires SendMessage and Inference. Delegate lets an agent grant its own permissions to its children.</p>
+      <p id="grant-note"></p>
+    </fieldset>
+    <div id="agent-error" role="alert"></div>
+    <div class="actions">
+      <button type="button" id="delete-agent" hidden>Delete agent</button>
+      <button type="button" id="cancel-spawn">Cancel</button>
+      <button type="submit" id="save-agent" class="primary">Spawn</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="issue-dialog" aria-labelledby="issue-heading">
+  <form method="dialog">
+    <h2 id="issue-heading"></h2>
+    <input id="issue-title" aria-label="Issue title" placeholder="What needs doing?" autocomplete="off" maxlength="150" required>
+    <div id="destinations"></div>
+    <div class="actions">
+      <button type="button" id="dismiss">Cancel</button>
+      <button type="submit" id="issue-action"></button>
+    </div>
+  </form>
+</dialog>
+"""

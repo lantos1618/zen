@@ -1,8 +1,0 @@
-byte columns true
-crlf true
-final empty line true
-empty source true
-invalid line true
-invalid column true
-zero refused true
-reversed refused true

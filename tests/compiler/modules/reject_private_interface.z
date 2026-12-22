@@ -1,0 +1,2 @@
+Private = { value: u8 }
+make_private* = (value: u8) Private { Private(value: value) }

@@ -1,0 +1,885 @@
+{CompileError, DiagnosticCode, DiagnosticSource, error_at, source_error_at} = @pkg.local.diagnostic
+{SystemAllocator, DynVec} = @pkg.local.mem
+{IndexView, IndexEntry} = @pkg.local.index
+{Records, records, Rows, row, detach} = @pkg.local.storage
+{AstId} = @pkg.local.ast_module
+{Span, StringLiteral, empty_span} = @pkg.local.syntax
+{Specialization, ArgumentSource} = @pkg.local.sema_generics
+{ImplSource} = @pkg.local.impls
+{TypeId, TypeCode, no_type} = @pkg.local.primitives
+
+ResultCases* = { ok*: TypeId, error*: TypeId }
+CollectionMethod* = { | empty = "empty" | append = "append" }
+FunctionId* = { index*: usize }
+Parameters* = { start*: usize, count*: usize }
+CheckedParameter* = { name*: Span, type_id*: TypeId }
+ConstantValue* = | Integer: usize | Bytes: StringLiteral
+CheckedConstant* = { name*: Span, type_id*: TypeId, value*: ConstantValue }
+// A standalone constant binds its value directly. Even a one-member group
+// still requires a qualified name.
+ConstantMembers* = { start*: usize, count*: usize, standalone*: u8 }
+NativeAbi* = | Exact | GpuIntrinsic | Math | Allocation | Release | ByteIO | Digest32 | JavaScript | JavaScriptMember
+             | JavaScriptObject | JavaScriptGet | JavaScriptSet
+             | Callback | CallbackType
+             | Buffer | ByteRange | Load | Value
+             | CImport | Opaque | OpaqueTag | ConstOpaque | ConstOpaqueTag | Struct | Tag | Union | UnionTag | UnionRead | UnionWrite | Cell
+
+// Only these standard declarations have a direct spelling in both JS and WGSL.
+math_operation* = (source: Slice<u8>, name: Span, arity: usize) bool {
+    arity == 2 ? name.matches(source, "min") || name.matches(source, "max") || name.matches(source, "atan2")
+    arity == 1 && (name.matches(source, "sin") || name.matches(source, "cos") || name.matches(source, "sqrt") ||
+        name.matches(source, "abs") || name.matches(source, "floor") || name.matches(source, "exp") || name.matches(source, "log"))
+}
+
+// Explicit bindings keep a one-field C struct distinct from a handle or scalar cell.
+CBinding* = {
+    | function = "CImport"
+    | buffer = "Buffer"
+    | byte_range = "ByteRange"
+    | load = "Load"
+    | variable = "Value"
+    | callback = "Callback"
+    | callback_type = "CallbackType"
+    | inline_callback = "C_callback_"
+    | opaque = "Opaque"
+    | opaque_tag = "OpaqueTag"
+    | const_opaque = "ConstOpaque"
+    | const_opaque_tag = "ConstOpaqueTag"
+    | record = "Struct"
+    | tag = "Tag"
+    | union = "Union"
+    | union_tag = "UnionTag"
+    | read = "UnionRead"
+    | write = "UnionWrite"
+    | cell = "Cell"
+    | address = "address"
+    | value = "value"
+}
+NativeBinding* = {
+    header*: Span, symbol*: Span, abi*: NativeAbi,
+    union_member* = (self: NativeBinding) bool { self.abi ? | .UnionRead => true | .UnionWrite => true | _ => false },
+    union_type* = (self: NativeBinding) bool { self.abi ? | .Union => true | .UnionTag => true | _ => false },
+    callback* = (self: NativeBinding) bool { self.abi ? | .Callback => true | _ => false },
+    callback_type* = (self: NativeBinding) bool { self.abi ? | .CallbackType => true | _ => false },
+    c_import* = (self: NativeBinding) bool { self.abi ? | .CImport => true | .Callback => true | _ => self.union_member() },
+    // Namespace bindings carry the qualifier in symbol. The member name is
+    // already present on CheckedSignature, without string literal quotes.
+    js_object* = (self: NativeBinding) bool { self.abi ? | .JavaScriptObject => true | _ => false },
+    js_get* = (self: NativeBinding) bool { self.abi ? | .JavaScriptGet => true | _ => false },
+    js_set* = (self: NativeBinding) bool { self.abi ? | .JavaScriptSet => true | _ => false },
+    js_member* = (self: NativeBinding) bool {
+        self.abi ? | .JavaScriptMember => true | .JavaScriptGet => true | .JavaScriptSet => true | _ => false
+    },
+    exact* = (self: NativeBinding) bool { self.abi ? | .Exact => true | _ => false },
+    variable* = (self: NativeBinding) bool { self.abi ? | .Value => true | _ => false },
+    gpu* = (self: NativeBinding) bool { self.abi ? | .GpuIntrinsic => true | _ => false },
+    math* = (self: NativeBinding) bool { self.abi ? | .Math => true | _ => false },
+    javascript* = (self: NativeBinding) bool { self.abi ? | .JavaScript => true | .JavaScriptObject => true | _ => self.js_member() },
+}
+RecordFields* = {
+    start*: usize, count*: usize,
+
+    bucket* = (self: RecordFields, source: Slice<u8>, name: Span) usize { name.symbol_hash(source) % self.count },
+}
+
+// Records use their declaration slots as buckets. Links are one-based
+// relative to the record so neither table needs another backing allocation.
+CheckedRecordField* = {
+    name*: Span, type_id*: TypeId, exported*: u8, writable*: u8, resource*: u8, head*: usize, next*: usize,
+
+    linked* = (self: CheckedRecordField, head: usize, next: usize) CheckedRecordField {
+        CheckedRecordField(name: self.name, type_id: self.type_id, exported: self.exported,
+            writable: self.writable, resource: self.resource, head: head, next: next)
+    },
+}
+RecordId* = { signature_index*: usize }
+LayoutFlags* = { bits*: u8 }
+NominalType* = { signature_index*: usize, declaration*: AstId }
+TypeNode* = | Nominal: NominalType | Ptr: TypeId | MutPtr: TypeId | Optional: TypeId | Result: ResultCases
+// A nominal slot points back to its interned optional. Builtins and derived slots have no such entry.
+TypeSlot* = { node*: TypeNode, optional*: TypeId }
+TypeArena* = { nodes:: Records<TypeSlot>, nominal_end:: TypeId }
+TypeForm* = { | resolved: u8 = 0 | shared: u8 = 1 | mutable: u8 = 2 | optional: u8 = 3 | result: u8 = 4 }
+TypeAnnotation* = { form*: u8, type_id*: TypeId, error_type*: TypeId }
+DeclarationOrigin* = | Implementation | Nested: usize | Header | HeaderGeneric | HeaderTemplate | InterfaceRecord | InterfaceTemplate | InterfaceMethod | InterfaceConstant | InterfaceFunction | InterfaceDependency | InterfaceSupport
+
+CheckedSignature* = {
+    name*: Span,
+    parameters*: Parameters,
+    exported*: u8,
+    result_type*: TypeId,
+    origin*: DeclarationOrigin,
+    native*: NativeBinding,
+    record*: RecordFields,
+    constants*: ConstantMembers,
+    generic*: u8,
+    argument_type*: TypeId,
+    method_owner*: TypeId,
+    body*: usize,
+
+    is_variant* = (self: CheckedSignature) bool {
+        !(self.result_type.index < TypeCode.first_record) && self.constants.count != 0
+    },
+
+    is_record* = (self: CheckedSignature) bool {
+        self.record.count != 0 && !self.is_variant()
+    },
+
+    is_nominal* = (self: CheckedSignature) bool {
+        self.record.count != 0 || self.is_variant() || self.native.js_object()
+    },
+
+    has_link_name* = (self: CheckedSignature) bool {
+        self.result_type.index != 0 && !self.is_nominal()
+    },
+
+    record_type* = (self: CheckedSignature) TypeId {
+        self.is_nominal() ? self.result_type
+        no_type()
+    },
+
+    is_header_template* = (self: CheckedSignature) bool {
+        self.origin ? | .HeaderTemplate => true | _ => false
+    },
+
+    is_header_generic* = (self: CheckedSignature) bool {
+        self.origin ? | .HeaderGeneric => true | _ => false
+    },
+
+    is_interface_template* = (self: CheckedSignature) bool {
+        self.origin ? | .InterfaceTemplate => true | _ => false
+    },
+
+    uses_interface_body* = (self: CheckedSignature) bool {
+        self.body == 0 ? false
+        self.origin ? | .InterfaceTemplate => true | .InterfaceFunction => true | .InterfaceSupport => true | _ => false
+    },
+
+    nested_label* = (self: CheckedSignature) usize { self.origin ? | .Nested(suffix) => suffix | _ => 0 },
+    is_nested* = (self: CheckedSignature) bool { self.origin ? | .Nested(_) => true | _ => false },
+
+    matches = (self: CheckedSignature, sources: ModuleSources, name_source: Slice<u8>, name: Span, owner: TypeId) bool {
+        (self.argument_type.index == 0 || owner.index != 0) &&
+            !self.is_catalog_private() &&
+            (self.method_owner.index == owner.index || (owner.index == 0 && self.is_interface_template())) &&
+            self.name.same_name_in(sources.declaration_source(self), name_source, name) && !self.native.js_member()
+    },
+
+    is_catalog_private* = (self: CheckedSignature) bool {
+        self.origin ? | .Nested(_) => true | .InterfaceDependency => true | .InterfaceSupport => true | _ => false
+    },
+}
+
+// Local and header indexes cover declarations and imports. The catalog has its own export index.
+ModuleNames* = { local*: IndexView, header*: IndexView, interface*: IndexView }
+
+RetainedBodies* = { data*: Slice<u8>, base*: usize, offsets*: IndexView }
+ModuleSources* = {
+    path*: Slice<u8>, local*: ImplSource, header*: ImplSource, interface*: ImplSource,
+    import_ranges*: Slice<u8>, modules*: IndexView, exports*: IndexView, names*: ModuleNames, retained*: RetainedBodies,
+
+    declaration_source* = (self: ModuleSources, signature: CheckedSignature) Slice<u8> {
+        source_text(self, self.local.text, declaration_file(signature.origin)).text
+    },
+}
+SourceFile* = | Body | Local | Header | Interface
+
+// Append-only chains keep declarations and call sites in source order.
+// Links are one-based. A hash narrows candidates, never establishes identity.
+NameBucket* = { first: usize, last: usize }
+NameLink* = { key: usize, row: usize, next: usize }
+NameIndex* = {
+    buckets:: Records<NameBucket>, links:: Records<NameLink>,
+
+    add = (self: MutPtr<NameIndex>, key: usize, row: usize) bool {
+        !self.buckets.fill_to_mut(NameIndexConfig.buckets, NameBucket(first: 0, last: 0)) ? false
+        slot = key % NameIndexConfig.buckets;
+        bucket = self.buckets.at(slot);
+        !self.links.push_mut(NameLink(key: key, row: row, next: 0)) ? false
+        tail = self.links.len();
+        (bucket.last == 0) ? self.buckets.set_mut(slot, NameBucket(first: tail, last: tail))
+        last = self.links.at(bucket.last - 1);
+        self.links.set_mut(bucket.last - 1, NameLink(key: last.key, row: last.row, next: tail)) &&
+            self.buckets.set_mut(slot, NameBucket(first: bucket.first, last: tail))
+    },
+
+    first = (self: Ptr<NameIndex>, key: usize) usize {
+        (self.buckets.len() == 0) ? 0
+        self.match(key, self.buckets.at(key % NameIndexConfig.buckets).first)
+    },
+
+    next = (self: Ptr<NameIndex>, index: usize) usize {
+        link = self.links.at(index);
+        self.match(link.key, link.next)
+    },
+
+    match = (self: Ptr<NameIndex>, key: usize, first: usize) usize {
+        cursor ::= first;
+        while(cursor != 0, {
+            link = self.links.at(cursor - 1);
+            (link.key == key) ? cursor - 1
+            cursor = link.next;
+        });
+        self.links.len()
+    },
+
+    release = (self: NameIndex) void {
+        self.buckets.release();
+        self.links.release()
+    },
+}
+
+NameIndexConfig = { | buckets: usize = 257 }
+
+name_index = (mem: SystemAllocator) NameIndex {
+    NameIndex(buckets: records<NameBucket>(mem), links: records<NameLink>(mem))
+}
+
+// Collection passes borrow this owner exclusively. The finished table is
+// read-only and the compiler keeps the detached buffers alive through emission.
+SignatureBuilder* = {
+    mem*: SystemAllocator,
+    entries:: Records<CheckedSignature>,
+    parameters:: Records<CheckedParameter>,
+    constants:: Records<CheckedConstant>,
+    names:: NameIndex, calls:: NameIndex,
+    types:: TypeArena,
+    layouts:: RecordLayouts,
+    specialization:: Specialization,
+
+    len* = (self: MutPtr<SignatureBuilder>) usize { self.entries.len() },
+    at* = (self: MutPtr<SignatureBuilder>, index: usize) CheckedSignature { self.entries.at(index) },
+    parameter_count* = (self: MutPtr<SignatureBuilder>) usize { self.parameters.len() },
+    parameter_at* = (self: MutPtr<SignatureBuilder>, index: usize) CheckedParameter { self.parameters.at(index) },
+    constant_count* = (self: MutPtr<SignatureBuilder>) usize { self.constants.len() },
+
+    first_named* = (self: MutPtr<SignatureBuilder>, source: Slice<u8>, name: Span) usize {
+        self.names.first(name.symbol_hash(source))
+    },
+    next_named* = (self: MutPtr<SignatureBuilder>, index: usize) usize { self.names.next(index) },
+
+    add_call* = (self: MutPtr<SignatureBuilder>, key: usize, row: usize) bool { self.calls.add(key, row) },
+    first_call* = (self: MutPtr<SignatureBuilder>, key: usize) usize { self.calls.first(key) },
+    next_call* = (self: MutPtr<SignatureBuilder>, index: usize) usize { self.calls.next(index) },
+    call_count* = (self: MutPtr<SignatureBuilder>) usize { self.calls.links.len() },
+    call_at* = (self: MutPtr<SignatureBuilder>, index: usize) usize { self.calls.links.at(index).row },
+
+    clear_calls* = (self: MutPtr<SignatureBuilder>) void {
+        self.calls.replace(name_index(self.mem)).release()
+    },
+
+    // An absent owner selects unqualified names, including interface templates.
+    lookup_signature* = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, name_source: Slice<u8>,
+                         name: Span, owner: TypeId) Res<FunctionId> {
+        index ::= self.first_named(name_source, name);
+        count = self.len();
+        while(index < count, {
+            signature = self.at(index);
+            signature.matches(sources, name_source, name, owner) ? Res.Some(FunctionId(index: index))
+            index = self.next_named(index);
+        });
+        Res.None()
+    },
+
+    find_record_in* = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, source: Slice<u8>, spelling: Span) TypeId {
+        self.lookup_signature(sources, source, spelling, no_type()) ? .Some(id) => self.at(id.index).record_type()
+        no_type()
+    },
+
+    header_record_type* = (self: MutPtr<SignatureBuilder>, sources: ModuleSources, spelling: Slice<u8>, name: Span) TypeId {
+        index ::= self.first_named(spelling, name);
+        count = self.len();
+        while(index < count, {
+            signature = self.at(index);
+            signature.argument_type.index == 0 && header_record_origin(signature.origin) && signature.is_nominal() &&
+                signature.name.same_name_in(sources.declaration_source(signature), spelling, name) ?
+                signature.result_type
+            index = self.next_named(index);
+        });
+        no_type()
+    },
+
+    method_receiver_matches* = (self: MutPtr<SignatureBuilder>, parameters: Parameters, owner: TypeId, result: TypeId) bool {
+        // A nullary constructor is called on its record type, without an instance.
+        parameters.count != 0 ? {
+            receiver = self.parameter_at(parameters.start).type_id;
+            self.receiver_value_type(receiver).index == owner.index
+        }
+        result.index != owner.index ? false
+        self.find_nominal_type(owner) ? | .Some(record) => record.is_record() | .None => false
+    },
+
+    receiver_value_type* = (self: MutPtr<SignatureBuilder>, type_id: TypeId) TypeId {
+        (type_id.index < self.types.nominal_end.index) ? type_id
+        self.types.nodes.get(type_id.index - TypeCode.first_arena_type) ? .Some(slot) => receiver_type_of(slot.node, type_id)
+        type_id
+    },
+
+    find_nominal_type* = (self: MutPtr<SignatureBuilder>, type_id: TypeId) Res<CheckedSignature> {
+        !is_nominal_type_id(self.types.nominal_end, type_id) ? Res.None()
+        self.nominal_at(type_id.index - TypeCode.first_record) ? .Some(record) => Res.Some(self.at(record.signature_index))
+        Res.None()
+    },
+
+    optional_payload* = (self: MutPtr<SignatureBuilder>, ty: TypeId) TypeId {
+        ty.index < self.types.nominal_end.index ? no_type()
+        self.types.nodes.get(ty.index - TypeCode.first_arena_type) ? .Some(slot) => optional_node_payload(slot.node)
+        no_type()
+    },
+
+    nominal_count* = (self: MutPtr<SignatureBuilder>) usize { self.types.nominal_end.index - TypeCode.first_record },
+
+    nominal_at* = (self: MutPtr<SignatureBuilder>, index: usize) Res<NominalType> {
+        node = self.types.nodes.at(TypeCode.first_record - TypeCode.first_arena_type + index).node;
+        node ? | .Nominal(declaration) => Res.Some(declaration) | _ => Res.None()
+    },
+
+    // Nominal passes stop at the first missing entry, including passes that
+    // discover and append new dependencies as they walk the table.
+    nominal_slot* = (self: MutPtr<SignatureBuilder>, index: usize) NominalType {
+        self.nominal_at(index) ?
+            | .Some(entry) => entry
+            | .None => NominalType(signature_index: self.len(), declaration: AstId(index: 0))
+    },
+
+    intern_type* = (self: MutPtr<SignatureBuilder>, annotation: TypeAnnotation, span: Span) Res<TypeId, CompileError> {
+        (annotation.form == TypeForm.resolved) ? Res.Ok(annotation.type_id)
+        intern_derived_type(self.types, annotation, span)
+    },
+
+    specialization* = (self: MutPtr<SignatureBuilder>) Specialization { self.specialization },
+
+    set_specialization* = (self: MutPtr<SignatureBuilder>, specialization: Specialization) void {
+        self.specialization.replace(specialization);
+    },
+
+    append_checked* = (self: MutPtr<SignatureBuilder>, source: Slice<u8>, entry: CheckedSignature,
+                       node: AstId) Res<void, CompileError> {
+        index = self.entries.len();
+        // An allocation error discards the whole builder, including the name index.
+        (!self.entries.push_mut(entry) || !self.names.add(entry.name.symbol_hash(source), index) ||
+            (entry.is_nominal() && !register_nominal(self.types, NominalType(signature_index: index, declaration: node)))) ?
+            Res.Err(declaration_error(entry.origin, DiagnosticCode.AllocationFailed(), entry.name))
+        Res.Ok(void)
+    },
+
+    field_at* = (self: MutPtr<SignatureBuilder>, index: usize) CheckedRecordField { self.layouts.fields.at(index) },
+
+    set_linkage* = (self: MutPtr<SignatureBuilder>, index: usize, binding: NativeBinding, exported: u8) bool {
+        item = self.entries.at(index);
+        self.entries.set_mut(index, CheckedSignature(name: item.name, parameters: item.parameters, exported: exported,
+            result_type: item.result_type, origin: item.origin, native: binding, record: item.record,
+            constants: item.constants, generic: item.generic, argument_type: item.argument_type,
+            method_owner: item.method_owner, body: item.body))
+    },
+
+    append_parameter* = (self: MutPtr<SignatureBuilder>, parameter: CheckedParameter) Res<void, CompileError> {
+        !self.parameters.push_mut(parameter) ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), parameter.name))
+        Res.Ok(void)
+    },
+
+    append_constant* = (self: MutPtr<SignatureBuilder>, member: CheckedConstant, origin: DeclarationOrigin,
+                        source: Slice<u8>, start: usize) Res<void, CompileError> {
+        index ::= start;
+        while(index < self.constants.len(), {
+            self.constants.at(index).name.same_name(source, member.name) ?
+                Res.Err(declaration_error(origin, duplicate_member(member.type_id), member.name))
+            index = index + 1;
+        });
+        !self.constants.push_mut(member) ?
+            Res.Err(declaration_error(origin, DiagnosticCode.AllocationFailed(), member.name))
+        Res.Ok(void)
+    },
+
+    install_layouts* = (self: MutPtr<SignatureBuilder>, layouts: RecordLayouts) void {
+        self.layouts.replace(layouts).release()
+    },
+
+    // Detach each completed arena once. The driver keeps these buffers alive
+    // until the final artifact has been written or the job fails.
+    info* = (self: Ptr<SignatureBuilder>) TableInfo {
+        TableInfo(mem: self.mem, count: self.entries.len(), types: self.types.nodes.len(), nominal_end: self.types.nominal_end,
+            records: self.layouts.order.len(), specialization: self.specialization)
+    },
+    take_entries* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.entries.detach() },
+    take_parameters* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.parameters.detach() },
+    take_constants* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.constants.detach() },
+    take_buckets* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.names.buckets.detach() },
+    take_links* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.names.links.detach() },
+    take_nodes* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.types.nodes.detach() },
+    take_fields* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.layouts.fields.detach() },
+    take_order* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.layouts.order.detach() },
+    take_flags* = (self: MutPtr<SignatureBuilder>) DynVec<SystemAllocator> { self.layouts.flags.detach() },
+
+    reject* = (self: SignatureBuilder, error: CompileError) Res<SignatureBuilder, CompileError> {
+        self.release();
+        Res.Err(error)
+    },
+
+    release* = (self: SignatureBuilder) void {
+        self.layouts.release();
+        self.entries.release();
+        self.names.release();
+        self.parameters.release();
+        self.constants.release();
+        self.calls.release();
+        self.types.nodes.release()
+    },
+}
+
+RecordLayouts* = {
+    fields:: Records<CheckedRecordField>, order:: Records<RecordId>, flags:: Records<LayoutFlags>,
+
+    reject* = (self: RecordLayouts, error: CompileError) Res<RecordLayouts, CompileError> {
+        self.release();
+        Res.Err(error)
+    },
+
+    release = (self: RecordLayouts) void {
+        self.fields.release();
+        self.order.release();
+        self.flags.release()
+    },
+}
+
+TableInfo* = {
+    mem: SystemAllocator, count: usize, types: usize, nominal_end: TypeId, records: usize, specialization: Specialization,
+}
+
+// A retained table already knows its final type and record counts.
+retained_info* = (mem: SystemAllocator, count: usize, types: usize, records: usize,
+                  specialization: Specialization) TableInfo {
+    TableInfo(mem: mem, count: count, types: types, nominal_end: TypeId(index: TypeCode.first_record + records),
+        records: records, specialization: specialization)
+}
+
+// Borrowed for the duration of one compilation. No builder or owner escapes.
+borrow_table* = (info: TableInfo, sources: ModuleSources,
+                  entries: Slice<u8>, parameters: Slice<u8>, constants: Slice<u8>, buckets: Slice<u8>,
+                  links: Slice<u8>, nodes: Slice<u8>, fields: Slice<u8>, order: Slice<u8>, flags: Slice<u8>) SignatureTable {
+    SignatureTable(info: info, inputs: sources,
+        entries: Rows<CheckedSignature>(bytes: entries), parameters: Rows<CheckedParameter>(bytes: parameters),
+        constants: Rows<CheckedConstant>(bytes: constants), buckets: Rows<NameBucket>(bytes: buckets),
+        links: Rows<NameLink>(bytes: links), nodes: Rows<TypeSlot>(bytes: nodes),
+        fields: Rows<CheckedRecordField>(bytes: fields), order: Rows<RecordId>(bytes: order),
+        flags: Rows<LayoutFlags>(bytes: flags))
+}
+
+SignatureTable* = {
+    info: TableInfo, inputs: ModuleSources,
+    entries: Rows<CheckedSignature>, parameters: Rows<CheckedParameter>, constants: Rows<CheckedConstant>,
+    buckets: Rows<NameBucket>, links: Rows<NameLink>, nodes: Rows<TypeSlot>, fields: Rows<CheckedRecordField>,
+    order: Rows<RecordId>, flags: Rows<LayoutFlags>,
+
+    view* = (self: Ptr<SignatureTable>) SignatureTable {
+        SignatureTable(info: self.info, inputs: self.inputs, entries: self.entries, parameters: self.parameters,
+            constants: self.constants, buckets: self.buckets, links: self.links, nodes: self.nodes,
+            fields: self.fields, order: self.order, flags: self.flags)
+    },
+
+    len* = (self: Ptr<SignatureTable>) usize { self.info.count },
+    at* = (self: Ptr<SignatureTable>, index: usize) CheckedSignature { self.entries.row(index) },
+    type_slot_count* = (self: Ptr<SignatureTable>) usize { self.info.types },
+    type_slot* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<TypeSlot> {
+        (type_id.index < TypeCode.first_arena_type) ? Res.None()
+        index = type_id.index - TypeCode.first_arena_type;
+        (index < self.info.types) ? Res.Some(self.nodes.row(index))
+        Res.None()
+    },
+    parameter* = (self: Ptr<SignatureTable>, list: Parameters, index: usize) CheckedParameter {
+        self.parameters.row(list.start + index)
+    },
+
+    field* = (self: Ptr<SignatureTable>, list: RecordFields, index: usize) CheckedRecordField {
+        self.fields.row(list.start + index)
+    },
+    record_count* = (self: Ptr<SignatureTable>) usize { self.info.records },
+    record_index* = (self: Ptr<SignatureTable>, index: usize) usize { self.order.row(index).signature_index },
+    ordered_record* = (self: Ptr<SignatureTable>, index: usize) CheckedSignature {
+        self.at(self.record_index(index))
+    },
+
+    mem* = (self: Ptr<SignatureTable>) SystemAllocator { self.info.mem },
+    declaration_source* = (self: Ptr<SignatureTable>, signature: CheckedSignature) Slice<u8> {
+        self.inputs.declaration_source(signature)
+    },
+    sources* = (self: Ptr<SignatureTable>) ModuleSources { self.inputs },
+    specialization* = (self: Ptr<SignatureTable>) Specialization { self.info.specialization },
+    result_cases* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<ResultCases> {
+        (type_id.index < self.info.nominal_end.index) ? Res.None()
+        self.type_slot(type_id) ? .Some(slot) => result_node_cases(slot.node)
+        Res.None()
+    },
+
+    result_error_matches* = (self: Ptr<SignatureTable>, type_id: TypeId, error_type: TypeId) bool {
+        self.result_cases(type_id) ? .Some(cases) => cases.error.index == error_type.index
+        false
+    },
+
+    is_optional_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        !(self.optional_payload_type(type_id).index < TypeCode.first_record)
+    },
+
+    optional_type* = (self: Ptr<SignatureTable>, payload: TypeId) TypeId {
+        payload.index == TypeCode.unit ? TypeId(index: TypeCode.optional_unit)
+        payload.index == TypeCode.word ? TypeId(index: TypeCode.optional_word)
+        payload.index == TypeCode.usize ? TypeId(index: TypeCode.optional_usize)
+        payload.index == TypeCode.owned_address ? TypeId(index: TypeCode.optional_address)
+        self.type_slot(payload) ? .Some(slot) => slot.optional
+        no_type()
+    },
+
+    optional_payload_type* = (self: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+        is_nominal_type_id(self.info.nominal_end, type_id) ? no_type()
+        self.type_slot(type_id) ? .Some(slot) => optional_node_payload(slot.node)
+        no_type()
+    },
+
+    properties = (self: Ptr<SignatureTable>, type_id: TypeId) u8 {
+        !is_nominal_type_id(self.info.nominal_end, type_id) ? 0
+        self.flags.row(type_id.index - TypeCode.first_record).bits
+    },
+
+    borrow_form = (self: Ptr<SignatureTable>, type_id: TypeId) u8 {
+        (type_id.index < self.info.nominal_end.index) ? TypeForm.resolved
+        self.type_slot(type_id) ? .Some(slot) => borrow_form_of(slot.node)
+        TypeForm.resolved
+    },
+
+    is_shared_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        self.borrow_form(type_id) == TypeForm.shared
+    },
+
+    is_mutable_record* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        self.borrow_form(type_id) == TypeForm.mutable
+    },
+
+    is_record_borrow* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        self.borrow_form(type_id) != TypeForm.resolved
+    },
+
+    record_value_type* = (self: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+        is_nominal_type_id(self.info.nominal_end, type_id) ? type_id
+        self.type_slot(type_id) ? .Some(slot) => storage_type_of(slot.node, type_id)
+        type_id
+    },
+
+    specialized_argument* = (self: Ptr<SignatureTable>, signature: CheckedSignature) Span {
+        (signature.generic != 0) ? self.specialization().argument
+        empty_span()
+    },
+
+    variant_payload_type* = (self: Ptr<SignatureTable>, variant: CheckedSignature, tag: usize) TypeId {
+        !(tag < variant.record.count) ? no_type()
+        self.field(variant.record, tag).type_id
+    },
+
+    // A tag equal to the case count means the variant uses a full tag.
+    compact_variant_tag* = (self: Ptr<SignatureTable>, variant: CheckedSignature) usize {
+        (variant.constants.count != 2) ? variant.constants.count
+        compact_tag(variant.constants.count, self.variant_payload_type(variant, 0), self.variant_payload_type(variant, 1))
+    },
+
+    constant* = (self: Ptr<SignatureTable>, members: ConstantMembers, index: usize) CheckedConstant {
+        self.constants.row(members.start + index)
+    },
+
+    find_constant* = (self: Ptr<SignatureTable>, source: Slice<u8>, group: CheckedSignature,
+                     name: Span) Res<CheckedConstant> {
+        spelling = self.declaration_source(group);
+        i :: usize = 0;
+        while(i < group.constants.count, {
+            item = self.constant(group.constants, i);
+            item.name.same_name_in(spelling, source, name) ? Res.Some(item)
+            i = i + 1;
+        });
+        Res.None()
+    },
+
+    first_named* = (self: Ptr<SignatureTable>, source: Slice<u8>, name: Span) usize {
+        self.buckets.bytes.len() == 0 ? 0
+        key = name.symbol_hash(source);
+        self.match(key, self.buckets.row(key % NameIndexConfig.buckets).first)
+    },
+
+    next_named* = (self: Ptr<SignatureTable>, index: usize) usize {
+        // Retained tables omit the compiler's hash chains. A callback still
+        // needs to resolve its local target, so visit declarations in order.
+        self.links.bytes.len() == 0 ? index + 1
+        link = self.links.row(index);
+        self.match(link.key, link.next)
+    },
+
+    match = (self: Ptr<SignatureTable>, key: usize, head: usize) usize {
+        cursor ::= head;
+        while(cursor != 0, {
+            link = self.links.row(cursor - 1);
+            link.key == key ? cursor - 1
+            cursor = link.next;
+        });
+        self.len()
+    },
+
+    find_method* = (self: Ptr<SignatureTable>, source: Slice<u8>, owner: TypeId, name: Span) Res<FunctionId> {
+        index ::= self.first_named(source, name);
+        while(index < self.len(), {
+            sig = self.at(index);
+            sig.matches(self.inputs, source, name, owner) ? Res.Some(FunctionId(index: index))
+            index = self.next_named(index);
+        });
+        Res.None()
+    },
+
+    find_signature* = (self: Ptr<SignatureTable>, source: Slice<u8>, name: Span) Res<FunctionId> {
+        self.find_method(source, no_type(), name)
+    },
+
+    // A callback names a local Zen function, never a linker symbol. Resolve it
+    // after collecting declarations so factories may precede their targets.
+    callback_target* = (self: Ptr<SignatureTable>, binding: NativeBinding) Res<FunctionId> {
+        self.find_signature(self.inputs.local.text, binding.symbol.quoted_content())
+    },
+
+    receiver_type* = (self: Ptr<SignatureTable>, type_id: TypeId) TypeId {
+        (type_id.index < self.info.nominal_end.index) ? type_id
+        self.type_slot(type_id) ? .Some(slot) => receiver_type_of(slot.node, type_id)
+        type_id
+    },
+
+    record_for* = (self: Ptr<SignatureTable>, type_id: TypeId) Res<CheckedSignature> {
+        !is_nominal_type_id(self.info.nominal_end, type_id) ? Res.None()
+        node = self.nodes.row(type_id.index - TypeCode.first_arena_type).node;
+        node ? | .Nominal(record) => Res.Some(self.at(record.signature_index)) | _ => Res.None()
+    },
+
+    needs_tag_validation* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        (self.storage_properties(type_id) & StorageProperty.checks_tag) != 0
+    },
+
+    flat_usize_count* = (self: Ptr<SignatureTable>, record: CheckedSignature) usize {
+        record.is_record() && (self.properties(record.result_type) & StorageProperty.non_usize_field) == 0 ? record.record.count
+        0
+    },
+
+    contains_js_object* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        (self.storage_properties(type_id) & StorageProperty.js_object) != 0
+    },
+
+    can_copy_record_bytes* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        is_nominal_type_id(self.info.nominal_end, type_id) &&
+            (self.properties(type_id) & StorageProperty.cannot_copy) == 0
+    },
+
+    owns_storage* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        !self.is_record_borrow(type_id) && (self.storage_properties(type_id) & StorageProperty.owns) != 0
+    },
+
+    borrows_bytes* = (self: Ptr<SignatureTable>, type_id: TypeId) bool {
+        (self.storage_properties(type_id) & StorageProperty.borrows_bytes) != 0
+    },
+
+    storage_properties* = (self: Ptr<SignatureTable>, type_id: TypeId) u8 {
+        (type_id.index < TypeCode.first_record) ? scalar_storage_properties(type_id)
+        (type_id.index < self.info.nominal_end.index) ? self.properties(type_id)
+        self.type_slot(type_id) ? .Some(slot) => self.derived_properties(slot.node)
+        0
+    },
+
+    // A void success carries no storage. All other derived payloads are nominal.
+    derived_properties = (self: Ptr<SignatureTable>, node: TypeNode) u8 {
+        node ?
+            | .Result(cases) => (self.properties(cases.ok) | self.properties(cases.error))
+            | _ => self.properties(storage_type_of(node, no_type()))
+    },
+}
+
+StorageProperty* = { | owns: u8 = 1 | borrows_bytes: u8 = 2 | checks_tag: u8 = 4 | cannot_copy: u8 = 8
+                     | non_usize_field: u8 = 16 | js_object: u8 = 32 | public_owner: u8 = 0x40 | unresolved: u8 = 0x80 }
+
+duplicate_member = (type_id: TypeId) DiagnosticCode {
+    (type_id.index < TypeCode.first_record) ? DiagnosticCode.DuplicateConstantMember()
+    DiagnosticCode.DuplicateVariantCase()
+}
+
+register_nominal = (types: MutPtr<TypeArena>, declaration: NominalType) bool {
+    end = types.nominal_end.index;
+    (TypeCode.first_arena_type + types.nodes.len() != end) ? false
+    !types.nodes.push_mut(TypeSlot(node: TypeNode.Nominal(declaration), optional: no_type())) ? false
+    types.nominal_end.replace(TypeId(index: end + 1));
+    true
+}
+
+push_builtin_optional = (types: MutPtr<TypeArena>, payload: usize) bool {
+    types.nodes.push_mut(TypeSlot(node: TypeNode.Optional(TypeId(index: payload)), optional: no_type()))
+}
+
+matches_derived_type = (node: TypeNode, annotation: TypeAnnotation) bool {
+    node ?
+        | .Ptr(target) => annotation.form == TypeForm.shared && target.index == annotation.type_id.index
+        | .MutPtr(target) => annotation.form == TypeForm.mutable && target.index == annotation.type_id.index
+        | .Result(cases) => annotation.form == TypeForm.result && cases.ok.index == annotation.type_id.index &&
+            cases.error.index == annotation.error_type.index
+        | _ => false
+}
+
+derived_node = (annotation: TypeAnnotation) TypeNode {
+    (annotation.form == TypeForm.shared) ? TypeNode.Ptr(annotation.type_id)
+    (annotation.form == TypeForm.mutable) ? TypeNode.MutPtr(annotation.type_id)
+    (annotation.form == TypeForm.optional) ? TypeNode.Optional(annotation.type_id)
+    TypeNode.Result(ResultCases(ok: annotation.type_id, error: annotation.error_type))
+}
+
+intern_derived_type = (types: MutPtr<TypeArena>, annotation: TypeAnnotation, span: Span) Res<TypeId, CompileError> {
+    result = annotation.form == TypeForm.result;
+    unit = result && annotation.type_id.index == TypeCode.unit;
+    ((!unit && !is_nominal_type_id(types.nominal_end, annotation.type_id)) ||
+        (result && !is_nominal_type_id(types.nominal_end, annotation.error_type))) ?
+        Res.Err(error_at(DiagnosticCode.ExpectedRecord(), span))
+    // Only record optionals have a cached slot on the payload. A void
+    // success has no nominal slot and must never index the type arena.
+    optional = annotation.form == TypeForm.optional;
+    payload = optional ? | true => annotation.type_id.index - TypeCode.first_arena_type | false => 0;
+    optional && types.nodes.at(payload).optional.index != 0 ? Res.Ok(types.nodes.at(payload).optional)
+    end = types.nodes.len();
+    index ::= types.nominal_end.index - TypeCode.first_arena_type;
+    while(!optional && index < end, {
+        matches_derived_type(types.nodes.at(index).node, annotation) ?
+            Res.Ok(TypeId(index: TypeCode.first_arena_type + index))
+        index = index + 1;
+    });
+    id = TypeId(index: TypeCode.first_arena_type + end);
+    error = error_at(DiagnosticCode.AllocationFailed(), span);
+    !types.nodes.push_mut(TypeSlot(node: derived_node(annotation), optional: no_type())) ? Res.Err(error)
+    optional && !cache_optional(types, payload, id) ? Res.Err(error)
+    Res.Ok(id)
+}
+
+cache_optional = (types: MutPtr<TypeArena>, payload: usize, id: TypeId) bool {
+    node = types.nodes.at(payload).node;
+    types.nodes.set_mut(payload, TypeSlot(node: node, optional: id))
+}
+
+is_nominal_type_id = (end: TypeId, type_id: TypeId) bool {
+    !(type_id.index < TypeCode.first_record) && type_id.index < end.index
+}
+
+make_record_layouts* = (fields: Records<CheckedRecordField>, order: Records<RecordId>, flags: Records<LayoutFlags>) RecordLayouts {
+    RecordLayouts(fields: fields, order: order, flags: flags)
+}
+
+new_signature_builder* = (allocator: SystemAllocator, initial: Specialization) Res<SignatureBuilder, CompileError> {
+    builder ::= SignatureBuilder(mem: allocator, entries: records<CheckedSignature>(allocator),
+        parameters: records<CheckedParameter>(allocator), constants: records<CheckedConstant>(allocator),
+        names: name_index(allocator), calls: name_index(allocator),
+        layouts: make_record_layouts(records<CheckedRecordField>(allocator), records<RecordId>(allocator), records<LayoutFlags>(allocator)),
+        types: TypeArena(nodes: records<TypeSlot>(allocator), nominal_end: TypeId(index: TypeCode.first_record)),
+        specialization: initial);
+    // These slots follow the corresponding IDs in TypeCode. Never expose a partially seeded arena.
+    !(push_builtin_optional(builder.types, TypeCode.word) &&
+      push_builtin_optional(builder.types, TypeCode.owned_address) &&
+      push_builtin_optional(builder.types, TypeCode.usize) &&
+      push_builtin_optional(builder.types, TypeCode.unit)) ?
+        builder.reject(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    Res.Ok(builder)
+}
+
+compact_tag* = (count: usize, first: TypeId, second: TypeId) usize {
+    (count != 2 || (first.index == 0) == (second.index == 0)) ? count
+    (first.index != 0) ? 0
+    1
+}
+
+argument_file* = (source: ArgumentSource) SourceFile {
+    source ?
+        | .Local => SourceFile.Local()
+        | .Header => SourceFile.Header()
+        | .Interface => SourceFile.Interface()
+}
+
+argument_spelling* = (sources: ModuleSources, binding: Specialization) Slice<u8> {
+    source_text(sources, "", argument_file(binding.argument_source)).text
+}
+
+definition_source* = (sources: ModuleSources, signature: CheckedSignature) ImplSource {
+    signature.is_header_template() ? sources.header
+    signature.uses_interface_body() ? sources.interface
+    sources.local
+}
+
+interface_record_origin* = (origin: DeclarationOrigin) bool {
+    origin ?
+        | .InterfaceRecord => true
+        | .InterfaceDependency => true
+        | _ => false
+}
+
+declaration_file* = (origin: DeclarationOrigin) SourceFile {
+    origin ?
+        | .Header => SourceFile.Header()
+        | .HeaderGeneric => SourceFile.Header()
+        | .HeaderTemplate => SourceFile.Header()
+        | .Implementation => SourceFile.Local()
+        | .Nested(_) => SourceFile.Local()
+        | _ => SourceFile.Interface()
+}
+
+// Keep the borrow tied to its input when a literal view retains the slice.
+SourceText* = { text*: Slice<u8> }
+
+source_text* = (sources: ModuleSources, body: Slice<u8>, file: SourceFile) SourceText {
+    file ?
+        | .Body => SourceText(text: body)
+        | .Local => SourceText(text: sources.local.text)
+        | .Header => SourceText(text: sources.header.text)
+        | .Interface => SourceText(text: sources.interface.text)
+}
+
+declaration_error* = (origin: DeclarationOrigin, code: DiagnosticCode, span: Span) CompileError {
+    source_error_at(code, diagnostic_source(declaration_file(origin)), span)
+}
+
+diagnostic_source = (file: SourceFile) DiagnosticSource {
+    file ?
+        | .Header => DiagnosticSource.Header()
+        | .Interface => DiagnosticSource.Interface()
+        | _ => DiagnosticSource.Input()
+}
+
+result_node_cases = (node: TypeNode) Res<ResultCases> {
+    node ? | .Result(cases) => Res.Some(cases) | _ => Res.None()
+}
+
+optional_node_payload = (node: TypeNode) TypeId {
+    node ? | .Optional(payload) => payload | _ => no_type()
+}
+
+borrow_form_of = (node: TypeNode) u8 {
+    node ? | .Ptr(_) => TypeForm.shared | .MutPtr(_) => TypeForm.mutable | _ => TypeForm.resolved
+}
+
+receiver_type_of = (node: TypeNode, type_id: TypeId) TypeId {
+    node ? | .Ptr(target) => target | .MutPtr(target) => target | _ => type_id
+}
+
+storage_type_of = (node: TypeNode, type_id: TypeId) TypeId {
+    node ?
+        | .Optional(payload) => payload
+        | .Result(_) => no_type()
+        | _ => receiver_type_of(node, type_id)
+}
+
+scalar_storage_properties* = (type_id: TypeId) u8 {
+    (type_id.index == TypeCode.optional_address || type_id.index == TypeCode.owned_address) ?
+        StorageProperty.owns | StorageProperty.cannot_copy
+    (type_id.index == TypeCode.slice) ? StorageProperty.borrows_bytes | StorageProperty.cannot_copy
+    // Raw bytes cannot be assumed to contain a valid C boolean.
+    (type_id.index < TypeCode.slice && type_id.index != TypeCode.bool) ? 0
+    StorageProperty.cannot_copy
+}
+
+header_record_origin* = (origin: DeclarationOrigin) bool {
+    origin ?
+        | .Header => true
+        | .InterfaceRecord => true
+        | _ => false
+}

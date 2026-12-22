@@ -1,2 +1,0 @@
-a bitwise operator needs parentheses beside `==`: write `(a & b) == b`
-4:14

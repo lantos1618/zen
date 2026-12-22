@@ -1,0 +1,11 @@
+{Build, Artifact} = @pkg.std.build
+
+build* = (b: Build) Artifact {
+    sdl = b.native_library("sdl", "../SDL2")
+        .include_dir("include")
+        .library_dir("lib")
+        .link("SDL2")
+        .header("SDL.h");
+
+    b.executable("game", "src/main.z").depends_on(sdl)
+}

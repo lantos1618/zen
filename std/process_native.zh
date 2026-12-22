@@ -1,0 +1,5 @@
+// POSIX child status and the thread's current read-only file mapping.
+ChildStatus* = { code*: i32, timeout*: bool, limit*: bool, elapsed*: usize }
+capture_child_env*: (argv: Slice<u8>, variable: Slice<u8>, seconds: u32, limit: usize) ChildStatus
+file_view*: () Slice<u8>
+get_variable*: (name: Slice<u8>) Slice<u8>

@@ -1,0 +1,165 @@
+// A template's local names retain their offsets in the importer's original
+// concatenation, even when the arena was populated in a different order.
+BindingOrigin* = { shared*: usize, local*: usize }
+
+Ascii* = {
+    | zero: u8 = 0x30
+    | nine: u8 = 0x39
+    | lower_a: u8 = 0x61
+    | lower_f: u8 = 0x66
+    | lower_z: u8 = 0x7a
+    | case_bit: u8 = 0x20
+    | point: u8 = 0x2e
+    | slash: u8 = 0x2f
+    | dash: u8 = 0x2d
+    | underscore: u8 = 0x5f
+    | hex_prefix = "0x"
+}
+
+ascii_lower = (byte: u8) u8 { byte | Ascii.case_bit }
+ascii_digit* = (byte: u8) bool { !(byte < Ascii.zero || Ascii.nine < byte) }
+ascii_letter* = (byte: u8) bool {
+    lower = ascii_lower(byte);
+    !(lower < Ascii.lower_a || Ascii.lower_z < lower)
+}
+
+digit_value = (byte: u8) usize {
+    ascii_digit(byte) ? byte.as_usize() - Ascii.zero.as_usize()
+    lower = ascii_lower(byte);
+    (lower < Ascii.lower_a || Ascii.lower_f < lower) ? 16
+    lower.as_usize() - Ascii.lower_a.as_usize() + 10
+}
+
+NameHash = {
+    | multiplier: usize = 31
+    | modulus: usize = 16777213
+    | chunk: usize = 8
+}
+
+Span* = {
+    begin*: usize, end*: usize,
+
+    quoted_content* = (self: Span) Span { Span(begin: self.begin + 1, end: self.end - 1) },
+
+    same_name_in* = (self: Span, source: Slice<u8>, right_source: Slice<u8>, right: Span) bool {
+        count = self.end - self.begin;
+        (count != right.end - right.begin) ? false
+        offset :: usize = 0;
+        while(offset < count, {
+            (source[self.begin + offset] != right_source[right.begin + offset]) ? false
+            offset = offset + 1;
+        });
+        true
+    },
+
+    same_name* = (self: Span, source: Slice<u8>, right: Span) bool {
+        self.same_name_in(source, source, right)
+    },
+
+    matches* = (self: Span, source: Slice<u8>, name: Slice<u8>) bool {
+        self.same_name_in(source, name, Span(begin: 0, end: name.len()))
+    },
+
+    symbol_hash* = (self: Span, source: Slice<u8>) usize {
+        hash :: usize = 0;
+        offset ::= self.begin;
+        // Reducing once per chunk preserves the same polynomial hash. Even
+        // (modulus - 1) * 31^8 + 255 * (31^8 - 1) / 30 fits a 64-bit usize.
+        while(offset < self.end, {
+            end = (NameHash.chunk < self.end - offset) ? | true => offset + NameHash.chunk | false => self.end;
+            while(offset < end, {
+                hash = hash * NameHash.multiplier + source[offset].as_usize();
+                offset = offset + 1;
+            });
+            hash = hash % NameHash.modulus;
+        });
+        hash
+    },
+
+    // Header text positions are u32. Reserving one hash range per position
+    // keeps the indexes of consecutively appended headers in sorted order.
+    scoped_symbol_hash* = (self: Span, source: Slice<u8>, start: usize) usize {
+        start * NameHash.modulus + self.symbol_hash(source)
+    },
+
+    decimal_point* = (self: Span, source: Slice<u8>) usize {
+        pos ::= self.begin;
+        while(pos < self.end && source[pos] != Ascii.point, { pos = pos + 1; });
+        pos
+    },
+
+    read_character* = (self: Span, source: Slice<u8>) Res<usize> {
+        start = self.begin + 1;
+        end = self.end - 1;
+        (end == start + 2 && source[start] == StringSpelling.slash && source[start + 1] == StringSpelling.apostrophe) ?
+            Res.Some(StringSpelling.apostrophe.as_usize())
+        byte = read_string_byte(source, start, end);
+        (byte.width == 0 || start + byte.width != end) ? Res.None()
+        Res.Some(byte.value)
+    },
+
+    quote_width = (self: Span, source: Slice<u8>) usize {
+        first = self.begin;
+        !(self.end - first < 6) && source[first] == StringSpelling.quote &&
+            source[first + 1] == StringSpelling.quote && source[first + 2] == StringSpelling.quote ? 3
+        1
+    },
+
+    read_string_literal* = (self: Span, source: Slice<u8>) Res<StringLiteral> {
+        (self.end < self.begin || source.len() < self.end || self.end - self.begin < 2) ? Res.None()
+        quotes = self.quote_width(source);
+        contents = Span(begin: self.begin + quotes, end: self.end - quotes);
+        offset ::= contents.begin;
+        length :: usize = 0;
+        while(offset < contents.end, {
+            byte = read_string_byte(source, offset, contents.end);
+            (byte.width == 0) ? Res.None()
+            offset = offset + byte.width;
+            length = length + 1;
+        });
+        Res.Some(StringLiteral(contents: contents, length: length))
+    },
+}
+
+parse_literal* = (source: Slice<u8>, span: Span, limit: usize) Res<usize> {
+    prefix = Ascii.hex_prefix;
+    hex = 1 < span.end - span.begin && source[span.begin] == prefix[0] && ascii_lower(source[span.begin + 1]) == prefix[1];
+    radix :: usize = hex ? | true => 16 | false => 10;
+    offset ::= span.begin + 2 * hex.as_usize();
+    (offset == span.end) ? Res.None()
+    value :: usize = 0;
+    while(offset < span.end, {
+        digit = digit_value(source[offset]);
+        (!(digit < radix) || limit < digit || (limit - digit) / radix < value) ? Res.None()
+        value = value * radix + digit;
+        offset = offset + 1;
+    });
+    Res.Some(value)
+}
+
+StringLiteral* = { contents*: Span, length*: usize }
+StringByte* = { value*: usize, width*: usize }
+
+empty_span* = () Span { Span(begin: 0, end: 0) }
+
+StringSpelling* = {
+    | apostrophe: u8 = 0x27
+    | quote: u8 = 0x22
+    | slash: u8 = 0x5c
+    | newline: u8 = 0x6e
+    | carriage_return: u8 = 0x72
+    | tab: u8 = 0x74
+}
+
+read_string_byte* = (source: Slice<u8>, offset: usize, end: usize) StringByte {
+    byte = source[offset];
+    (byte != StringSpelling.slash) ? StringByte(value: byte.as_usize(), width: 1)
+    !(offset + 1 < end) ? StringByte(value: 0, width: 0)
+    escape = source[offset + 1];
+    (escape == StringSpelling.slash || escape == StringSpelling.quote) ? StringByte(value: escape.as_usize(), width: 2)
+    (escape == StringSpelling.newline) ? StringByte(value: 10, width: 2)
+    (escape == StringSpelling.carriage_return) ? StringByte(value: 13, width: 2)
+    (escape == StringSpelling.tab) ? StringByte(value: 9, width: 2)
+    (escape == Ascii.zero) ? StringByte(value: 0, width: 2)
+    StringByte(value: 0, width: 0)
+}

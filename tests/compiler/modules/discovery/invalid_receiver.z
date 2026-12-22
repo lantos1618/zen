@@ -1,0 +1,2 @@
+{AdvanceTrait} = @pkg.local.receiver_api
+query* = () Slice<u8> { @meta(AdvanceTrait).implementations() }

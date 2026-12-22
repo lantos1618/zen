@@ -1,0 +1,12 @@
+{CompileOutput} = @pkg.local.outputs
+{EmitScope} = @pkg.local.backend
+{SignatureTable} = @pkg.local.signature_table
+{Span} = @pkg.local.syntax
+{Artifact} = @pkg.local.artifact
+{CompileError} = @pkg.local.diagnostic
+
+OutputChoice* = { known*: bool, output*: CompileOutput }
+output_mode*: (text: Slice<u8>, name: Span) OutputChoice
+artifact_output*: (text: Slice<u8>, name: Span) OutputChoice
+backend_inventory*: () Slice<u8>
+render*: (output: CompileOutput, table: Ptr<SignatureTable>, scope: EmitScope) Res<Artifact, CompileError>

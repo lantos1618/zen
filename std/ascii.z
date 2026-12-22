@@ -1,0 +1,42 @@
+Ascii = { | case_bit: u8 = 0x20 }
+
+between = (byte: u8, first: u8, last: u8) bool {
+    !(byte < first || last < byte)
+}
+
+u8.impl(AsciiTrait, {
+    is_ascii_digit = (byte: u8) bool { between(byte, '0', '9') },
+    is_ascii_upper = (byte: u8) bool { between(byte, 'A', 'Z') },
+    is_ascii_letter = (byte: u8) bool {
+        between(byte, 'a', 'z') || byte.is_ascii_upper()
+    },
+    is_ascii_alphanumeric = (byte: u8) bool { byte.is_ascii_digit() || byte.is_ascii_letter() },
+    is_ascii_hex_digit = (byte: u8) bool {
+        byte.ascii_hex_value() ? | .Some(_) => true | .None => false
+    },
+    ascii_hex_value = (byte: u8) Res<usize> {
+        byte.is_ascii_digit() ? Res.Some((byte - '0').as_usize())
+        lower = byte.to_ascii_lower();
+        between(lower, 'a', 'f') ? Res.Some((lower - 'a').as_usize() + 10)
+        Res.None()
+    },
+    to_ascii_lower = (byte: u8) u8 {
+        byte.is_ascii_upper() ? byte | Ascii.case_bit
+        byte
+    }
+})
+
+parse_decimal = (bytes: Slice<u8>, start: usize, end: usize, limit: usize) Res<usize> {
+    !(start < end) || bytes.len() < end ? Res.None()
+    value :: usize = 0;
+    i ::= start;
+    while(i < end, {
+        byte = bytes[i];
+        !byte.is_ascii_digit() ? Res.None()
+        digit = (byte - '0').as_usize();
+        limit < digit || (limit - digit) / 10 < value ? Res.None()
+        value = value * 10 + digit;
+        i = i + 1;
+    });
+    Res.Some(value)
+}

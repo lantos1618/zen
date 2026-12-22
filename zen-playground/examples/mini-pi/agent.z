@@ -1,0 +1,74 @@
+Address* = { | none: usize = 0 | pi: usize = 1 }
+Limit* = { | agents: usize = 8 | name: usize = 24 }
+
+// Each grant occupies one bit. Bundles compose with |.
+Capability* = {
+    | CreateAgent: usize = 1
+    | ReadAgent: usize = 2
+    | ListAgents: usize = 4
+    | UpdateAgent: usize = 8
+    | DeleteAgent: usize = 16
+    | SendMessage: usize = 32
+    | Delegate: usize = 64
+    | Inference: usize = 128
+}
+
+worker_grants* = () usize { Capability.SendMessage | Capability.Inference }
+
+orchestrator_grants* = () usize {
+    worker_grants() | Capability.CreateAgent | Capability.ReadAgent | Capability.ListAgents |
+        Capability.UpdateAgent | Capability.DeleteAgent | Capability.Delegate
+}
+
+has* = (grants: usize, requested: usize) bool { (grants & requested) == requested }
+can_delegate* = (grants: usize, requested: usize) bool {
+    requested == 0 || has(grants, Capability.Delegate | requested)
+}
+
+can_spawn* = (grants: usize, id: usize, name: Slice<u8>, requested: usize) bool {
+    !(Address.pi < id) || Limit.agents < id ? false
+    has(grants, Capability.CreateAgent) && can_delegate(grants, requested) && valid_name(name)
+}
+
+valid_name* = (name: Slice<u8>) bool {
+    name.len() == 0 || Limit.name < name.len() ? false
+    i :: usize = 0;
+    while(i < name.len(), {
+        c = name[i];
+        letter = !(c < 'A' || 'Z' < c) || !(c < 'a' || 'z' < c);
+        suffix = !(c < '0' || '9' < c) || c == '-' || c == '_';
+        !letter && (i == 0 || !suffix) ? false
+        i = i + 1;
+    });
+    true
+}
+
+instructions* = (id: usize) Slice<u8> {
+    id == Address.pi ?
+        "You are Pi. Manage agents and communicate using only your granted tools. Answer directly or ask an agent and relay its reply. You have no access to files, commands or the board."
+    "Answer the sender directly. Use only tools explicitly granted to you."
+}
+
+// The browser uses these names in settings and tool arguments.
+capability_name* = (bit: usize) Slice<u8> {
+    bit == Capability.CreateAgent ? "CreateAgent"
+    bit == Capability.ReadAgent ? "ReadAgent"
+    bit == Capability.ListAgents ? "ListAgents"
+    bit == Capability.UpdateAgent ? "UpdateAgent"
+    bit == Capability.DeleteAgent ? "DeleteAgent"
+    bit == Capability.SendMessage ? "SendMessage"
+    bit == Capability.Delegate ? "Delegate"
+    bit == Capability.Inference ? "Inference"
+    ""
+}
+
+can_manage* = (actor: usize, parent: usize) bool {
+    parent != Address.none && (actor == Address.pi || actor == parent)
+}
+
+can_update* = (authority: usize, old: usize, requested: usize) bool {
+    !has(authority, Capability.UpdateAgent) ? false
+    has(old, requested) || can_delegate(authority, requested)
+}
+
+can_remove* = (grants: usize) bool { has(grants, Capability.DeleteAgent) }

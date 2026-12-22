@@ -1,0 +1,11 @@
+{Boxed, read_boxed, via_box} = @pkg.local.generic_receiver
+
+Atom = { n: usize }
+
+read_both = (box: Boxed<Atom>) usize {
+    method = box.read_boxed();
+    direct = read_boxed<Atom>(box);
+    method.n + direct.n
+}
+
+read_twice* = () usize { read_both(via_box<Atom>(Atom(n: 21))) }

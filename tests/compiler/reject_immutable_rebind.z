@@ -1,0 +1,5 @@
+advance = (start: usize) usize {
+    offset = start;
+    offset = offset + 1;
+    offset
+}

@@ -1,0 +1,645 @@
+{DebugLayout, Dwarf, debug_abbrev, debug_headers} = @pkg.local.macho_debug
+{Mach, Reloc, MachBytes, mach_bytes} = @pkg.local.macho_bytes
+{align_up} = @pkg.local.apple_abi
+{MacSignature, MachPage, mac_signature, sign_image} = @pkg.local.macho_sign
+{Records, records} = @pkg.local.storage
+{system_allocator, SystemAllocator} = @pkg.local.mem
+{Span} = @pkg.local.syntax
+{write_output} = @pkg.local.zen_host_file
+
+// The host supplies size-prefixed MH_OBJECT files. All offsets below refer
+// to the immutable input slice or the image, never to host pointers.
+Format = {
+    | executable: usize = 2
+    | code_signature: usize = 0x1d
+    | signature_command: usize = 16
+    | base: usize = 0x100000000
+    | prefix: usize = 4096
+    | stub: usize = 12
+    | buckets: usize = 1021
+    | max_image: usize = 0x7ffffff
+    | executable_flags: usize = 0x200085
+    | libsystem = "/usr/lib/libSystem.B.dylib"
+}
+
+// A minimal libSystem import surface for Zen and its native host. A missing
+// Zen definition must fail at link time, even if the call is unreachable.
+System = {
+    | names = "_CC_SHA256\0__DefaultRuneLocale\0__NSGetExecutablePath\0___assert_rtn\0___chkstk_darwin\0___error\0___maskrune\0___memcpy_chk\0___stack_chk_fail\0___stack_chk_guard\0___stderrp\0___stdinp\0___stdoutp\0_abort\0_access\0_aligned_alloc\0_bzero\0_calloc\0_clock_gettime_nsec_np\0_close\0_closedir\0_dup\0_environ\0_exit\0_fchmod\0_fclose\0_fdopen\0_fdopendir\0_feof\0_ferror\0_fflush\0_fileno\0_fopen\0_fprintf\0_fputc\0_fputs\0_fread\0_free\0_fseek\0_fstat\0_ftruncate\0_fwrite\0_getdelim\0_getenv\0_getline\0_link\0_lseek\0_lstat\0_malloc\0_memchr\0_memcmp\0_memcpy\0_memmove\0_memset\0_mkdir\0_mkdtemp\0_mkstemp\0_nftw\0_open\0_openat\0_opendir\0_perror\0_posix_memalign\0_posix_spawn\0_posix_spawn_file_actions_adddup2\0_posix_spawn_file_actions_destroy\0_posix_spawn_file_actions_init\0_posix_spawnp\0_pread\0_printf\0_pthread_attr_destroy\0_pthread_attr_init\0_pthread_attr_setstacksize\0_pthread_create\0_pthread_join\0_pthread_once\0_putchar\0_puts\0_qsort\0_read\0_readdir\0_readlink\0_realloc\0_realpath\0_realpath$DARWIN_EXTSN\0_remove\0_rename\0_renamex_np\0_rmdir\0_sigaction\0_snprintf\0_stat\0_strchr\0_strcmp\0_strcspn\0_strdup\0_strerror\0_strlen\0_strncmp\0_strndup\0_strpbrk\0_strrchr\0_strspn\0_strstr\0_strtoull\0_tmpfile\0_uname\0_unlink\0_unlinkat\0_vsnprintf\0_waitpid\0_write\0"
+}
+
+ImageName = {
+    | page_zero = "__PAGEZERO"
+    | data_segment = "__DATA"
+    | data_section = "__data"
+    | data_const_segment = "__DATA_CONST"
+    | linkedit_segment = "__LINKEDIT"
+    | ld_segment = "__LD"
+    | dynamic_loader = "/usr/lib/dyld"
+    | main = "_main"
+    | zen_main = "_zen_main"
+}
+
+LinkMessage = {
+    | duplicate_symbol = "duplicate symbol "
+    | undefined_symbol = "undefined symbol "
+    | newline = "\n"
+}
+
+word = (bytes: Slice<u8>, pos: usize) usize {
+    bytes[pos].as_usize() | (bytes[pos + 1].as_usize() << 8) |
+        (bytes[pos + 2].as_usize() << 16) | (bytes[pos + 3].as_usize() << 24)
+}
+
+page = (n: usize) usize { align_up(n, MachPage.size) }
+
+Field = { pos: usize }
+Part = {
+    source: usize, size: usize, reloc: usize, count: usize, address: usize,
+    offset: usize, data: usize, skip: usize, code: usize,
+}
+
+Module = {
+    parts: usize, count: usize, symbols: usize, names: Span, total: usize, first: usize,
+
+    name = (self: Module, bytes: Slice<u8>, index: usize) Span {
+        first = self.names.begin + word(bytes, self.symbols + index * Mach.nlist_size);
+        !(first < self.names.end) ? Span(begin: self.names.end, end: self.names.end)
+        last ::= first;
+        while(last < self.names.end && bytes[last] != 0, { last = last + 1; });
+        (last == self.names.end) ? Span(begin: first, end: first)
+        Span(begin: first, end: last)
+    },
+}
+
+Position = { text: usize, data: usize }
+Definition = { name: Span, next: usize, target: Target }
+Image = {
+    stubs: usize, data: usize, got: usize, linkedit: usize, entry: usize, debug: DebugLayout,
+
+    debug_start = (self: Image) usize { self.linkedit - page(self.debug.size()) },
+
+    address = (self: Image, data: usize, offset: usize) usize {
+        offset + data * self.data
+    },
+}
+
+Link = {
+    modules:: Records<Module>, parts:: Records<Part>, heads:: Records<Field>,
+    definitions:: Records<Definition>, cursor:: Position, entry:: Field,
+    debug_info:: MachBytes, debug_line:: MachBytes,
+
+    release = (self: Link) void {
+        self.debug_info.release();
+        self.debug_line.release();
+        self.modules.release();
+        self.parts.release();
+        self.heads.release();
+        self.definitions.release()
+    },
+
+    parse = (self: MutPtr<Link>, bytes: Slice<u8>) bool {
+        !self.heads.fill_to_mut(Format.buckets, Field(pos: 0)) ? false
+        pos :: usize = 0;
+        while(pos < bytes.len(), {
+            (bytes.len() - pos < 4) ? false
+            size = word(bytes, pos);
+            begin = pos + 4;
+            (size < Mach.header_size || bytes.len() - begin < size) ? false
+            !self.read_object(bytes, begin, size) ? false
+            pos = begin + size;
+        });
+        true
+    },
+
+    read_object = (self: MutPtr<Link>, bytes: Slice<u8>, begin: usize, size: usize) bool {
+        (word(bytes, begin) != Mach.magic64 || word(bytes, begin + 4) != Mach.arm64 ||
+            (word(bytes, begin + 8) & 0xffffff) != 0 || word(bytes, begin + 12) != Mach.object) ? false
+        start = self.parts.len();
+        end = begin + Mach.header_size + word(bytes, begin + 20);
+        (begin + size < end) ? false
+        pos ::= begin + Mach.header_size;
+        remaining ::= word(bytes, begin + 16);
+        sym :: usize = 0;
+        while(remaining != 0, {
+            (end - pos < 8) ? false
+            kind = word(bytes, pos);
+            length = word(bytes, pos + 4);
+            (length < 8 || end - pos < length) ? false
+            kind == Mach.build_version && (length < Mach.version_size || word(bytes, pos + 8) != Mach.macos) ? false
+            kind == Mach.segment64 && !self.read_segment(bytes, begin, size, pos, length) ? false
+            (kind == Mach.symtab && (length != Mach.symtab_size || sym != 0)) ? false
+            sym = (kind == Mach.symtab) ? | true => pos | false => sym;
+            remaining = remaining - 1;
+            pos = pos + length;
+        });
+        (pos != end || sym == 0) ? false
+        symbols = begin + word(bytes, sym + 8);
+        count = word(bytes, sym + 12);
+        strings = begin + word(bytes, sym + 16);
+        limit = strings + word(bytes, sym + 20);
+        (begin + size < symbols + count * Mach.nlist_size || begin + size < limit) ? false
+        file = Module(first: self.first_symbol(), parts: start, count: self.parts.len() - start, symbols: symbols,
+            names: Span(begin: strings, end: limit), total: count);
+        self.modules.push_mut(file) && self.globals(bytes, file) && self.debug(bytes, file)
+    },
+
+    // Zen objects place one DWARF unit after __text and __const. Accept
+    // the exact abbreviation schema only, never rewrite foreign debug data.
+    debug = (self: MutPtr<Link>, bytes: Slice<u8>, file: Module) bool {
+        file.count != 5 ? true
+        text = self.parts.at(file.parts);
+        abbrev = self.parts.at(file.parts + 2);
+        info = self.parts.at(file.parts + 3);
+        line = self.parts.at(file.parts + 4);
+        (text.code == 0 || abbrev.skip == 0 || info.skip == 0 || line.skip == 0 ||
+            abbrev.size != Dwarf.abbrev_bytes) ? true
+        schema ::= mach_bytes(system_allocator());
+        ok = debug_abbrev(schema);
+        matches = ok && schema.len() == Dwarf.abbrev_bytes && schema.matches(Span(begin: 0, end: Dwarf.abbrev_bytes), bytes,
+            Span(begin: abbrev.source, end: abbrev.source + abbrev.size));
+        schema.release();
+        !ok ? false
+        !matches ? true
+        (info.size < Dwarf.unit_pc + 12 || info.count < 2 || line.count != 1 ||
+            word(bytes, info.source + Dwarf.stmt_offset) != 0) ? false
+        offset = self.debug_line.len();
+        self.debug_info.range(bytes, info.source, Dwarf.stmt_offset) && self.debug_info.u32(offset) &&
+            debug_copy(self.debug_info, bytes, text, info, Dwarf.unit_pc) &&
+            debug_copy(self.debug_line, bytes, text, line, 0)
+    },
+
+    first_symbol = (self: MutPtr<Link>) usize {
+        self.modules.len() == 0 ? 0
+        previous = self.modules.at(self.modules.len() - 1);
+        previous.first + previous.total
+    },
+
+    read_segment = (self: MutPtr<Link>, bytes: Slice<u8>, begin: usize, size: usize, pos: usize, length: usize) bool {
+        (length < Mach.segment_header) ? false
+        count = word(bytes, pos + 64);
+        (length != Mach.segment_header + count * Mach.section_size) ? false
+        index :: usize = 0;
+        while(index < count, {
+            !self.read_part(bytes, begin, size, pos + Mach.segment_header + index * Mach.section_size) ? false
+            index = index + 1;
+        });
+        true
+    },
+
+    read_part = (self: MutPtr<Link>, bytes: Slice<u8>, begin: usize, size: usize, at: usize) bool {
+        address = word(bytes, at + 32);
+        length = word(bytes, at + 40);
+        source = word(bytes, at + 48);
+        power = word(bytes, at + 52);
+        reloc = word(bytes, at + 56);
+        count = word(bytes, at + 60);
+        (word(bytes, at + 36) != 0 || word(bytes, at + 44) != 0 ||
+            MachPage.exponent < power || size < source + length || size < reloc + 8 * count) ? false
+        // Keep debug metadata out of the code and writable data ranges.
+        skip = named(bytes, at + 16, ImageName.ld_segment) || named(bytes, at + 16, Dwarf.segment);
+        data = named(bytes, at + 16, ImageName.data_segment) || named(bytes, at + 16, ImageName.data_const_segment);
+        (!skip && !data && !named(bytes, at + 16, Mach.text_segment)) ? false
+        // Regular bytes, strings, and numeric literals can be concatenated.
+        // TLS, initializers and other special sections need loader support.
+        section = word(bytes, at + 64) & 0xff;
+        (!skip && section != 0 && section != 2 && section != 3 && section != 4 && section != 14) ? false
+        code = !skip && !data && named(bytes, at, Mach.text_section);
+        (length != 0 && source == 0) ? false
+        cursor = self.cursor;
+        base = data ? | true => cursor.data | false => cursor.text;
+        offset = align_up(base, alignment_of(power));
+        (!skip && Format.max_image < offset + length) ? false
+        self.cursor.replace(advance(cursor, offset + length, data, skip));
+        self.parts.push_mut(Part(source: begin + source, size: length, reloc: begin + reloc, count: count,
+            address: address, offset: offset, data: data.as_usize(), skip: skip.as_usize(), code: code.as_usize()))
+    },
+
+    globals = (self: MutPtr<Link>, bytes: Slice<u8>, file: Module) bool {
+        n :: usize = 0;
+        while(n < file.total, {
+            item = file.symbols + n * Mach.nlist_size;
+            kind = bytes[item + 4].as_usize();
+            ((kind & 0x0f) == 0x0f && !self.add_global(bytes, file, item, file.name(bytes, n))) ? false
+            n = n + 1;
+        });
+        true
+    },
+
+    // A host main takes precedence over Zen's entry, in either object order.
+    note_entry = (self: MutPtr<Link>, entry: bool, main: bool, offset: usize) void {
+        (!entry || (!main && self.entry.pos != 0)) ? void
+        self.entry.replace(Field(pos: offset));
+    },
+
+    add_global = (self: MutPtr<Link>, bytes: Slice<u8>, file: Module, item: usize, name: Span) bool {
+        (name.begin == name.end) ? false
+        main = name.matches(bytes, ImageName.main);
+        entry = main || name.matches(bytes, ImageName.zen_main);
+        target = local_target(self.parts, bytes, file, item, entry);
+        !target.valid() ? false
+        self.note_entry(entry, main, target.offset);
+        bucket = name.symbol_hash(bytes) % Format.buckets;
+        head = self.heads.at(bucket).pos;
+        lookup(self.definitions, head, bytes, name) ? .Some(_) => report_name(LinkMessage.duplicate_symbol, bytes, name)
+        index = self.definitions.len() + 1;
+        self.definitions.push_mut(Definition(name: name, next: head, target: target)) &&
+            self.heads.set_mut(bucket, Field(pos: index))
+    },
+}
+
+// Section-relative references arrive in reverse order, including unaligned
+// PC fields in DWARF. The linked image stores unslid, absolute addresses.
+debug_copy = (out: MutPtr<MachBytes>, bytes: Slice<u8>, text: Part, part: Part, start: usize) bool {
+    (part.size < 6 || word(bytes, part.source) != part.size - 4 ||
+        bytes[part.source + 4].as_usize() != Dwarf.version) ? false
+    left ::= part.count;
+    cursor ::= start;
+    while(left != 0, {
+        left = left - 1;
+        rel = part.reloc + left * 8;
+        pos = word(bytes, rel);
+        (pos < cursor || part.size < pos + 8 || word(bytes, rel + 4) != Dwarf.text_reference) ? false
+        delta = word(bytes, part.source + pos);
+        (text.size < delta || word(bytes, part.source + pos + 4) != 0) ? false
+        !out.range(bytes, part.source + cursor, pos - cursor) || !out.u64(Format.base + text.offset + delta) ? false
+        cursor = pos + 8;
+    });
+    out.range(bytes, part.source + cursor, part.size - cursor)
+}
+
+named = (bytes: Slice<u8>, at: usize, text: Slice<u8>) bool {
+    bytes[at + text.len()] == 0 && Span(begin: at, end: at + text.len()).matches(bytes, text)
+}
+
+alignment_of = (power: usize) usize {
+    i :: usize = 0;
+    alignment :: usize = 1;
+    while(i < power, { alignment = alignment * 2; i = i + 1; });
+    alignment
+}
+
+advance = (old: Position, next: usize, data: bool, skip: bool) Position {
+    skip ? old
+    data ? Position(text: old.text, data: next)
+    Position(text: next, data: old.data)
+}
+
+report_name = (message: Slice<u8>, bytes: Slice<u8>, name: Span) bool {
+    out ::= mach_bytes(system_allocator());
+    ok = out.write(message) && out.range(bytes, name.begin, name.end - name.begin) && out.write(LinkMessage.newline);
+    text = out.into_bytes();
+    ok && write_output(2, text.slice());
+    text.release();
+    false
+}
+
+system_name = (bytes: Slice<u8>, name: Span) bool {
+    first :: usize = 0;
+    pos :: usize = 0;
+    while(pos < System.names.len(), {
+        last = System.names[pos] == 0;
+        last && name.same_name_in(bytes, System.names, Span(begin: first, end: pos)) ? true
+        pos = pos + 1;
+        first = last ? | true => pos | false => first;
+    });
+    false
+}
+
+lookup = (definitions: Ptr<Records<Definition>>, head: usize, bytes: Slice<u8>, name: Span) Res<Target> {
+    node ::= head;
+    while(node != 0, {
+        item = definitions.at(node - 1);
+        item.name.same_name(bytes, name) ? Res.Some(item.target)
+        node = item.next;
+    });
+    Res.None()
+}
+
+// Resolve each symbol once. Relocations index the module's range in targets.
+TargetKind = | Text | Data | System | Invalid
+Target = {
+    kind: TargetKind, offset: usize,
+    valid = (self: Target) bool { self.kind ? | .Invalid => false | _ => true },
+}
+
+// Globals and local relocation targets must obey the same section bounds.
+// An entry point must also name a complete instruction in the text section.
+local_target = (parts: Ptr<Records<Part>>, bytes: Slice<u8>, file: Module, at: usize, entry: bool) Target {
+    invalid = Target(kind: TargetKind.Invalid(), offset: 0);
+    section = bytes[at + 5].as_usize();
+    (section == 0 || file.count < section) ? invalid
+    part = parts.at(file.parts + section - 1);
+    value = word(bytes, at + 8);
+    (part.skip != 0 || value < part.address || part.address + part.size < value || word(bytes, at + 12) != 0) ? invalid
+    offset = part.offset + (value - part.address);
+    entry && (part.code == 0 || offset % 4 != 0 || part.address + part.size < value + 4) ? invalid
+    kind = (part.data == 0) ? | true => TargetKind.Text() | false => TargetKind.Data();
+    Target(kind: kind, offset: offset)
+}
+
+Imports = {
+    names:: Records<Span>, targets:: Records<Target>,
+    release = (self: Imports) void { self.names.release(); self.targets.release() },
+
+    collect = (self: MutPtr<Imports>, link: Ptr<Link>, bytes: Slice<u8>) bool {
+        index :: usize = 0;
+        while(index < link.modules.len(), {
+            file = link.modules.at(index);
+            pos :: usize = 0;
+            while(pos < file.total, {
+                item = file.symbols + pos * Mach.nlist_size;
+                ok = (bytes[item + 4] == 1) ?
+                    | true => self.request(link, bytes, file.name(bytes, pos))
+                    | false => self.targets.push_mut(local_target(link.parts, bytes, file, item, false));
+                !ok ? false
+                pos = pos + 1;
+            });
+            index = index + 1;
+        });
+        true
+    },
+
+    request = (self: MutPtr<Imports>, link: Ptr<Link>, bytes: Slice<u8>, name: Span) bool {
+        (name.begin == name.end) ? false
+        head = link.heads.at(name.symbol_hash(bytes) % Format.buckets).pos;
+        lookup(link.definitions, head, bytes, name) ? .Some(target) => self.targets.push_mut(target)
+        i :: usize = 0;
+        while(i < self.names.len(), {
+            self.names.at(i).same_name(bytes, name) ? self.targets.push_mut(Target(kind: TargetKind.System(), offset: i))
+            i = i + 1;
+        });
+        !system_name(bytes, name) ? report_name(LinkMessage.undefined_symbol, bytes, name)
+        self.names.push_mut(name) && self.targets.push_mut(Target(kind: TargetKind.System(), offset: i))
+    },
+}
+
+Plan = {
+    layout: Image, link: Link, imports: Imports, bytes: Slice<u8>,
+
+    release = (self: Plan) void { self.link.release(); self.imports.release() },
+
+    target = (self: Ptr<Plan>, file: Module, index: usize, flags: usize) Res<usize> {
+        got = flags == Reloc.got_page || flags == Reloc.got_low;
+        !(index < file.total) ? Res.None()
+        item = self.imports.targets.at(file.first + index);
+        item.kind ?
+            | .Text => defined_address(item.offset, got)
+            | .Data => defined_address(self.layout.data + item.offset, got)
+            | .System => import_address(self.layout, item.offset, flags, got)
+            | .Invalid => Res.None()
+    },
+}
+
+defined_address = (address: usize, got: bool) Res<usize> {
+    got ? Res.None()
+    Res.Some(address)
+}
+
+import_address = (image: Image, index: usize, flags: usize, got: bool) Res<usize> {
+    got ? Res.Some(image.got + index * 8)
+    flags == Reloc.branch26 ? Res.Some(image.stubs + index * Format.stub)
+    Res.None()
+}
+
+layout_image = (link: Ptr<Link>, count: usize) Image {
+    stubs = align_up(link.cursor.text, 4);
+    data = page(stubs + count * Format.stub);
+    got = data + align_up(link.cursor.data, 8);
+    end = page(got + count * 8 + 1);
+    debug = DebugLayout(info: link.debug_info.len(), line: link.debug_line.len(), relocations: 0);
+    Image(stubs: stubs, data: data, got: got, linkedit: end + page(debug.size()), entry: link.entry.pos, debug: debug)
+}
+
+// AArch64 PC-relative instructions are resolved in the final image. ADDEND
+// precedes its target in the reverse-ordered Mach-O relocation array.
+Fix = {
+    pointer: usize, instruction: usize, flags: usize, symbol: usize, addend: usize,
+}
+
+relocate = (out: MutPtr<MachBytes>, fix: Fix, target: usize) bool {
+    dest = target + fix.addend;
+    bits = fix.instruction;
+    (fix.flags == Reloc.data64) ? out.u64(Format.base + dest + bits)
+    (fix.flags == Reloc.branch26) ? branch_to(out, bits, fix.pointer, dest)
+    (fix.flags == Reloc.page21 || fix.flags == Reloc.got_page) ? address_page(out, bits, fix.pointer, dest)
+    (fix.flags == Reloc.pageoff12 || fix.flags == Reloc.got_low) ? page_offset(out, bits, dest)
+    false
+}
+
+branch_to = (out: MutPtr<MachBytes>, bits: usize, pc: usize, dest: usize) bool {
+    (Format.max_image < dest || dest % 4 != 0 || pc % 4 != 0 || (bits & 0x7fffffff) != 0x14000000) ? false
+    delta = (dest + 0x10000000 - pc) / 4;
+    out.u32(bits | (delta & 0x3ffffff))
+}
+
+address_page = (out: MutPtr<MachBytes>, bits: usize, pc: usize, dest: usize) bool {
+    ((bits & 0xffffffe0) != 0x90000000) ? false
+    delta = (dest / 4096 + 0x200000 - pc / 4096) % 0x200000;
+    out.u32(bits | ((delta % 4) << 29) | ((delta / 4) << 5))
+}
+
+offset_scale = (bits: usize) usize {
+    // ADD immediate is unscaled. Loads/stores encode multiples of their width.
+    ((bits & 0x3b000000) != 0x39000000) ? 1
+    ((bits & 0x04800000) == 0x04800000) ? 16
+    alignment_of(bits / 0x40000000)
+}
+
+page_offset = (out: MutPtr<MachBytes>, bits: usize, dest: usize) bool {
+    ((bits & 0x3b000000) != 0x39000000 && (bits & 0x7fc00000) != 0x11000000) ? false
+    scale = offset_scale(bits);
+    dest % scale == 0 && (bits & 0x003ffc00) == 0 && out.u32(bits | (((dest % 4096) / scale) << 10))
+}
+
+// dyld opcode streams refer to the third segment (__DATA). Imported calls
+// branch to a local stub which reads the corresponding non-lazy pointer.
+Streams = {
+    body:: MachBytes, rebase:: MachBytes, bind:: MachBytes,
+
+    add_pointer = (self: MutPtr<Streams>, offset: usize) bool {
+        self.rebase.byte(0x22) && self.rebase.uleb(offset) && self.rebase.byte(0x51)
+    },
+
+    bind_pointer = (self: MutPtr<Streams>, bytes: Slice<u8>, name: Span, offset: usize) bool {
+        self.bind.byte(0x40) && self.bind.range(bytes, name.begin, name.end - name.begin) &&
+            self.bind.byte(0) && self.bind.byte(0x72) && self.bind.uleb(offset) && self.bind.byte(0x90)
+    },
+
+    apply = (self: MutPtr<Streams>, plan: Ptr<Plan>, file: Module, fix: Fix) bool {
+        plan.target(file, fix.symbol, fix.flags) ? .Some(dest) =>
+            (fix.flags != Reloc.data64 || self.add_pointer(fix.pointer - plan.layout.data)) &&
+                relocate(self.body, fix, dest)
+        // A static pointer to an import (e.g. Tree-sitter's free callback)
+        // needs the loader's address, not a slide applied to a local stub.
+        (fix.flags != Reloc.data64 || !(fix.symbol < file.total) || fix.addend != 0 || fix.instruction != 0) ? false
+        (plan.bytes[file.symbols + fix.symbol * Mach.nlist_size + 4] != 1) ? false
+        name = file.name(plan.bytes, fix.symbol);
+        self.bind_pointer(plan.bytes, name, fix.pointer - plan.layout.data) && self.body.u64(0)
+    },
+
+    copy_part = (self: MutPtr<Streams>, plan: Ptr<Plan>, file: Module, part: Part) bool {
+        base = plan.layout.address(part.data, part.offset);
+        current = self.body.len() + Format.prefix;
+        (base < current || !self.body.zeros(base - current)) ? false
+        cursor :: usize = 0;
+        left ::= part.count;
+        while(left != 0, {
+            left = left - 1;
+            rel = part.reloc + left * 8;
+            pos = word(plan.bytes, rel);
+            info = word(plan.bytes, rel + 4);
+            flags = info & Reloc.flags;
+            wide = flags == Reloc.data64;
+            width :: usize = wide ? | true => 8 | false => 4;
+            (pos < cursor || part.size < pos + width || pos % width != 0) ? false
+            pos != cursor && !self.body.range(plan.bytes, part.source + cursor, pos - cursor) ? false
+            has_addend = left != 0 && word(plan.bytes, rel - 8) == pos &&
+                (word(plan.bytes, rel - 4) & Reloc.flags) == Reloc.addend;
+            extra :: usize = has_addend ? | true => word(plan.bytes, rel - 4) % Mach.symbol_limit | false => 0;
+            !(extra < Mach.symbol_limit / 2) ? false
+            left = left - has_addend.as_usize();
+            wide && (part.data == 0 || word(plan.bytes, part.source + pos + 4) != 0) ? false
+            fix = Fix(pointer: base + pos, instruction: word(plan.bytes, part.source + pos),
+                flags: flags, symbol: info % Mach.symbol_limit, addend: extra);
+            !self.apply(plan, file, fix) ? false
+            cursor = pos + width;
+        });
+        self.body.range(plan.bytes, part.source + cursor, part.size - cursor)
+    },
+
+    copy_segments = (self: MutPtr<Streams>, plan: Ptr<Plan>, data: usize) bool {
+        index :: usize = 0;
+        while(index < plan.link.modules.len(), {
+            file = plan.link.modules.at(index);
+            i :: usize = 0;
+            while(i < file.count, {
+                part = plan.link.parts.at(file.parts + i);
+                part.skip == 0 && part.data == data && !self.copy_part(plan, file, part) ? false
+                i = i + 1;
+            });
+            index = index + 1;
+        });
+        true
+    },
+
+    imports = (self: MutPtr<Streams>, plan: Ptr<Plan>) bool {
+        index :: usize = 0;
+        image = plan.layout;
+        while(index < plan.imports.names.len(), {
+            name = plan.imports.names.at(index);
+            got = image.got + index * 8;
+            // ADRP x16, page ; LDR x16, [x16, offset] ; BR x16.
+            !address_page(self.body, 0x90000010, image.stubs + index * Format.stub, got) ||
+                !page_offset(self.body, 0xf9400210, got) || !self.body.u32(0xd61f0200) ? false
+            !self.bind_pointer(plan.bytes, name, got - image.data) ? false
+            index = index + 1;
+        });
+        true
+    },
+
+    debug = (self: MutPtr<Streams>, plan: Ptr<Plan>) bool {
+        plan.layout.debug.info == 0 ? true
+        pad = plan.layout.debug_start() - (self.body.len() + Format.prefix);
+        self.body.zeros(pad) && debug_abbrev(self.body) && self.body.append_buffer(plan.link.debug_info) &&
+            self.body.append_buffer(plan.link.debug_line)
+    },
+
+    build = (self: MutPtr<Streams>, plan: Ptr<Plan>) bool {
+        image = plan.layout;
+        (image.entry == 0 || Format.max_image < image.linkedit) ? false
+        !self.rebase.byte(0x11) || !self.bind.byte(0x11) || !self.bind.byte(0x51) ? false
+        !self.copy_segments(plan, 0) ? false
+        pad = image.stubs - (self.body.len() + Format.prefix);
+        !self.body.zeros(pad) || !self.imports(plan) || !self.copy_segments(plan, 1) ? false
+        !self.debug(plan) ? false
+        tail = image.linkedit - (self.body.len() + Format.prefix);
+        self.body.zeros(tail) && self.bind.byte(0) && self.rebase.byte(0)
+    },
+}
+
+debug_segment = (out: MutPtr<MachBytes>, image: Image) bool {
+    image.debug.info == 0 ? true
+    at = image.debug_start();
+    size = image.linkedit - at;
+    address = Format.base + at;
+    out.segment(Dwarf.segment, address, size, at, size, 1, image.debug.sections()) &&
+        debug_headers(out, image.debug, address, at, 0)
+}
+
+write_segments = (out: MutPtr<MachBytes>, image: Image, link_size: usize) bool {
+    data_size = image.debug_start() - image.data;
+    out.segment(ImageName.page_zero, 0, Format.base, 0, 0, 0, 0) &&
+        out.segment(Mach.text_segment, Format.base, image.data, 0, image.data, 5, 1) &&
+        out.section(Mach.text_section, Mach.text_segment, Format.base + Format.prefix, image.data - Format.prefix,
+                    Format.prefix, 2, 0, 0, Mach.instructions) &&
+        out.segment(ImageName.data_segment, Format.base + image.data, data_size, image.data, data_size, 3, 1) &&
+        out.section(ImageName.data_section, ImageName.data_segment, Format.base + image.data, data_size, image.data, 2, 0, 0, 0) &&
+        debug_segment(out, image) &&
+        out.segment(ImageName.linkedit_segment, Format.base + image.linkedit, page(link_size), image.linkedit, link_size, 1, 0)
+}
+
+write_commands = (out: MutPtr<MachBytes>, image: Image, rebase: usize, bind: usize, signature: MacSignature) bool {
+    symbols = image.linkedit + align_up(rebase + bind, 8);
+    // mach_header_64, four segments, dyld info, symtab, dysymtab, dyld,
+    // LC_MAIN, build version, libSystem and the embedded signature.
+    extra = (image.debug.info != 0).as_usize();
+    segments = (4 + extra) * Mach.segment_header + (2 + image.debug.sections()) * Mach.section_size;
+    commands = segments + 48 + Mach.symtab_size + Mach.dysymtab_size + 32 + 24 + Mach.version_size + 56 + Format.signature_command;
+    out.header(Format.executable, 12 + extra, commands, Format.executable_flags) &&
+        write_segments(out, image, signature.offset + signature.size - image.linkedit) &&
+        out.pair32(0x80000022, 48) && out.pair32(image.linkedit, rebase) &&
+        out.pair32(image.linkedit + rebase, bind) && out.zeros(24) &&
+        out.symbol_tables(symbols, symbols, 8, 0, 0, 0) &&
+        out.pair32(0xe, 32) && out.u32(12) && out.name16(ImageName.dynamic_loader) && out.zeros(4) &&
+        out.pair32(0x80000028, 24) && out.u64(image.entry) && out.u64(0) &&
+        out.build_version(Mach.macos11) &&
+        out.pair32(0xc, 56) && out.pair32(24, 0) && out.pair32(0x10000, 0x10000) &&
+        out.write(Format.libsystem) && out.zeros(32 - Format.libsystem.len()) &&
+        out.pair32(Format.code_signature, Format.signature_command) && out.pair32(signature.offset, signature.size) &&
+        out.zeros(Format.prefix - Mach.header_size - commands)
+}
+
+write_executable = (fd: usize, plan: Ptr<Plan>, mem: SystemAllocator) bool {
+    parts ::= Streams(body: mach_bytes(mem), rebase: mach_bytes(mem), bind: mach_bytes(mem));
+    ready = parts.build(plan);
+    body = parts.body.into_bytes();
+    rebase = parts.rebase.into_bytes();
+    bind = parts.bind.into_bytes();
+    streams = rebase.len() + bind.len();
+    signature = mac_signature(plan.layout.linkedit + align_up(streams, 8) + 8);
+    prefix ::= mach_bytes(mem);
+    ok = ready && write_commands(prefix, plan.layout, rebase.len(), bind.len(), signature);
+    header = prefix.into_bytes();
+
+    suffix ::= mach_bytes(mem);
+    padded = ok && header.len() == Format.prefix && suffix.write(rebase.slice()) && suffix.write(bind.slice()) &&
+        suffix.zeros(signature.offset - plan.layout.linkedit - streams);
+    linkedit = suffix.into_bytes();
+    rebase.release();
+    bind.release();
+
+    seal ::= mach_bytes(mem);
+    signed = padded && sign_image(seal, mem, signature, plan.layout.data, header.slice(), body.slice(), linkedit.slice());
+    blob = seal.into_bytes();
+    saved = signed && blob.len() == signature.size && write_output(fd, header.slice()) && write_output(fd, body.slice()) &&
+        write_output(fd, linkedit.slice()) && write_output(fd, blob.slice());
+    header.release();
+    body.release();
+    linkedit.release();
+    blob.release();
+    saved
+}
+
+link_mac = (fd: usize, inputs: Slice<u8>) bool {
+    mem = system_allocator();
+    link ::= Link(debug_info: mach_bytes(mem), debug_line: mach_bytes(mem), modules: records<Module>(mem), parts: records<Part>(mem), heads: records<Field>(mem),
+        definitions: records<Definition>(mem), cursor: Position(text: Format.prefix, data: 0), entry: Field(pos: 0));
+    imports ::= Imports(names: records<Span>(mem), targets: records<Target>(mem));
+    ok = link.parse(inputs) && imports.collect(link, inputs);
+    image = layout_image(link, imports.names.len());
+    plan = Plan(layout: image, link: link, imports: imports, bytes: inputs);
+    result = ok && write_executable(fd, plan, mem);
+    plan.release();
+    result
+}

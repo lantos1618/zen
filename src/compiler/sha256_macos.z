@@ -1,0 +1,41 @@
+{HashSize} = @pkg.local.sha256
+{DynVec, GrowFailure, SystemAllocator, dyn_vec, system_allocator} = @pkg.local.mem
+
+aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "aligned_alloc"))
+
+hash: (bytes: Slice<u8>, out: OwnedPtr<u8>) Res<OwnedPtr<u8>> =
+    ffi(c.symbol("CommonCrypto/CommonDigest.h", "CC_SHA256"))
+
+CommonDigest = {
+    | alignment: usize = 8
+}
+
+// CC_SHA256 writes into the supplied allocation and returns that same pointer.
+digest = (bytes: Slice<u8>) Res<OwnedPtr<u8>> {
+    aligned_alloc(CommonDigest.alignment, HashSize.sha256) ? .Some(out) => hash(bytes, out)
+    Res.None()
+}
+
+platform_digest* = (bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> {
+    (HashSize.max_input < length) ? Res.None()
+    (offset == 0 && length == bytes.len()) ? digest(bytes)
+
+    // Slice currently exposes the whole buffer. Only copy partial input.
+    range = new_range(system_allocator());
+    range.append_range(bytes, offset, length) ?
+        | .Ok(input) => digest_range(input)
+        | .Err(failure) => discard_range(failure)
+}
+
+digest_range = (input: DynVec<SystemAllocator>) Res<OwnedPtr<u8>> {
+    result = digest(input.slice());
+    input.release();
+    result
+}
+
+discard_range = (failure: GrowFailure<SystemAllocator>) Res<OwnedPtr<u8>> {
+    failure.recover().release();
+    Res.None()
+}
+
+new_range = (allocator: SystemAllocator) DynVec<SystemAllocator> { dyn_vec(allocator) }

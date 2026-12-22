@@ -1,0 +1,402 @@
+{system_allocator, dyn_vec} = @pkg.local.mem
+{artifact} = @pkg.local.artifact
+{compiler_build} = @pkg.local.build
+{Span, empty_span} = @pkg.local.syntax
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{SignatureTable, SignatureBuilder, TableInfo, borrow_table, ModuleSources, ModuleNames, FunctionId, RetainedBodies} = @pkg.local.signature_table
+{load_signatures} = @pkg.local.signatures
+{ImplSource} = @pkg.local.impls
+{new_index, view_index, Index} = @pkg.local.index
+{ModuleAst, ModuleTree, ModuleRange, build_modules, valid_module_inputs, CatalogAst,
+ select_interfaces, index_import, index_selections} = @pkg.local.ast_module
+{check_output_symbols} = @pkg.local.link_name
+{render} = @pkg.local.registry
+{EmitScope, Definition, BackendTrait, Dependencies, EmitProduct, WebExecutable} = @pkg.local.backend
+{CheckedHeader, emit_header} = @pkg.local.emit_header
+{compiler_text_buffer, CompilerTextBuffer} = @pkg.local.compiler_text
+{TraitDeclaration, resolve_trait, next_trait_implementation} = @pkg.local.signature_records
+{registry_text} = @pkg.local.registry_writer
+{Emission, emission, run} = @pkg.local.emission
+{Inspection, inspect_outputs, save_mac} = @pkg.local.inspect
+
+Text = {
+    | empty = ""
+    | newline = "\n"
+    | backend = "BackendTrait"
+}
+
+inspection_mac_output = () CompileOutput { CompileOutput.MacArm64() }
+default_output = () CompileOutput { CompileOutput.C() }
+mac_object_output = () CompileOutput { CompileOutput.MacObject() }
+web_output = () CompileOutput { CompileOutput.Wat() }
+
+compiler = () CompilerBuilder { compiler_with_allocator(system_allocator()) }
+
+compiler_with_allocator = (mem: SystemAllocator) CompilerBuilder {
+    CompilerBuilder(mem: mem, mode: default_output(), options: compiler_build())
+}
+
+CompilerBuilder.impl(CompilerBuilderTrait, {
+    target = (self: CompilerBuilder, output: CompileOutput) CompilerBuilder {
+        CompilerBuilder(mem: self.mem, mode: output, options: self.options)
+    },
+
+    target_os = (self: CompilerBuilder, os: TargetOs) CompilerBuilder {
+        CompilerBuilder(mem: self.mem, mode: self.mode, options: self.options.with_target_os(os))
+    },
+
+    optimization = (self: CompilerBuilder, level: Optimization) CompilerBuilder {
+        CompilerBuilder(mem: self.mem, mode: self.mode, options: self.options.with_optimization(level))
+    },
+
+    build = (self: CompilerBuilder, input: CompilerInput) Res<Artifact, CompileError> {
+        build_input(CompilerEnv(plan: self, job: CompilerJob.Render(), path: Text.empty), input)
+    },
+})
+
+build_input = (env: CompilerEnv, input: CompilerInput) Res<Artifact, CompileError> {
+    source = input.source;
+    header = input.header;
+    imports = input.imports;
+    !valid_module_inputs(source.rows, header.rows, imports.rows) ?
+        Res.Err(error_at(DiagnosticCode.UnsupportedSyntax(), Span(begin: 0, end: source.text.len())))
+    resolve_target(env.plan.mode, env.plan.options) ? .Some(build) => prepare_input(env, input, build.target_os)
+    Res.Err(error_at(DiagnosticCode.IncompatibleTarget(), empty_span()))
+}
+
+prepare_input = (env: CompilerEnv, input: CompilerInput, os: TargetOs) Res<Artifact, CompileError> {
+    source = input.source;
+    header = input.header;
+    imports = input.imports;
+    prepared = prepare_module(env.plan.mem, os, source.text, source.rows, header.text, header.rows, imports.text, imports.rows);
+    result = compile_trees(env, prepared, source.text, header.text, imports.text);
+    release_prepared(prepared);
+    result
+}
+
+// Mac outputs use Darwin symbols even when the compiler itself runs elsewhere.
+mac_output = (mode: CompileOutput) bool {
+    mode ? | .MacArm64 => true | .MacObject => true | _ => false
+}
+
+incompatible_target = (mode: CompileOutput, os: TargetOs) bool {
+    os ? | .MacOS => false | .Posix => false | _ => mac_output(mode)
+}
+
+resolve_target = (output: CompileOutput, options: BuildOptions) Res<BuildOptions> {
+    incompatible_target(output, options.target_os) ? Res.None()
+    mac_output(output) ? Res.Some(options.with_target_os(TargetOs.MacOS()))
+    Res.Some(options)
+}
+
+WebJob = { module: WebExecutable, views: Inspection }
+CompilerJob = | Render | Header | Registry | Web: WebJob
+emission_product = (job: CompilerJob) EmitProduct {
+    job ? | .Web(outputs) => EmitProduct.Web(outputs.module) | _ => EmitProduct.Library()
+}
+
+CompilerEnv = {
+    plan: CompilerBuilder, job: CompilerJob, path: Slice<u8>,
+
+    compile = (self: CompilerEnv, sources: ModuleSources, first: usize) Res<Artifact, CompileError> {
+        builder ::= load_signatures(sources, first, self.plan.mem).try();
+        info = builder.info();
+        entries = builder.take_entries();
+        parameters = builder.take_parameters();
+        constants = builder.take_constants();
+        buckets = builder.take_buckets();
+        links = builder.take_links();
+        nodes = builder.take_nodes();
+        fields = builder.take_fields();
+        order = builder.take_order();
+        flags = builder.take_flags();
+        builder.release();
+        result = self.compile_view(info, sources, entries.slice(), parameters.slice(), constants.slice(),
+            buckets.slice(), links.slice(), nodes.slice(), fields.slice(), order.slice(), flags.slice());
+        entries.release();
+        parameters.release();
+        constants.release();
+        buckets.release();
+        links.release();
+        nodes.release();
+        fields.release();
+        order.release();
+        flags.release();
+        result
+    },
+
+    compile_view = (self: CompilerEnv, info: TableInfo, sources: ModuleSources,
+                    entries: Slice<u8>, parameters: Slice<u8>, constants: Slice<u8>, buckets: Slice<u8>,
+                    links: Slice<u8>, nodes: Slice<u8>, fields: Slice<u8>, order: Slice<u8>, flags: Slice<u8>) Res<Artifact, CompileError> {
+        table = borrow_table(info, sources, entries, parameters, constants, buckets, links, nodes, fields, order, flags);
+        self.emit(table)
+    },
+
+    emit = (self: CompilerEnv, signatures: Ptr<SignatureTable>) Res<Artifact, CompileError> {
+        check_output_symbols(signatures) ? .Some(error) => Res.Err(error)
+        product = emission_product(self.job);
+        scope = EmitScope(request: empty_span(), root: FunctionId(index: 0), build: self.plan.options, product: product);
+        self.job ?
+            | .Header => emission<CheckedHeader>(CheckedHeader(mem: self.plan.mem), signatures, scope).run(signatures)
+            | .Registry => registry_names(signatures)
+            | .Web(web) => self.web_program(web, signatures, scope)
+            | _ => render(self.plan.mode, signatures, scope)
+    },
+
+    web_program = (self: CompilerEnv, web: WebJob, signatures: Ptr<SignatureTable>, scope: EmitScope) Res<Artifact, CompileError> {
+        web.views.sink != 0 ? inspect_outputs(signatures, scope, web.views)
+        render(self.plan.mode, signatures, scope)
+    },
+}
+
+// The batch can stage each output independently and must release both even
+// if writing the first fails. An empty vector needs no backing allocation.
+take_registry_types = (files: MutPtr<RegistryFiles>) Artifact {
+    files.types.replace(artifact(dyn_vec(system_allocator())))
+}
+
+take_registry_dispatch = (files: RegistryFiles) Artifact {
+    files.types.release();
+    files.dispatch
+}
+
+// The bootstrap generator uses @meta(BackendTrait).implementations(). In a native
+// build query the current imports directly, independent of the seed's targets.
+render_registry = (os: TargetOs, source: Slice<u8>, rows: Slice<u8>, imports: ImportedAst) Res<RegistryFiles, CompileError> {
+    env = CompilerEnv(plan: compiler().target_os(os), job: CompilerJob.Registry(), path: Text.empty);
+    input = prepare_module(env.plan.mem, os, source, rows, Text.empty, Text.empty, Text.empty, Text.empty);
+    result = compile_selection(env, input, source, Text.empty, imports);
+    release_prepared(input);
+    names = result.try();
+    finish_backends(names, source)
+}
+
+registry_names = (table: Ptr<SignatureTable>) Res<Artifact, CompileError> {
+    tree = table.sources().local.ast;
+    row ::= tree.first(0);
+    while(row < tree.len(), {
+        !tree.is_import_declaration(row) ? Res.Err(error_at(DiagnosticCode.ExpectedRegistryImport(), tree.span(row)))
+        row = tree.next(row);
+    });
+    name = Span(begin: 0, end: Text.backend.len());
+    trait = resolve_trait(table.sources(), Text.backend, name).try();
+    collect_backends(compiler_text_buffer(table.mem()), table, trait, 0)
+}
+
+collect_backends = (names: CompilerTextBuffer, table: Ptr<SignatureTable>, trait: TraitDeclaration,
+                    start: usize) Res<Artifact, CompileError> {
+    next_trait_implementation(table, trait, start) ?
+        | .Ok(index) => append_backend(names, table, trait, index.signature_index)
+        | .Err(error) => fail_backends(names, error)
+}
+
+append_backend = (names: CompilerTextBuffer, table: Ptr<SignatureTable>, trait: TraitDeclaration,
+                  index: usize) Res<Artifact, CompileError> {
+    (index == table.len()) ? names.finish()
+    item = table.at(index);
+    output = names.append_span(table.declaration_source(item), item.name).append_text(Text.newline);
+    output.failed ? fail_backends(output, error_at(DiagnosticCode.AllocationFailed(), item.name))
+    collect_backends(output, table, trait, index + 1)
+}
+
+fail_backends = (names: CompilerTextBuffer, error: CompileError) Res<Artifact, CompileError> {
+    names.release();
+    Res.Err(error)
+}
+
+finish_backends = (names: Artifact, imports: Slice<u8>) Res<RegistryFiles, CompileError> {
+    bytes = names.into_bytes();
+    files = registry_files(bytes.slice(), imports);
+    bytes.release();
+    files
+}
+
+registry_files = (names: Slice<u8>, imports: Slice<u8>) Res<RegistryFiles, CompileError> {
+    types = registry_text(names, imports, true).try();
+    registry_text(names, imports, false) ?
+        | .Ok(dispatch) => Res.Ok(RegistryFiles(types: types, dispatch: dispatch))
+        | .Err(error) => discard_types(types, error)
+}
+
+discard_types = (types: Artifact, error: CompileError) Res<RegistryFiles, CompileError> {
+    types.release();
+    Res.Err(error)
+}
+
+flush_artifact = (fd: usize, result: Res<Artifact, CompileError>) Res<CompileError> {
+    result ?
+        | .Ok(output) => output.flush(fd)
+        | .Err(error) => Res.Some(error)
+}
+
+compile_module_with_headers = (fd: usize, output: CompileOutput, source: Slice<u8>, cst: Slice<u8>,
+                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
+                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError> {
+    request = CompileRequest(header: false, executable: false, bindings: false, descriptor: 0, inspection: 0, separate_mac: false);
+    compile_with_allocator(system_allocator(), fd, output, compiler_build(), request, Text.empty, source, cst,
+        interface_source, interface_cst, header_source, header_cst)
+}
+
+regular_job = (header: bool) CompilerJob { header ? | true => CompilerJob.Header() | false => CompilerJob.Render() }
+
+compile_with_allocator = (mem: SystemAllocator, fd: usize, output: CompileOutput, build: BuildOptions, request: CompileRequest, path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>,
+                               interface_source: Slice<u8>, interface_cst: Slice<u8>,
+                               header_source: Slice<u8>, header_cst: Slice<u8>) Res<CompileError> {
+    result = render_request(mem, output, build, request, path, source, cst,
+        interface_source, interface_cst, header_source, header_cst);
+    request.inspection != 0 && !request.executable ? save_mac(request.inspection, result)
+    flush_artifact(fd, result)
+}
+
+// A file driver needs the artifact before flushing so it can associate a
+// failed write with its destination. Descriptor callers retain the old API.
+render_request = (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, request: CompileRequest,
+                  path: Slice<u8>, source: Slice<u8>, cst: Slice<u8>, interface_source: Slice<u8>,
+                  interface_cst: Slice<u8>, header_source: Slice<u8>, header_cst: Slice<u8>) Res<Artifact, CompileError> {
+    input = CompilerInput(source: ParsedSource(text: source, rows: cst),
+        header: ParsedSource(text: header_source, rows: header_cst),
+        imports: ParsedSource(text: interface_source, rows: interface_cst));
+    plan = CompilerBuilder(mem: mem, mode: output, options: build);
+    job = request.executable ?
+        | true => CompilerJob.Web(WebJob(module: WebExecutable(bindings: request.bindings, descriptor: request.descriptor),
+            views: Inspection(sink: request.inspection, separate_mac: request.separate_mac)))
+        | false => regular_job(request.header);
+    build_input(CompilerEnv(plan: plan, job: job, path: path), input)
+}
+
+prepare_module = (mem: SystemAllocator, os: TargetOs, source: Slice<u8>, rows: Slice<u8>, header: Slice<u8>, header_rows: Slice<u8>,
+                  interface: Slice<u8>, interface_rows: Slice<u8>) PreparedModule {
+    tree ::= build_modules(mem, os, source, rows, header, header_rows, interface, interface_rows);
+    ranges = tree.ranges;
+    valid = tree.valid;
+    entries = tree.take_entries();
+    PreparedModule(entries: entries, bodies: tree.into_bodies(), ranges: ranges, valid: valid)
+}
+
+release_prepared = (input: PreparedModule) void { input.entries.release(); input.bodies.release() }
+
+// Project declarations before resolving imports. The driver keeps this output
+// private until every body in the batch has passed normal compilation.
+render_header = (mem: SystemAllocator, input: Ptr<PreparedModule>, source: Slice<u8>,
+                 header: Slice<u8>) Res<Artifact, CompileError> {
+    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    header_views(mem, source, header, input.ranges, input.entries.slice(), input.bodies.slice())
+}
+
+header_views = (mem: SystemAllocator, source: Slice<u8>, header: Slice<u8>, ranges: ModuleRanges,
+                entries: Slice<u8>, bodies: Slice<u8>) Res<Artifact, CompileError> {
+    emit_header(mem, ImplSource(text: source, ast: ranges.local.view(entries, bodies)),
+        ImplSource(text: header, ast: ranges.header.view(entries, bodies)))
+}
+
+render_prepared = (mem: SystemAllocator, output: CompileOutput, build: BuildOptions, extract_header: bool, path: Slice<u8>, input: Ptr<PreparedModule>,
+                   source: Slice<u8>, header: Slice<u8>, imports: ImportedAst) Res<Artifact, CompileError> {
+    job = regular_job(extract_header);
+    env = CompilerEnv(plan: CompilerBuilder(mem: mem, mode: output, options: build), job: job, path: path);
+    compile_selection(env, input, source, header, imports)
+}
+
+compile_selection = (env: CompilerEnv, input: Ptr<PreparedModule>, source: Slice<u8>,
+                     header: Slice<u8>, imports: ImportedAst) Res<Artifact, CompileError> {
+    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    catalog = select_interfaces(env.plan.mem, imports.entries, imports.ranges);
+    valid = catalog.valid;
+    range = catalog.range;
+    entries = catalog.into_entries();
+    result = valid ?
+        | true => index_modules(env, source, header, imports.text, input.ranges, input.entries.slice(),
+            input.bodies.slice(), range, entries.slice(), imports.bodies, imports.ranges, imports.selections)
+        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
+    entries.release();
+    result
+}
+
+compile_trees = (env: CompilerEnv, input: Ptr<PreparedModule>,
+                 source: Slice<u8>, header_source: Slice<u8>, interface_source: Slice<u8>) Res<Artifact, CompileError> {
+    !input.valid ? Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+    names ::= new_index(env.plan.mem);
+    ready = index_selections(names, input.ranges.interface, input.entries.slice(), interface_source);
+    bytes = names.into_bytes();
+    result = ready ?
+        | true => index_modules(env, source, header_source, interface_source, input.ranges, input.entries.slice(), input.bodies.slice(),
+            input.ranges.interface, input.entries.slice(), input.bodies.slice(), Text.empty, bytes.slice())
+        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
+    bytes.release();
+    result
+}
+
+index_modules = (env: CompilerEnv, source: Slice<u8>, header_source: Slice<u8>, interface_source: Slice<u8>,
+                 ranges: ModuleRanges, entries: Slice<u8>, bodies: Slice<u8>, imported: ModuleRange,
+                 import_entries: Slice<u8>, import_bodies: Slice<u8>, import_ranges: Slice<u8>,
+                 interface_names: Slice<u8>) Res<Artifact, CompileError> {
+    tree = ranges.local.view(entries, bodies);
+    local = ImplSource(text: source, ast: tree);
+    header = ImplSource(text: header_source, ast: ranges.header.view(entries, bodies));
+    interface = ImplSource(text: interface_source, ast: imported.view(import_entries, import_bodies));
+    catalog ::= CatalogBuilder(modules: new_index(env.plan.mem), exports: new_index(env.plan.mem),
+        local_names: new_index(env.plan.mem), header_names: new_index(env.plan.mem));
+    indexed = catalog.index_catalog(interface) && index_file(catalog.local_names, local) &&
+        index_file(catalog.header_names, header);
+    local_names = catalog.local_names.into_bytes();
+    header_names = catalog.header_names.into_bytes();
+    module_bytes = catalog.modules.into_bytes();
+    export_bytes = catalog.exports.into_bytes();
+    result = indexed ?
+        | true => compile_indexed(env, local, header, interface, import_ranges, module_bytes.slice(), export_bytes.slice(),
+            local_names.slice(), header_names.slice(), interface_names)
+        | false => Res.Err(error_at(DiagnosticCode.AllocationFailed(), empty_span()));
+    header_names.release();
+    local_names.release();
+    export_bytes.release();
+    module_bytes.release();
+    result
+}
+
+// All index views borrow the buffers owned by index_modules for this compilation.
+compile_indexed = (env: CompilerEnv, local: ImplSource, header: ImplSource, interface: ImplSource,
+                   import_ranges: Slice<u8>, modules: Slice<u8>, exports: Slice<u8>, local_names: Slice<u8>,
+                   header_names: Slice<u8>, interface_names: Slice<u8>) Res<Artifact, CompileError> {
+    names = ModuleNames(local: view_index(local_names), header: view_index(header_names),
+        interface: view_index(interface_names));
+    sources = ModuleSources(path: env.path, local: local, header: header, interface: interface, import_ranges: import_ranges,
+        modules: view_index(modules), exports: view_index(exports), names: names,
+        retained: RetainedBodies(data: Text.empty, base: 0, offsets: view_index(Text.empty)));
+    env.compile(sources, local.ast.first(0))
+}
+
+index_file = (index: MutPtr<Index>, file: Ptr<ImplSource>) bool {
+    ast = file.ast;
+    key ::= ast.first(0);
+    while(key < ast.len(), {
+        ast.is_import_declaration(key) && !index_import(index, ast, file.text, key, 0, 0) ? false
+        ast.is_declaration(key) &&
+            !index.add(ast.member_name(key).symbol_hash(file.text), key) ? false
+        key = ast.next(key);
+    });
+    index.sort()
+}
+
+CatalogBuilder = {
+    modules:: Index, exports:: Index, local_names:: Index, header_names:: Index,
+
+    index_catalog = (self: MutPtr<CatalogBuilder>, interface: Ptr<ImplSource>) bool {
+        tree = interface.ast;
+        row ::= tree.first(0);
+        source ::= false;
+        while(row < tree.len(), {
+            boundary = tree.is_interface_boundary(row);
+            boundary && !self.modules.add(tree.span(row).begin, row) ? false
+            source = boundary ? | true => tree.is_source_boundary(row) | false => source;
+            declared = tree.name(row);
+            name = tree.span(tree.name(declared));
+            // Sibling signatures may reference private dictionary types. The
+            // import resolver still requires an export for explicit selections.
+            (tree.exported(declared) || (source && tree.is_record_declaration(row))) &&
+                !self.exports.add(name.symbol_hash(interface.text), tree.len() - row) ? false
+            row = tree.next(row);
+        });
+        // Batch text follows first use across all jobs. Declaration keys still
+        // follow this job's imports, so index module spans independently.
+        self.modules.sort() && self.exports.sort()
+    },
+}

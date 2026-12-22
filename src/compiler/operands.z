@@ -1,0 +1,57 @@
+{TypeId, BinaryOp} = @pkg.local.primitives
+{SourceFile, FunctionId} = @pkg.local.signature_table
+{Span, StringLiteral} = @pkg.local.syntax
+{Records} = @pkg.local.storage
+
+// Typed operands have the same identity before and after lowering. No
+// statement, unresolved meta request or semantic body crosses this boundary.
+Decimal* = { span*: Span, bits*: usize }
+
+ExprId* = {
+    index*: usize,
+    valid_prefix* = (self: ExprId, limit: ExprId) bool { self.index != 0 && self.index < limit.index },
+}
+BindingKey* = { | missing: usize = 0 }
+Arguments* = { start*: usize, count*: usize }
+Argument* = { slot*: usize, value*: ExprId, binding*: Span }
+
+// Sema has already selected the concrete function, including any method
+// or template specialization. A module import uses the Zen calling convention.
+CallLinkage* = | Local | Imported | Foreign
+ResolvedFunction* = {
+    id*: FunctionId, linkage*: CallLinkage,
+    local* = (self: ResolvedFunction) bool { self.linkage ? | .Local => true | _ => false },
+    foreign* = (self: ResolvedFunction) bool { self.linkage ? | .Foreign => true | _ => false },
+}
+
+MemoryOp* = | View | Copy | StoreByte
+LocalRef* = { name*: Span, writable*: u8, initializer*: ExprId }
+Shift* = { value*: ExprId, count*: usize }
+Binary* = { op*: BinaryOp, left*: ExprId, right*: ExprId }
+FieldRef* = { receiver*: ExprId, receiver_type*: TypeId, writable*: u8, consumes*: u8, slot*: usize }
+SliceIndex* = { slice*: ExprId, offset*: ExprId }
+TaggedFamily* = | Optional | Result | Variant
+Tagged* = { family*: TaggedFamily, tag*: usize, payload*: ExprId }
+PayloadBinding* = { name*: Span, type_id*: TypeId }
+LiteralByte* = { value*: usize }
+StaticBytes* = { literal*: StringLiteral, file*: SourceFile }
+Assignment* = { type_id*: TypeId, name*: Span, value*: ExprId, writable*: u8 }
+ResultSlot* = { | ok: usize = 0 | error: usize = 1 | count: usize = 2 }
+
+// Positive even keys denote parameter positions. Odd keys denote source offsets.
+parameter_key* = (index: usize) usize { index + index + 2 }
+local_key* = (name: Span) usize { name.begin + name.begin + 1 }
+
+// Only argument ranges survive lowering. Literal bytes belong to the module.
+OperandData* = {
+    arguments: Records<Argument>,
+
+    argument* = (self: Ptr<OperandData>, range: Arguments, index: usize) Argument {
+        self.arguments.at(range.start + index)
+    },
+    release* = (self: OperandData) void { self.arguments.release() },
+}
+
+operand_data* = (arguments: Records<Argument>) OperandData {
+    OperandData(arguments: arguments)
+}

@@ -1,0 +1,189 @@
+{records} = @pkg.local.storage
+{IrCallPlan, IrCallTarget, constant_view} = @pkg.local.ir
+{ExprId} = @pkg.local.operands
+{DeclarationOrigin, NativeBinding, CheckedSignature, declaration_error} = @pkg.local.signature_table
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+
+EmitScope.impl(ExportPolicyTrait, {
+    embedded = (self: EmitScope) bool { self.request.end != 0 },
+    exports = (self: EmitScope, table: Ptr<SignatureTable>, index: usize) bool {
+        self.embedded() ? index == self.root.index
+        table.at(index).exported != 0
+    }
+})
+
+Dependencies.impl({
+    constants = (self: Ptr<Dependencies>) Constants { self.literals },
+    with_constants = (self: Dependencies, literals: Constants) Dependencies {
+        Dependencies(scope: self.scope, literals: literals, functions: self.functions, queued: self.queued)
+    }
+})
+
+dependencies = (table: Ptr<SignatureTable>, scope: EmitScope) Dependencies {
+    Dependencies(scope: scope, literals: constant_view("", "", 0), functions: records<FunctionId>(table.mem()), queued: records<Queued>(table.mem()))
+}
+
+// Imported source functions belong to their caller's worklist. A function
+// reached only by embedded WGSL must not pull GPU imports into the host JS.
+on_demand = (fn: CheckedSignature) bool {
+    fn.native.js_object() && fn.is_catalog_private() ? true
+    fn.exported != 0 ? false
+    fn.uses_interface_body() ? true
+    fn.origin ? | .InterfaceSupport => fn.native.symbol.end != 0 | _ => false
+}
+
+has_dependencies = (table: Ptr<SignatureTable>) bool {
+    index :: usize = 0;
+    while(index < table.len(), {
+        on_demand(table.at(index)) ? true
+        index = index + 1;
+    });
+    false
+}
+
+accepts_binding = (adapter: ImportAdapter, binding: NativeBinding) bool {
+    binding.gpu() ? false
+    adapter ?
+        | .C => !binding.javascript()
+        | .JavaScript => !binding.c_import()
+        | .Direct => !binding.javascript() && !binding.c_import() && !binding.variable()
+}
+
+Dependencies.impl(DependencyQueueTrait, {
+    // An embedded artifact may use only a subset of this module's imports.
+    unsupported_import = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, adapter: ImportAdapter) Res<CompileError> {
+        count = self.count(table);
+        check_types = self.queued.len() != 0 && native_output(adapter);
+        slot :: usize = 0;
+        while(slot < count, {
+            fn = table.at(self.index(slot));
+            fn.native.symbol.end != 0 && !accepts_binding(adapter, fn.native) ? unsupported_binding(fn)
+            check_types && !fn.is_nominal() && uses_js_object(table, fn) ?
+                Res.Some(declaration_error(fn.origin, DiagnosticCode.UnsupportedFFIAdapter(), fn.name))
+            slot = slot + 1;
+        });
+        Res.None()
+    },
+
+    prepare = (self: MutPtr<Dependencies>, table: Ptr<SignatureTable>) Res<CompileError> {
+        // With no deferred bodies the signature table is already the worklist.
+        !self.scope.embedded() && !has_dependencies(table) ? Res.None()
+        index :: usize = 0;
+        while(index < table.len(), {
+            root = self.scope.embedded() ?
+                | true => index == self.scope.root.index
+                | false => !on_demand(table.at(index));
+            !self.queued.push_mut(Queued(value: root.as_usize())) ? failed_collection(self.scope)
+            root && !self.functions.push_mut(FunctionId(index: index)) ? failed_collection(self.scope)
+            index = index + 1;
+        });
+        Res.None()
+    },
+
+    next_definition = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>, start: usize) Definition {
+        slot ::= start;
+        count = self.count(table);
+        while(slot < count, {
+            index = self.index(slot);
+            fn = table.at(index);
+            // Imported callees stay in the dependency list for linking. Only the
+            // selected root must have a body even when it names an import.
+            (fn.body != 0 || (self.scope.embedded() && slot == 0)) ?
+                Definition(index: index, next: slot + 1, done: false)
+            slot = slot + 1;
+        });
+        Definition(index: 0, next: slot, done: true)
+    },
+
+    collect = (self: MutPtr<Dependencies>, body: Ptr<LoweredBody>) bool {
+        (self.functions.len() == self.queued.len()) ? true
+        index :: usize = 0;
+        while(index < body.expression_count(), {
+            index = index + 1;
+            !enqueue_plan(self, body.table, body.call_plan(ExprId(index: index))) ? false
+        });
+        true
+    },
+
+    count = (self: Ptr<Dependencies>, table: Ptr<SignatureTable>) usize {
+        self.queued.len() == 0 ? table.len()
+        self.functions.len()
+    },
+    index = (self: Ptr<Dependencies>, slot: usize) usize {
+        self.queued.len() == 0 ? slot
+        self.functions.at(slot).index
+    },
+    release = (self: Dependencies) void {
+        self.queued.release();
+        self.functions.release()
+    }
+})
+
+enqueue = (deps: MutPtr<Dependencies>, id: FunctionId) bool {
+    deps.queued.at(id.index).value != 0 ? true
+    deps.queued.set_mut(id.index, Queued(value: 1)) && deps.functions.push_mut(id)
+}
+
+enqueue_plan = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, plan: Res<IrCallPlan>) bool {
+    plan ? .Some(call) => enqueue_call(deps, table, call.target)
+    true
+}
+
+enqueue_call = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, target: IrCallTarget) bool {
+    target ? | .Function(fn) => enqueue_function(deps, table, fn.id) | .Memory(_) => true
+}
+
+enqueue_function = (deps: MutPtr<Dependencies>, table: Ptr<SignatureTable>, id: FunctionId) bool {
+    !enqueue(deps, id) ? false
+    !deps.scope.embedded() ? true
+    binding = table.at(id.index).native;
+    !binding.callback() ? true
+    table.callback_target(binding) ? .Some(target) => enqueue(deps, target)
+    false
+}
+
+unsupported_binding = (fn: CheckedSignature) Res<CompileError> {
+    // A nominal C binding lives in the implementation even for a paired header.
+    origin = (fn.is_nominal() && !fn.native.js_object()) ? | true => DeclarationOrigin.Implementation() | false => fn.origin;
+    Res.Some(declaration_error(origin, DiagnosticCode.UnsupportedFFIAdapter(), fn.native.symbol))
+}
+
+native_output = (adapter: ImportAdapter) bool { adapter ? | .JavaScript => false | _ => true }
+
+uses_js_object = (table: Ptr<SignatureTable>, fn: CheckedSignature) bool {
+    table.contains_js_object(fn.result_type) ? true
+    i :: usize = 0;
+    while(i < fn.parameters.count, {
+        table.contains_js_object(table.parameter(fn.parameters, i).type_id) ? true
+        i = i + 1;
+    });
+    false
+}
+
+unsupported_body = (scope: EmitScope, body: Ptr<LoweredBody>, index: usize) Res<CompileError> {
+    reject_body(scope, body, index, DiagnosticCode.UnsupportedOutputBody())
+}
+
+reserved_export = (scope: EmitScope, body: Ptr<LoweredBody>, index: usize) Res<CompileError> {
+    reject_body(scope, body, index, DiagnosticCode.ReservedExportName())
+}
+
+// A backend can reject the ABI before finish() checks its import list.
+// Diagnose the types used by this body, ignoring unrelated imports.
+reject_body = (scope: EmitScope, body: Ptr<LoweredBody>, index: usize, code: DiagnosticCode) Res<CompileError> {
+    table = body.table;
+    signature = table.at(index);
+    adapter = declaration_error(signature.origin, DiagnosticCode.UnsupportedFFIAdapter(), signature.name);
+    uses_js_object(table, signature) ? Res.Some(adapter)
+    i :: usize = 0;
+    while(i < body.expression_count(), {
+        i = i + 1;
+        table.contains_js_object(body.type_of(ExprId(index: i))) ? Res.Some(adapter)
+    });
+    scope.embedded() ? Res.Some(error_at(code, scope.request))
+    Res.Some(declaration_error(signature.origin, code, signature.name))
+}
+
+failed_collection = (scope: EmitScope) Res<CompileError> {
+    Res.Some(error_at(DiagnosticCode.AllocationFailed(), scope.request))
+}

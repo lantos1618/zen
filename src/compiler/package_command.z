@@ -1,0 +1,546 @@
+{strndup, access, realpath, open, close, mkdir, mkdtemp, link, unlink} = @pkg.local.posix
+{target} = @pkg.builtin
+{manifest_declarations} = @pkg.local.ast_module
+{BuildOptions, build_flag, package_build} = @pkg.local.build
+{default_output, web_output} = @pkg.local.compiler
+{CompilerTextBuffer} = @pkg.local.compiler_text
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+{DynVec, SystemAllocator, system_allocator, dyn_vec} = @pkg.local.mem
+{native_program} = @pkg.local.native_driver
+{native_stat} = @pkg.local.native_host
+{Op, Action, PackagePlan, package_message, package_plan, graph_plan, release_package_plan,
+ take_plan_actions, take_plan_words} = @pkg.local.package
+{build_root, configure_package, standard_include} = @pkg.local.package_builder
+{load_input, release_input, compile_one} = @pkg.local.file_driver
+{HeaderPath, CompilerOptions, DriverSource, release_source} = @pkg.local.package_host
+{ProcessArgs, arguments, host_options, stream, close_stream, stream_descriptor, message, matches, prefix, system_error,
+ output_file, module_input, compilation, package_file_text, package_file_rows, path_start, finish_path, join_path,
+ write_file_text, package_error, package_detail, diagnostic_line} = @pkg.local.package_io
+{resolve_packages, resolution_message, release_resolved_packages, take_resolved_paths, take_resolved_edges} = @pkg.local.package_resolver
+{PackageObject, LibraryObject, open_native_library, next_library_object, package_includes, package_libraries,
+ open_sources, add_resolved_packages, close_sources, add_dependency, add_package, compile_package_module,
+ next_package_object, package_objects} = @pkg.local.package_sources
+{write_output, read_chunk} = @pkg.local.zen_host_file
+{remove_tree, fetch_package} = @pkg.local.zen_host_git
+{raw_address, raw_alloc, raw_free, raw_slice, raw_string, load_byte, load_word, store_byte, store_word} = @pkg.local.zen_host_memory
+{path_limit, host_target} = @pkg.local.zen_host_std
+{host_tool, host_errno, spawnv, discover_c_packages, release_c_package} = @pkg.local.zen_host_tools
+
+Command = {
+    | usage = """usage: zen-compiler build|test [directory|build.z|Package.z] [--step name] [--target os_arch] [--update] [-O0|-O1|-O2] [-o directory] [--pkg=name] [-- CFLAGS [-- LDFLAGS [-- CXXFLAGS]]]
+       zen-compiler build [directory|build.z] --target web_wasm32 [-O0|-O1|-O2] [-o directory] [--inspect new-directory]
+"""
+    | products = "build/packages"
+    | cache = "build/cache"
+    | workspace = "could not create package directory\0"
+    | build = "build.z\0"
+    | native = "--pkg="
+    | exists: i32 = 17
+    | chunk: usize = 8192
+}
+
+Flags = { words: usize, count: usize }
+Options = {
+    manifest: usize, step: usize, out: usize, target_name: usize, library: usize, inspect: usize,
+    optimization: usize, update: bool, testing: bool, c: Flags, link: Flags, cxx: Flags,
+}
+Tools = {
+    opts: Options, build: BuildOptions, root: usize, out: usize, cache: usize, step: usize, platform: usize,
+    cc: usize, cxx: usize, ar: usize, current: usize, library: usize,
+
+    sources = (self: Tools) usize { load_word(self.current, 0) },
+}
+
+Progress = { fetched: bool, git: usize, resolved: bool }
+Session = {
+    progress:: Progress, paths:: DynVec<SystemAllocator>, edges:: DynVec<SystemAllocator>,
+    actions:: DynVec<SystemAllocator>, words:: DynVec<SystemAllocator>,
+
+    release = (self: Session) void {
+        self.paths.release(); self.edges.release(); self.actions.release(); self.words.release()
+    },
+}
+
+validate = (op: usize, args: usize) bool {
+    i :: usize = 0;
+    while(load_word(args, i) != 0, {
+        path = load_word(args, i);
+        file = native_stat(-1, path);
+        valid = op == Op.directory ? | true => file.directory | false => file.regular;
+        !valid ? package_error(path, diagnostic_message(DiagnosticCode.InvalidPackageInput()))
+        j :: usize = 0;
+        while(op == Op.native && j < i, {
+            previous = native_stat(-1, load_word(args, j));
+            !previous.ok ? false
+            file.device == previous.device && file.inode == previous.inode ?
+                package_error(path, diagnostic_message(DiagnosticCode.DuplicatePackageNativeSource()))
+            j = j + 1;
+        });
+        i = i + 1;
+    });
+    true
+}
+
+// Open before inspecting the file, rejecting symlinks and nonregular input.
+copy_bytes = (fd: i32, out: usize, buffer: usize) bool {
+    (buffer == 0 || out == 0) ? false
+    count ::= read_chunk(fd, buffer, Command.chunk);
+    while(1 < count, {
+        !write_output(stream_descriptor(out), raw_slice(buffer, count - 1)) ? false
+        count = read_chunk(fd, buffer, Command.chunk);
+    });
+    count == 1
+}
+
+copy_asset = (root: usize, args: usize) bool {
+    root == 0 ? false
+    path = join_path(root, raw_string(load_word(args, 1)));
+    path == 0 ? false
+    linux_flags: i32 = matches(raw_string(host_target()), "linux_arm64") ? | true => 0x8800 | false => 0x20800;
+    flags: i32 = target.os ? | .MacOS => 0x104 | _ => linux_flags;
+    fd = open(path, flags);
+    fd < 0 ? { system_error(path); raw_free(path); false }
+    out :: usize = native_stat(fd, 0).regular ? | true => stream(load_word(args, 0), "wbx\0") | false => 0;
+    buffer = raw_alloc(Command.chunk);
+    copied = copy_bytes(fd, out, buffer);
+    raw_free(buffer);
+    close(fd);
+    ok = close_stream(out) && copied;
+    !ok ? { package_error(path, diagnostic_message(DiagnosticCode.InvalidPackageInput())); raw_free(path); false }
+    raw_free(path);
+    true
+}
+
+compile_module = (tools: Tools, op: usize, args: usize) bool {
+    op == Op.executable ? compile_source(tools, args + 8, false, raw_string(load_word(args, 0)))
+    compile_source(tools, args, op == Op.interface, "")
+}
+
+compile_source = (tools: Tools, args: usize, extract: bool, preamble: Slice<u8>) bool {
+    options = host_options(default_output(), tools.build, extract, preamble,
+        load_word(args, 0), load_word(args, 3), load_word(args, 1), load_word(args, 2));
+    compile_package_module(tools.sources(), options)
+}
+
+emit_web = (tools: Tools, args: usize) bool {
+    loader = load_word(args, 2);
+    bindings :: usize = load_byte(loader) != 0 ? | true => stream(loader, "wx\0") | false => 0;
+    (load_byte(loader) != 0 && bindings == 0) ? system_error(loader)
+    local = load_word(args, 3);
+    root :: usize = load_byte(local) != 0 ? | true => local | false => 0;
+    options = CompilerOptions(output: web_output(), build: tools.build, extract_header: false, web_executable: true,
+        bindings: bindings, inspect: tools.opts.inspect, package: tools.sources(), preamble: "",
+        destination: output_file(load_word(args, 1)), input: load_word(args, 0), header: HeaderPath(address: load_word(args, 4)),
+        directory: 0, source_root: root, cache: 0);
+    ok = compile_one(options) == 0;
+    bindings != 0 && !close_stream(bindings) ? system_error(loader)
+    ok
+}
+
+compile_extra = (args: usize, count: usize, head: usize, file: LibraryObject) bool {
+    command ::= arguments();
+    ok = command.extend(args, head) && command.extend(file.includes, file.count) &&
+        command.add(load_word(args, count - 4)) && command.add(file.source) &&
+        command.add(load_word(args, count - 2)) && command.add(file.object) && command.add(0) &&
+        spawnv(command.address());
+    command.release();
+    ok
+}
+
+// The planner ends each command with "-c input -o object". Reuse global
+// flags and the dialect but isolate standard objects from project headers.
+compile_objects = (tools: Tools, args: usize, count: usize) bool {
+    !spawnv(args) ? false
+    head = 2 + tools.opts.c.count;
+    lib ::= next_library_object(tools.sources());
+    while(lib != 0, {
+        !compile_extra(args, count, head, record_at<LibraryObject>(raw_slice(lib, 32), 0)) ? false
+        lib = next_library_object(tools.sources());
+    });
+    item ::= PackageObject(source: 0, object: 0, standard: false);
+    while(next_package_object(tools.sources(), item), {
+        store_word(args, count - 3, item.source);
+        store_word(args, count - 1, item.object);
+        !item.standard && !spawnv(args) ? false
+        item.standard && !compile_standard(args, count, head) ? false
+    });
+    true
+}
+
+compile_standard = (args: usize, count: usize, head: usize) bool {
+    include = standard_include();
+    command ::= arguments();
+    ok = include != 0 && command.extend(args, head) && command.add(include) &&
+        command.extend(args + (count - 4) * 8, 5) && spawnv(command.address());
+    command.release();
+    raw_free(include);
+    ok
+}
+
+resolve = (session: MutPtr<Session>, tools: Tools, rows: Slice<u8>, root: Slice<u8>, cache: Slice<u8>) bool {
+    rows.len() == 0 ? true
+    result ::= resolve_packages(rows, root, cache, tools.opts.update);
+    text = resolution_message(result.error);
+    ok = text.len() == 0 || package_error(tools.root, text);
+    session.paths.replace(take_resolved_paths(result)).release();
+    session.edges.replace(take_resolved_edges(result)).release();
+    release_resolved_packages(result);
+    session.progress.replace(Progress(fetched: session.progress.fetched, git: session.progress.git, resolved: true));
+    ok
+}
+
+fetch = (session: MutPtr<Session>, tools: Tools, args: usize) bool {
+    status = session.progress;
+    path = finish_path(path_start(tools.out).append_number(".fetch-", status.git).append_text(".z"));
+    path == 0 ? false
+    session.progress.replace(Progress(fetched: status.fetched, git: status.git + 1, resolved: status.resolved));
+    ready = status.fetched || fetch_package(path, load_word(args, 1), load_word(args, 2), load_word(args, 3));
+    ok = ready && add_package(tools.sources(), load_word(args, 0), path);
+    raw_free(path);
+    !ready ? package_detail(load_word(args, 0), DiagnosticCode.PinnedPackageFetchFailed(), raw_string(load_word(args, 3)))
+    ok
+}
+
+system_libraries = (tools: Tools, args: usize) bool {
+    release_c_package(tools.library);
+    tools.opts.library == 0 ? discover_c_packages(tools.library, args + 8)
+    store_word(args, 0, tools.opts.library);
+    discover_c_packages(tools.library, args)
+}
+
+execute = (session: MutPtr<Session>, tools: Tools, op: usize, args: usize, count: usize) bool {
+    first = load_word(args, 0);
+    op == Op.native_library ? open_native_library(tools.current, args, count)
+    op == Op.system_libraries ? system_libraries(tools, args)
+    op == Op.batch && (tools.opts.library != 0 || tools.opts.link.count != 0 || tools.opts.cxx.count != 0) ?
+        diagnostic_line(DiagnosticCode.InvalidNativeExecutableFlags())
+    op == Op.batch ? native_program(tools.build, tools.cache, tools.out, tools.cc, tools.opts.c.words, tools.opts.c.count, args)
+    (op == Op.input || op == Op.directory || op == Op.native) ? validate(op, args)
+    op == Op.mkdir ? mkdir(first, 448) == 0 || system_error(first)
+    op == Op.project ? open_sources(tools.current, first, load_word(args, 1), load_word(args, 2), args + 32) &&
+        (load_byte(load_word(args, 3)) == 0 || manifest_plan(session, tools, load_word(args, 3), true))
+    op == Op.resolve ? resolve(session, tools, raw_string(load_word(args, 0)), raw_string(tools.root), raw_string(tools.cache))
+    op == Op.bindings ? !session.progress.resolved ||
+        add_resolved_packages(tools.sources(), session.paths.slice(), session.edges.slice(), args)
+    op == Op.asset ? copy_asset(build_root(tools.root), args)
+    op == Op.write ? write_file_text(first, raw_string(load_word(args, 1))) || system_error(first)
+    op == Op.git ? fetch(session, tools, args)
+    op == Op.vendor ? validate(Op.input, args + 8) && add_package(tools.sources(), first, load_word(args, 1))
+    (op == Op.dependency || op == Op.indirect) ? (link(first, load_word(args, 1)) == 0 || system_error(first)) &&
+        add_dependency(tools.sources(), first, load_word(args, 1), op == Op.dependency)
+    (op == Op.emit || op == Op.executable || op == Op.interface) ? compile_module(tools, op, args)
+    op == Op.web ? emit_web(tools, args)
+    op == Op.cc ? compile_objects(tools, args, count)
+    (op == Op.assemble || op == Op.assemble_private) ? spawnv(args) && validate(Op.input, args + (count - 1) * 8) &&
+        (op == Op.assemble || unlink(load_word(args, 1)) == 0)
+    (op == Op.cxx || op == Op.link || op == Op.linkxx || op == Op.archive || op == Op.run || op == Op.copy) && spawnv(args)
+}
+
+tool = (tools: Tools, op: usize) usize {
+    (op == Op.cc || op == Op.link) ? tools.cc
+    (op == Op.cxx || op == Op.linkxx) ? tools.cxx
+    op == Op.archive ? tools.ar
+    (op == Op.assemble || op == Op.assemble_private) ? host_tool(raw_address("WAT2WASM\0"), raw_address("wat2wasm\0"))
+    0
+}
+
+collect_paths = (op: usize, sources: usize, out: usize) usize {
+    op == Op.cc ? package_includes(sources, out)
+    op == Op.link ? package_objects(sources, out)
+    package_libraries(sources, out)
+}
+
+add_paths = (args: MutPtr<ProcessArgs>, op: usize, sources: usize) bool {
+    count = collect_paths(op, sources, 0);
+    count == 0 ? true
+    words = raw_alloc(count * 8);
+    words == 0 ? false
+    ok = collect_paths(op, sources, words) == count && args.extend(words, count);
+    raw_free(words);
+    ok
+}
+
+command_args = (args: MutPtr<ProcessArgs>, tools: Tools, op: usize, start: usize, end: usize) bool {
+    program = tool(tools, op);
+    compiling = op == Op.cc || op == Op.cxx;
+    linking = op == Op.link || op == Op.linkxx;
+    program != 0 && !args.add(program) ? false
+    (op == Op.cc || op == Op.link) && !args.extend(tools.opts.c.words, tools.opts.c.count) ? false
+    op == Op.cxx && !args.extend(tools.opts.cxx.words, tools.opts.cxx.count) ? false
+    compiling && !(args.add(start) && add_paths(args, Op.cc, tools.sources()) && args.list(load_word(tools.library, 0))) ? false
+    linking && !add_paths(args, Op.link, tools.sources()) ? false
+    cursor ::= compiling ? | true => start + raw_string(start).len() + 1 | false => start;
+    while(cursor < end, {
+        !args.add(cursor) ? false
+        cursor = cursor + raw_string(cursor).len() + 1;
+    });
+    linking && !(add_paths(args, Op.linkxx, tools.sources()) && args.extend(tools.opts.link.words, tools.opts.link.count) &&
+                 args.list(load_word(tools.library, 1))) ? false
+    args.add(0)
+}
+
+run_plan = (session: MutPtr<Session>, tools: Tools, actions: Slice<u8>, words: Slice<u8>) bool {
+    actions.len() % 16 != 0 ? false
+    start :: usize = 0;
+    i :: usize = 0;
+    while(i < actions.len() / 16, {
+        step = record_at<Action>(actions, i);
+        (!(start < step.end) || words.len() < step.end || words[step.end - 1] != 0) ? false
+        args ::= arguments();
+        base = raw_address(words);
+        ok = command_args(args, tools, step.op, base + start, base + step.end) &&
+            execute(session, tools, step.op, args.address(), args.count() - 1);
+        args.release();
+        !ok ? false
+        start = step.end;
+        i = i + 1;
+    });
+    true
+}
+
+process_plan = (session: MutPtr<Session>, tools: Tools, manifest: usize, external: bool, input: PackagePlan) bool {
+    plan ::= input;
+    text = package_message(plan.error);
+    valid = text.len() == 0 || package_error(manifest, text);
+    actions = take_plan_actions(plan);
+    words = take_plan_words(plan);
+    release_package_plan(plan);
+    ok = valid && run_plan(session, tools, actions.slice(), words.slice());
+    external && ok ? {
+        session.actions.replace(actions).release();
+        session.words.replace(words).release();
+        session.progress.replace(Progress(fetched: true, git: 0, resolved: session.progress.resolved));
+        true
+    }
+    actions.release();
+    words.release();
+    ok
+}
+
+build_script = (session: MutPtr<Session>, tools: Tools, manifest: usize) bool {
+    configure_package(tools.root, manifest, tools.step, tools.platform, tools.cache, tools.out, tools.build) ?
+        .Some(data) => {
+            plan = graph_plan(package_file_text(data), raw_string(tools.root), raw_string(tools.out),
+                              tools.opts.testing, tools.build.target_os);
+            ok = process_plan(session, tools, manifest, false, plan);
+            release_source(data);
+            ok
+        }
+    false
+}
+
+// Replay immutable packages.z bindings for each target with one fetch per Git declaration.
+manifest_plan = (session: MutPtr<Session>, tools: Tools, manifest: usize, external: bool) bool {
+    external && session.progress.fetched ? {
+        session.progress.replace(Progress(fetched: true, git: 0, resolved: session.progress.resolved));
+        actions = session.actions.replace(dyn_vec(system_allocator()));
+        words = session.words.replace(dyn_vec(system_allocator()));
+        ok = run_plan(session, tools, actions.slice(), words.slice());
+        session.actions.replace(actions).release();
+        session.words.replace(words).release();
+        ok
+    }
+    options ::= compilation(tools.build, 0, 0, 0);
+    input ::= module_input();
+    !load_input(options, input, manifest, 2) ? { release_input(input); false }
+    !external && !manifest_declarations(package_file_rows(input.source)) ?
+        { release_input(input); build_script(session, tools, manifest) }
+    !external && (tools.opts.step != 0 || tools.opts.update) ? { release_input(input); message(Command.usage) }
+    plan = package_plan(package_file_text(input.source), package_file_rows(input.source), raw_string(tools.root),
+                        raw_string(tools.out), !external && tools.opts.testing, external, tools.build.target_os);
+    ok = process_plan(session, tools, manifest, external, plan);
+    release_input(input);
+    ok
+}
+
+run = (options: Options, build: BuildOptions, manifest: usize, root: usize, out: usize, cache: usize, storage: usize) bool {
+    fallback = options.testing ? | true => raw_address("test\0") | false => raw_address("build\0");
+    step = options.step == 0 ? | true => fallback | false => options.step;
+    platform = options.target_name == 0 ? | true => host_target() | false => options.target_name;
+    tools = Tools(opts: options, build: build, root: root, out: out, cache: cache, step: step, platform: platform,
+        cc: host_tool(raw_address("CC\0"), raw_address("cc\0")), cxx: host_tool(raw_address("CXX\0"), raw_address("c++\0")),
+        ar: host_tool(raw_address("AR\0"), raw_address("ar\0")), current: storage, library: storage + 8);
+    mem = system_allocator();
+    session ::= Session(progress: Progress(fetched: false, git: 0, resolved: false), paths: dyn_vec(mem),
+                        edges: dyn_vec(mem), actions: dyn_vec(mem), words: dyn_vec(mem));
+    ok = manifest_plan(session, tools, manifest, false);
+    release_c_package(tools.library);
+    close_sources(tools.sources());
+    session.release();
+    ok
+}
+
+// Create missing parents before resolving the base. Each invocation then
+// owns its private output directory, even when several projects share a cache.
+make_parents = (base: usize, length: usize) bool {
+    i :: usize = 1;
+    while(!(length < i), {
+        c = load_byte(base + i);
+        split = c == '/' || c == 0;
+        byte: u8 = split ? | true => 0 | false => c;
+        store_byte(base + i, byte);
+        ok = !split || mkdir(base, 493) == 0 || host_errno() == Command.exists;
+        store_byte(base + i, c);
+        !ok ? false
+        i = i + 1;
+    });
+    true
+}
+
+workspace = (base: usize, directory: usize) usize {
+    length = raw_string(base).len();
+    (length == 0 || !(length < path_limit())) ? 0
+    copy = strndup(base, length);
+    copy == 0 ? 0
+    ready = make_parents(copy, length);
+    raw_free(copy);
+    (!ready || realpath(base, directory) == 0) ? 0
+    out = join_path(directory, "zen-package.XXXXXX");
+    out == 0 ? 0
+    mkdtemp(out) == 0 ? { raw_free(out); 0 }
+    out
+}
+
+build_in = (options: Options, build: BuildOptions, manifest: usize, root: usize, base: usize) bool {
+    cache = raw_alloc(path_limit());
+    cache == 0 ? false
+    out = workspace(base, cache);
+    out == 0 ? { system_error(raw_address(Command.workspace)); raw_free(cache); false }
+    keep = options.out != 0 || !options.testing;
+    storage = raw_alloc(24);
+    separate = keep && options.out == 0;
+    local :: usize = separate ? | true => join_path(root, Command.cache) | false => 0;
+    ready = separate && local != 0 && (mkdir(local, 448) == 0 || host_errno() == Command.exists);
+    default_cache = ready ? | true => local | false => out;
+    destination = options.out != 0 ? | true => cache | false => default_cache;
+    ok = storage != 0 && run(options, build, manifest, root, out, destination, storage);
+    raw_free(local);
+    raw_free(storage);
+    raw_free(cache);
+    done = ok && keep ? | true => write_output(1, raw_string(out)) && write_output(1, "\n")
+                         | false => remove_tree(out) || system_error(out);
+    raw_free(out);
+    ok && done
+}
+
+build_at = (options: Options, build: BuildOptions, manifest: usize, root: usize) bool {
+    end ::= raw_string(root).len();
+    while(end != 0 && load_byte(root + end - 1) != '/', { end = end - 1; });
+    end == 0 ? false
+    store_byte(root + end - 1, 0);
+    options.out != 0 ? build_in(options, build, manifest, root, options.out)
+    options.testing ? build_in(options, build, manifest, root, host_tool(raw_address("TMPDIR\0"), raw_address("/tmp\0")))
+    base = join_path(root, Command.products);
+    ok = base != 0 && build_in(options, build, manifest, root, base);
+    raw_free(base);
+    ok
+}
+
+find_manifest = (options: Options, build: BuildOptions, path: usize) bool {
+    manifest :: usize = 0;
+    directory = native_stat(-1, path).directory;
+    manifest = directory ? | true => join_path(path, "build.z") | false => path;
+    manifest == 0 ? system_error(path)
+    missing = directory && access(manifest, 0) != 0;
+    previous = manifest;
+    manifest = missing ? | true => join_path(path, "Package.z") | false => manifest;
+    retired :: usize = missing ? | true => previous | false => 0;
+    raw_free(retired);
+    manifest == 0 ? system_error(path)
+    root = realpath(manifest, 0);
+    ok = root != 0 ? | true => build_at(options, build, manifest, root) | false => system_error(manifest);
+    raw_free(root);
+    directory ? { raw_free(manifest); ok }
+    ok
+}
+
+selected_build = (options: Options, platform: usize) Res<BuildOptions> {
+    build = package_build(raw_string(platform));
+    options.optimization == 0 ? Res.Some(build)
+    build_flag(build, raw_string(options.optimization))
+}
+
+start = (options: Options) bool {
+    host = host_target();
+    platform = options.target_name == 0 ? | true => host | false => options.target_name;
+    web = matches(raw_string(platform), "web_wasm32");
+    options.inspect != 0 && (!web || load_byte(options.inspect) == 0) ? message(Command.usage)
+    !web && !matches(raw_string(platform), raw_string(host)) ? {
+        message("unsupported package target '"); message(raw_string(platform)); message("', host toolchain builds ");
+        message(raw_string(host)); message("\n")
+    }
+    web && (options.testing || options.library != 0 || options.c.count != 0 || options.link.count != 0 ||
+            options.cxx.count != 0) ? diagnostic_line(DiagnosticCode.InvalidWebBuildOptions())
+    selected_build(options, platform) ? .Some(build) => find_manifest(options, build, options.manifest)
+    message(Command.usage)
+}
+
+flags = (argv: usize, count: usize, start: usize, last: bool) Flags {
+    !(start < count) ? Flags(words: 0, count: 0)
+    i ::= start + 1;
+    while(i < count && (last || !matches(raw_string(load_word(argv, i)), "--")), { i = i + 1; });
+    Flags(words: argv + (start + 1) * 8, count: i - start - 1)
+}
+
+implicit_step = (manifest: usize) bool {
+    manifest == 0 ? false
+    text = raw_string(manifest);
+    i :: usize = 0;
+    while(i < text.len(), {
+        (text[i] == '/' || text[i] == '.') ? false
+        i = i + 1;
+    });
+    access(manifest, 0) != 0 && access(raw_address(Command.build), 0) == 0
+}
+
+parse_options = (count: usize, argv: usize, testing: bool) Res<Options> {
+    manifest :: usize = 0;
+    out :: usize = 0;
+    platform :: usize = 0;
+    optimization :: usize = 0;
+    library :: usize = 0;
+    step :: usize = 0;
+    inspect :: usize = 0;
+    update ::= false;
+    i :: usize = 2;
+    while(i < count && !matches(raw_string(load_word(argv, i)), "--"), {
+        address = load_word(argv, i);
+        token = raw_string(address);
+        option_out = out == 0 && matches(token, "-o");
+        option_inspect = inspect == 0 && matches(token, "--inspect");
+        option_update = !update && matches(token, "--update");
+        option_step = step == 0 && matches(token, "--step");
+        option_target = platform == 0 && matches(token, "--target");
+        option_optimization = optimization == 0 && prefix(token, "-O");
+        option_library = library == 0 && Command.native.len() < token.len() && prefix(token, Command.native);
+        positional = token.len() != 0 && token[0] != '-';
+        takes_value = option_out || option_inspect || option_step || option_target;
+        !(takes_value || option_update || option_optimization || option_library ||
+          (positional && (manifest == 0 || step == 0))) ? Res.None()
+        takes_value && !(i + 1 < count) ? Res.None()
+        value :: usize = takes_value ? | true => load_word(argv, i + 1) | false => address;
+        out = option_out ? | true => value | false => out;
+        inspect = option_inspect ? | true => value | false => inspect;
+        update = update || option_update;
+        step = (option_step || (positional && manifest != 0)) ? | true => value | false => step;
+        platform = option_target ? | true => value | false => platform;
+        optimization = option_optimization ? | true => address | false => optimization;
+        library = option_library ? | true => address + Command.native.len() | false => library;
+        manifest = positional && manifest == 0 ? | true => address | false => manifest;
+        i = i + 1 + takes_value.as_usize();
+    });
+    c = flags(argv, count, i, false);
+    link = flags(argv, count, i + 1 + c.count, false);
+    cxx = flags(argv, count, i + 2 + c.count + link.count, true);
+    named = step == 0 && implicit_step(manifest);
+    step = named ? | true => manifest | false => step;
+    manifest = named || manifest == 0 ? | true => raw_address(".\0") | false => manifest;
+    Res.Some(Options(manifest: manifest, step: step, out: out, target_name: platform, library: library,
+        inspect: inspect, optimization: optimization, update: update, testing: testing, c: c, link: link, cxx: cxx))
+}
+
+cli_package* = (argc: usize, argv: usize, testing: bool) i32 {
+    ok = parse_options(argc, argv, testing) ? | .Some(options) => start(options) | .None => message(Command.usage);
+    ok ? 0
+    1
+}

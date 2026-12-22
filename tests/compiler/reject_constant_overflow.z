@@ -1,0 +1,2 @@
+Limits = { | too_large: u8 = 0x100 }
+value* = () u8 { 1 }

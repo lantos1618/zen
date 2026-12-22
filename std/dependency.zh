@@ -1,0 +1,10 @@
+{DynVec, SystemAllocator} = @pkg.std.mem
+
+Package* = { name*: Slice<u8>, url*: Slice<u8>, requirement*: Slice<u8>, source*: Slice<u8> }
+
+Packages* = { entries: DynVec<SystemAllocator>, valid*: bool }
+
+git*: (name: Slice<u8>, url: Slice<u8>, requirement: Slice<u8>, source: Slice<u8>) Package
+local*: (name: Slice<u8>, source: Slice<u8>) Package
+
+Packages.impl({ append*: (self: Packages, item: Package) Packages, empty*: () Packages, into_bytes*: (self: Packages) DynVec<SystemAllocator> })

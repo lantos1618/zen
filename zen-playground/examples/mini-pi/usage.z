@@ -1,0 +1,30 @@
+// Provider totals include cached input and reasoning output. Count each
+// response once, even when the model calls a tool instead of replying.
+Usage* = {
+    total*: usize, input*: usize, output*: usize,
+    calls*: usize, missing*: usize,
+
+    add = (self: Usage, tokens: usize, input: usize, output: usize) Usage {
+        Usage(total: self.total + tokens, input: self.input + input,
+            output: self.output + output, calls: self.calls + 1, missing: self.missing)
+    },
+}
+
+record_usage* = (usage: Usage, total: Res<usize>, input: Res<usize>, output: Res<usize>) Usage {
+    input ? .Some(sent) => {
+        output ? .Some(received) => {
+            sum = sent + received;
+            count = total ? | .Some(n) => n | .None => sum;
+            count != sum ? usage.add(count, 0, 0)
+            usage.add(sum, sent, received)
+        }
+        unsplit(usage, total)
+    }
+    unsplit(usage, total)
+}
+
+unsplit = (usage: Usage, total: Res<usize>) Usage {
+    total ? .Some(count) => usage.add(count, 0, 0)
+    Usage(total: usage.total, input: usage.input, output: usage.output,
+        calls: usage.calls + 1, missing: usage.missing + 1)
+}

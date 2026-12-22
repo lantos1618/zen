@@ -1,0 +1,612 @@
+{TargetOs} = @pkg.local.build
+{builtin_import, valid_builtin, comptime_function, module_value, target_value, initializer_value, ImportScope, import_scope} = @pkg.local.ast_target
+{Span, BindingOrigin, empty_span} = @pkg.local.syntax
+{Index, new_index} = @pkg.local.index
+{CstField, CstKind, CstLayout, child, span_at, is_kind, parent_at, after_subtree} = @pkg.local.cst_snapshot
+{BodyEntry, append_body_ast, BodySource, body_source} = @pkg.local.ast_body
+{SystemAllocator, DynVec, dyn_vec} = @pkg.local.mem
+{Records, records} = @pkg.local.storage
+
+BodyStorage = { | empty = "" }
+
+// A key belongs to just one module. Its declaration tree is in preorder,
+// with a separate postorder arena for the executable bodies. Only references
+// needed during signature discovery survive inside a body's declaration range.
+AstId* = {
+    index*: usize,
+
+    advance_sibling* = (self: MutPtr<AstId>, tree: Ptr<ModuleAst>) bool {
+        next = tree.next(self.index);
+        (next == tree.len()) ? false
+        self.replace(AstId(index: next));
+        true
+    },
+}
+
+Form* = | Group | FunctionBody
+    | Call
+    | Declaration
+    | Function
+    | Identifier
+    | Impl
+    | ImplSignature
+    | ImportDeclaration
+    | InterfaceBoundary
+    | Member
+    | Record
+    | Signature
+    | GenericType
+    | Unit
+    | Variant
+    | ImplMember
+    | Parameter
+    | RecordMember
+    | Number
+    | String
+    | ConstantGroup
+    | ConstantMember
+    | VariantCase
+    | Ffi
+    | GpuIntrinsic
+    | CSymbol
+    | JsImport
+    | Assignment
+    | ImmutableParameter
+    | MutableMarker
+    | DeclarationStatement
+    | Parenthesized
+    | ArrayLiteral
+    | NamedArgument
+
+// Relative links keep an entire header relocatable. A zero distance denotes
+// the shared module root, including for the header boundary itself.
+Entry* = {
+    span: Span, distance: usize, width: usize, form: Form, role: u8, scope: u8, exported: usize, root: usize,
+}
+
+parent_key = (key: usize, distance: usize) usize {
+    (distance == 0) ? 0
+    key - distance
+}
+
+// Readers see only AST keys. The missing key is length, distinct from the
+// module root (zero). An absent interface has no root.
+ModuleAst* = {
+    entries*: Slice<u8>, base*: usize, length*: usize, bodies*: Slice<u8>,
+
+    view* = (self: Ptr<ModuleAst>) ModuleAst {
+        ModuleAst(entries: self.entries, base: self.base, length: self.length, bodies: self.bodies)
+    },
+    len* = (self: Ptr<ModuleAst>) usize { self.length },
+    root* = (self: Ptr<ModuleAst>) AstId { AstId(index: 0) },
+    node_at* = (self: Ptr<ModuleAst>, key: usize) Res<AstId> {
+        key < self.length ? Res.Some(AstId(index: key))
+        Res.None()
+    },
+
+    span* = (self: Ptr<ModuleAst>, key: usize) Span {
+        key < self.length ? record_at<Entry>(self.entries, self.base + key).span
+        empty_span()
+    },
+    span_at* = (self: Ptr<ModuleAst>, id: AstId) Span { self.span(id.index) },
+    span_of* = (self: Ptr<ModuleAst>, node: Res<AstId>) Span {
+        node ? .Some(id) => self.span(id.index)
+        empty_span()
+    },
+    parent* = (self: Ptr<ModuleAst>, key: usize) usize {
+        key < self.length ? parent_key(key, record_at<Entry>(self.entries, self.base + key).distance)
+        0
+    },
+    after* = (self: Ptr<ModuleAst>, key: usize) usize {
+        key < self.length ? key + record_at<Entry>(self.entries, self.base + key).width
+        self.length
+    },
+    first* = (self: Ptr<ModuleAst>, key: usize) usize {
+        key + 1 < self.after(key) ? key + 1
+        self.length
+    },
+    next* = (self: Ptr<ModuleAst>, key: usize) usize {
+        !(key < self.length) ? self.length
+        item = record_at<Entry>(self.entries, self.base + key);
+        // A top-level subtree ends at its next sibling or the end of the module.
+        end = key + item.width;
+        item.distance == 0 || self.parent(end) == parent_key(key, item.distance) ? end
+        self.length
+    },
+    count* = (self: Ptr<ModuleAst>, key: usize) usize {
+        n :: usize = 0;
+        limit = self.after(key);
+        item ::= key + 1;
+        while(item < limit, { n = n + 1; item = self.after(item); });
+        n
+    },
+
+    // In preorder, a change of parent ends this child list without a second lookup.
+    select = (self: Ptr<ModuleAst>, start: usize, parent: usize, role: u8) usize {
+        key ::= start;
+        while(key < self.length, {
+            item = record_at<Entry>(self.entries, self.base + key);
+            (parent_key(key, item.distance) != parent) ? self.length
+            (item.role == role) ? key
+            key = key + item.width;
+        });
+        self.length
+    },
+    next_selection* = (self: Ptr<ModuleAst>, key: usize) usize {
+        !(key < self.length) ? self.length
+        item = record_at<Entry>(self.entries, self.base + key);
+        self.select(key + item.width, parent_key(key, item.distance), CstField.name)
+    },
+    exported* = (self: Ptr<ModuleAst>, key: usize) bool {
+        key < self.length && record_at<Entry>(self.entries, self.base + key).exported != 0
+    },
+    is_type_reference* = (self: Ptr<ModuleAst>, key: usize) bool {
+        !(key < self.length) ? false
+        role = record_at<Entry>(self.entries, self.base + key).role;
+        role == CstField.type || role == CstField.result
+    },
+
+    name* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.name) },
+    member_name* = (self: Ptr<ModuleAst>, key: usize) Span { self.span(self.name(self.name(key))) },
+    initializer* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.initializer) },
+    value* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.value) },
+    parameters* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.parameters) },
+    type_key* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.type) },
+    result* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.result) },
+    body* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.body) },
+    operator* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.operator) },
+    mutability* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.mutability) },
+    type_parameters* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.type_parameters) },
+    target* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.target) },
+    callee* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.callee) },
+    arguments* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.arguments) },
+    type_arguments* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.type_arguments) },
+    property* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.property) },
+    meta_argument* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.argument) },
+    module* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.module) },
+    path_scope* = (self: Ptr<ModuleAst>, key: usize) u8 {
+        key < self.length ? record_at<Entry>(self.entries, self.base + key).scope
+        ImportScope.declared
+    },
+    host* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.host) },
+    adapter* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.adapter) },
+    header* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.header) },
+    symbol* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.symbol) },
+    trait* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.trait) },
+    method* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.method) },
+    bound* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.bound) },
+    payload* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.payload) },
+    discriminant* = (self: Ptr<ModuleAst>, key: usize) usize { self.select(key + 1, key, CstField.discriminant) },
+
+    // Records and traits share a body form. A leading signature identifies a trait.
+    matches_record = (self: Ptr<ModuleAst>, key: usize, trait: bool) bool {
+        !self.is_declaration(key) ? false
+        body = self.value(key);
+        self.is_record(body) && self.is_signature(self.type_key(self.first(body))) == trait
+    },
+    is_record_declaration* = (self: Ptr<ModuleAst>, key: usize) bool { self.matches_record(key, false) },
+    is_trait_declaration* = (self: Ptr<ModuleAst>, key: usize) bool { self.matches_record(key, true) },
+    is_variant_declaration* = (self: Ptr<ModuleAst>, key: usize) bool {
+        self.is_declaration(key) && self.is_variant(self.value(key))
+    },
+
+    is_call* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Call => true | _ => false },
+    is_declaration* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Declaration => true | _ => false },
+    is_function* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Function => true | _ => false },
+    is_identifier* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Identifier => true | _ => false },
+    is_impl* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Impl => true | _ => false },
+    is_impl_signature* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImplSignature => true | _ => false },
+    is_import_declaration* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImportDeclaration => true | _ => false },
+    is_interface_boundary* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .InterfaceBoundary => true | _ => false },
+    is_source_boundary* = (self: Ptr<ModuleAst>, key: usize) bool {
+        self.is_interface_boundary(key) && record_at<Entry>(self.entries, self.base + key).role == CstField.source_boundary
+    },
+    has_header_boundary* = (self: Ptr<ModuleAst>) bool {
+        row ::= self.first(0);
+        while(row < self.len(), {
+            self.is_interface_boundary(row) && !self.is_source_boundary(row) ? true
+            row = self.next(row);
+        });
+        false
+    },
+    is_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Member => true | _ => false },
+    is_record* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Record => true | _ => false },
+    is_signature* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Signature => true | _ => false },
+    is_generic_type* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .GenericType => true | _ => false },
+    is_unit* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Unit => true | _ => false },
+    is_variant* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Variant => true | _ => false },
+    is_impl_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImplMember => true | _ => false },
+    is_parameter* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Parameter => true | _ => false },
+    is_record_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .RecordMember => true | _ => false },
+    is_number* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Number => true | _ => false },
+    is_string* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .String => true | _ => false },
+    is_constant_value* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ConstantGroup => true | .String => true | _ => false },
+    is_constant_member* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ConstantMember => true | _ => false },
+    is_variant_case* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .VariantCase => true | _ => false },
+    is_ffi* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Ffi => true | _ => false },
+    is_js_import* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .JsImport => true | _ => false },
+    is_gpu_intrinsic* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .GpuIntrinsic => true | _ => false },
+    is_c_symbol* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .CSymbol => true | _ => false },
+    is_array_literal* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ArrayLiteral => true | _ => false },
+    is_named_argument* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .NamedArgument => true | _ => false },
+    is_assignment* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Assignment => true | _ => false },
+    is_immutable_parameter* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .ImmutableParameter => true | _ => false },
+    is_mutable_marker* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .MutableMarker => true | _ => false },
+    is_declaration_statement* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .DeclarationStatement => true | _ => false },
+    is_parenthesized* = (self: Ptr<ModuleAst>, key: usize) bool { self.form(key) ? | .Parenthesized => true | _ => false },
+    form = (self: Ptr<ModuleAst>, key: usize) Form {
+        key < self.length ? record_at<Entry>(self.entries, self.base + key).form
+        Form.Group()
+    },
+
+    expressions* = (self: Ptr<ModuleAst>, text: Slice<u8>) BodySource { body_source(text, self.bodies) },
+    body_root* = (self: Ptr<ModuleAst>, key: usize) usize {
+        key < self.length ? record_at<Entry>(self.entries, self.base + key).root
+        0
+    },
+    binder* = (self: Ptr<ModuleAst>, body: usize) Span {
+        self.span(self.name(self.first(self.type_parameters(self.parent(body)))))
+    },
+}
+
+ModuleTree* = {
+    entries:: DynVec<SystemAllocator>, bodies: DynVec<SystemAllocator>, ranges*: ModuleRanges, valid*: bool,
+
+    take_entries* = (self: MutPtr<ModuleTree>) DynVec<SystemAllocator> {
+        self.entries.replace(self.entries.empty_like())
+    },
+    into_bodies* = (self: ModuleTree) DynVec<SystemAllocator> { self.entries.release(); self.bodies },
+}
+
+// A compilation owns two buffers. Indices inside each module stay local,
+// even when its nodes follow those of another module in the same buffer.
+ModuleRange* = {
+    base: usize, length: usize,
+
+    view* = (self: ModuleRange, entries: Slice<u8>, bodies: Slice<u8>) ModuleAst {
+        ModuleAst(entries: entries, base: self.base, length: self.length, bodies: bodies)
+    },
+}
+ModuleRanges* = { local*: ModuleRange, header*: ModuleRange, interface*: ModuleRange }
+
+classify = (kind: u8) Form {
+    (kind == CstKind.call) ? Form.Call()
+    (kind == CstKind.declaration) ? Form.Declaration()
+    (kind == CstKind.function) ? Form.Function()
+    (kind == CstKind.identifier) ? Form.Identifier()
+    (kind == CstKind.impl) ? Form.Impl()
+    (kind == CstKind.impl_signature) ? Form.ImplSignature()
+    (kind == CstKind.import_declaration) ? Form.ImportDeclaration()
+    (kind == CstKind.interface_boundary) ? Form.InterfaceBoundary()
+    (kind == CstKind.member) ? Form.Member()
+    (kind == CstKind.record) ? Form.Record()
+    (kind == CstKind.signature) ? Form.Signature()
+    (kind == CstKind.generic_type) ? Form.GenericType()
+    (kind == CstKind.unit) ? Form.Unit()
+    (kind == CstKind.variant) ? Form.Variant()
+    (kind == CstKind.impl_member) ? Form.ImplMember()
+    (kind == CstKind.parameter) ? Form.Parameter()
+    (kind == CstKind.record_member) ? Form.RecordMember()
+    (kind == CstKind.number) ? Form.Number()
+    (kind == CstKind.array_literal) ? Form.ArrayLiteral()
+    (kind == CstKind.named_argument) ? Form.NamedArgument()
+    (kind == CstKind.string) ? Form.String()
+    (kind == CstKind.constant_group) ? Form.ConstantGroup()
+    (kind == CstKind.constant_member) ? Form.ConstantMember()
+    (kind == CstKind.variant_case) ? Form.VariantCase()
+    (kind == CstKind.ffi) ? Form.Ffi()
+    (kind == CstKind.gpu_intrinsic) ? Form.GpuIntrinsic()
+    (kind == CstKind.c_symbol) ? Form.CSymbol()
+    (kind == CstKind.js_import) ? Form.JsImport()
+    (kind == CstKind.assignment) ? Form.Assignment()
+    (kind == CstKind.immutable_parameter) ? Form.ImmutableParameter()
+    (kind == CstKind.mutable_marker) ? Form.MutableMarker()
+    (kind == CstKind.declaration_statement) ? Form.DeclarationStatement()
+    (kind == CstKind.parenthesized) ? Form.Parenthesized()
+    Form.Group()
+}
+
+Input = { text: Slice<u8>, rows: Slice<u8>, base: usize }
+
+AstBuilder* = {
+    entries:: Records<Entry>, bodies:: Records<BodyEntry>, mem: SystemAllocator,
+    selections:: DynVec<SystemAllocator>, os: TargetOs,
+
+    // Statements and values belong to BodySource. Keep calls, type uses
+    // and nested declarations here so instantiation can precede body checking.
+    dependencies = (self: MutPtr<AstBuilder>, input: Input,
+                    start: usize, end: usize, parent: usize) bool {
+        rows = input.rows;
+        row ::= start;
+        while(row < end, {
+            kind = rows[row];
+            field = rows[row + CstLayout.row_field_offset];
+            signature = kind == CstKind.function || kind == CstKind.generic_type || field == CstField.type ||
+                field == CstField.type_arguments || field == CstField.result;
+            nested = kind == CstKind.declaration_statement ||
+                (kind == CstKind.parenthesized && rows.is_kind(rows.child(row, CstField.any), CstKind.function));
+            needed = signature || nested || kind == CstKind.call || kind == CstKind.array_literal || field == CstField.callee ||
+                (field == CstField.argument && kind == CstKind.identifier) ||
+                (field == CstField.property && rows.parent_at(row) + CstLayout.row_width == start);
+            choice = (kind == CstKind.match_expression) ?
+                | true => target_value(input.text, rows, row, self.os)
+                | false => row;
+            (choice != row && choice < rows.len()) &&
+                !self.dependencies(input, choice, rows.after_subtree(choice), parent) ? false
+            next = (needed || choice != row) ? | true => rows.after_subtree(row) | false => row + CstLayout.row_width;
+            (needed && choice == row) && !self.append(input, row, next, parent, !signature) ? false
+            row = next;
+        });
+        true
+    },
+
+    children = (self: MutPtr<AstBuilder>, input: Input, start: usize, end: usize, parent: usize) bool {
+        rows = input.rows;
+        row ::= start;
+        while(row < end, {
+            next = rows.after_subtree(row);
+            rows[row] != CstKind.export_marker && !self.append(input, row, next, parent, false) ? false
+            row = next;
+        });
+        true
+    },
+
+    append = (self: MutPtr<AstBuilder>, input: Input, row: usize, end: usize, parent: usize, scanning: bool) bool {
+        rows = input.rows;
+        first = row + CstLayout.row_width;
+        kind = rows[row];
+        role = rows[row + CstLayout.row_field_offset];
+        kind == CstKind.import_declaration && builtin_import(rows, row) &&
+            valid_builtin(input.text, rows, row) ? true
+        kind == CstKind.declaration && comptime_function(input.text, rows, row) ? true
+        ((kind == CstKind.match_expression || kind == CstKind.parenthesized) &&
+            (role == CstField.initializer || (role == CstField.value && rows.is_kind(rows.parent_at(row), CstKind.declaration)))) ?
+            self.foreign_initializer(input, row, parent, role)
+        ((kind == CstKind.match_expression && role == CstField.discriminant) ||
+            (role == CstField.module && (kind == CstKind.call || kind == CstKind.match_expression))) ?
+            self.target_expression(input, row, parent, role)
+        function_body = role == CstField.body && kind == CstKind.block;
+        root :: usize = function_body ? | true => append_body_ast(self.bodies, input.text, rows, row, self.mem, self.os) | false => 0;
+        (function_body && root == 0) ? false
+        exported = (kind == CstKind.declaration_name || kind == CstKind.import_name) &&
+            rows.child(row, CstField.export_marker) != rows.len();
+        scope = (role == CstField.module) ? | true => import_scope(kind) | false => ImportScope.declared;
+        form = function_body ? | true => Form.FunctionBody() | false => classify(kind);
+        index = self.entries.len();
+        key = index - input.base;
+        span = rows.span_at(row);
+        // Most declarations preserve every descendant in preorder. Patch the
+        // end only when a body or an export marker removed rows from this range.
+        expected = (end - row) / CstLayout.row_width;
+        distance :: usize = parent == 0 ? | true => 0 | false => key - parent;
+        !self.entries.push_mut(Entry(span: span, distance: distance, width: expected, form: form,
+            role: role, scope: scope, exported: exported.as_usize(), root: root)) ? false
+        (first == end) ? true
+        ok = (function_body || scanning) ?
+            | true => self.dependencies(input, first, end, key)
+            | false => self.children(input, first, end, key);
+        !ok ? false
+        width = self.entries.len() - index;
+        (expected == width) || self.entries.set_mut(index, Entry(span: span, distance: distance, width: width,
+            form: form, role: role, scope: scope, exported: exported.as_usize(), root: root))
+    },
+
+    // Only the selected adapter enters this declaration. Copy its original
+    // children with their own source ranges for symbol diagnostics.
+    foreign_initializer = (self: MutPtr<AstBuilder>, input: Input, row: usize, parent: usize, role: u8) bool {
+        rows = input.rows;
+        value = initializer_value(input.text, rows, row, self.os);
+        selected = rows.is_kind(value, CstKind.ffi);
+        width = selected ? | true => (rows.after_subtree(value) - value) / CstLayout.row_width | false => 1;
+        form = selected ? | true => Form.Ffi() | false => Form.Group();
+        span = selected ? | true => rows.span_at(value) | false => rows.span_at(row);
+        index = self.entries.len() - input.base;
+        !self.entries.push_mut(Entry(span: span, distance: index - parent,
+            width: width, form: form, role: role, scope: ImportScope.declared, exported: 0, root: 0)) ? false
+        !selected || self.children(input, value + CstLayout.row_width, rows.after_subtree(value), index)
+    },
+
+    // A selected module has the same path and identifier shape as a static
+    // import. A constant keeps the start of the original match for header output.
+    target_expression = (self: MutPtr<AstBuilder>, input: Input, row: usize, parent: usize, role: u8) bool {
+        rows = input.rows;
+        value = (role == CstField.module) ? | true => module_value(input.text, rows, row, self.os)
+            | false => target_value(input.text, rows, row, self.os);
+        key = self.entries.len() - input.base;
+        distance = key - parent;
+        path = role == CstField.module;
+        valid = value < rows.len() && value != row;
+        span = valid ? | true => rows.span_at(value) | false => rows.span_at(row);
+        form = (!path && valid) ? | true => classify(rows[value]) | false => Form.Group();
+        scope = (path && valid) ? | true => import_scope(rows[value]) | false => ImportScope.declared;
+        !self.entries.push_mut(Entry(span: span, distance: distance, width: 1 + (path && valid).as_usize(), form: form,
+            role: role, scope: scope, exported: 0, root: rows.span_at(row).begin)) ? false
+        !path || !valid || self.children(input, value + CstLayout.row_width, rows.after_subtree(value), key)
+    },
+
+    append_module = (self: MutPtr<AstBuilder>, text: Slice<u8>, rows: Slice<u8>) bool {
+        rows.len() == 0 ? true
+        input = Input(text: text, rows: rows, base: self.entries.len());
+        self.append(input, 0, rows.len(), 0, false)
+    },
+}
+
+// A package contains only declarations whose values are constructor calls.
+// Check before normal module projection removes builtin imports or comptime functions.
+manifest_declarations* = (rows: Slice<u8>) bool {
+    row ::= rows.child(0, CstField.any);
+    while(row < rows.len(), {
+        (!rows.is_kind(row, CstKind.declaration) || !rows.is_kind(rows.child(row, CstField.value), CstKind.call)) ? false
+        row = rows.after_subtree(row);
+    });
+    true
+}
+
+valid_module_inputs* = (local: Slice<u8>, header: Slice<u8>, interface: Slice<u8>) bool {
+    width = CstLayout.row_width;
+    !(local.len() < width) && local.len() % width == 0 && header.len() % width == 0 && interface.len() % width == 0 &&
+        (local.len() != width || !(header.len() < 2 * width))
+}
+
+build_modules* = (mem: SystemAllocator, os: TargetOs, source: Slice<u8>, rows: Slice<u8>,
+                  header: Slice<u8>, header_rows: Slice<u8>, interface: Slice<u8>, interface_rows: Slice<u8>) ModuleTree {
+    builder ::= ast_builder(mem, os);
+    read_local = builder.append_module(source, rows);
+    public_start = builder.entries.len();
+    read_header = read_local && builder.append_module(header, header_rows);
+    import_start = builder.entries.len();
+    ready = read_header && builder.append_module(interface, interface_rows);
+    ranges = ModuleRanges(local: ModuleRange(base: 0, length: public_start),
+        header: ModuleRange(base: public_start, length: import_start - public_start),
+        interface: ModuleRange(base: import_start, length: builder.entries.len() - import_start));
+    builder.selections.release();
+    ModuleTree(entries: builder.entries.into_storage(), bodies: builder.bodies.into_storage(), ranges: ranges, valid: ready)
+}
+
+// One arena per batch. The driver appends a header once, after its imports,
+// and freezes the vectors before handing them to the compiler workers.
+ast_builder* = (mem: SystemAllocator, os: TargetOs) AstBuilder {
+    AstBuilder(os: os, entries: records<Entry>(mem), bodies: records<BodyEntry>(mem), mem: mem, selections: dyn_vec(mem))
+}
+
+release_ast_builder* = (arena: AstBuilder) void {
+    arena.selections.release();
+    arena.entries.release();
+    arena.bodies.release()
+}
+
+append_interface_ast* = (arena: MutPtr<AstBuilder>, text: Slice<u8>, rows: Slice<u8>) ModuleRange {
+    base = arena.entries.len();
+    input = Input(text: text, rows: rows, base: base);
+    // The header root is a boundary leaf. Top-level declarations are its siblings.
+    width = CstLayout.row_width;
+    ok = arena.append(input, 0, width, 0, false) && arena.children(input, width, rows.len(), 0);
+    !ok ? ModuleRange(base: base, length: 0)
+    ModuleRange(base: base, length: arena.entries.len() - base)
+}
+
+// Called with a borrowed view of the completed declarations. Only the
+// separate selection buffer grows during this step.
+cache_selections* = (arena: MutPtr<AstBuilder>, range: ModuleRange, entries: Slice<u8>, text: Slice<u8>) bool {
+    names ::= new_index(arena.mem);
+    ready = index_selections(names, range, entries, text);
+    bytes = names.into_bytes();
+    saved = ready && arena.selections.append_range_into(bytes.slice(), 0, bytes.len());
+    bytes.release();
+    saved
+}
+
+// Selection keys are relative to the header boundary. Consumers can
+// reorder their imports without rehashing or sorting each header again.
+index_selections* = (names: MutPtr<Index>, range: ModuleRange, entries: Slice<u8>, text: Slice<u8>) bool {
+    tree = range.view(entries, BodyStorage.empty);
+    marker :: usize = 0;
+    row :: usize = 1;
+    while(row < tree.len(), {
+        marker = tree.is_interface_boundary(row) ? | true => row | false => marker;
+        tree.is_import_declaration(row) &&
+            !index_import(names, tree, text, row, marker, tree.span(marker).begin) ? false
+        row = tree.after(row);
+    });
+    names.sort()
+}
+
+index_import* = (names: MutPtr<Index>, tree: Ptr<ModuleAst>, text: Slice<u8>,
+                 declaration: usize, marker: usize, start: usize) bool {
+    // Declaration keys detect duplicate modules. Only selection keys grant visibility.
+    module = tree.first(tree.module(declaration));
+    tree.is_identifier(module) && tree.next(module) == tree.len() &&
+        !names.add(tree.span(module).scoped_symbol_hash(text, start), declaration - marker) ? false
+    item ::= tree.name(declaration);
+    while(item < tree.len(), {
+        name = tree.span(tree.name(item));
+        !names.add(name.scoped_symbol_hash(text, start), item - marker) ? false
+        item = tree.next_selection(item);
+    });
+    true
+}
+
+CatalogAst* = {
+    entries: DynVec<SystemAllocator>, range*: ModuleRange, valid*: bool,
+
+    into_entries* = (catalog: CatalogAst) DynVec<SystemAllocator> { catalog.entries },
+}
+
+ImportedRange* = { tree: ModuleRange, text: Span, validate: usize }
+
+range_width = () usize {
+    empty = ImportedRange(tree: ModuleRange(base: 0, length: 0), text: empty_span(), validate: 0);
+    record_bytes<ImportedRange>(empty).len()
+}
+
+// These are the exact text ranges selected for this module in import order.
+import_span* = (ranges: Slice<u8>, index: usize) Span { record_at<ImportedRange>(ranges, index).text }
+import_count* = (ranges: Slice<u8>) usize { ranges.len() / range_width() }
+
+// Estimate batch work without copying shared header text into each job.
+imported_text_length* = (ranges: Slice<u8>) usize {
+    count = ranges.len() / range_width();
+    total :: usize = 0;
+    i :: usize = 0;
+    while(i < count, {
+        span = record_at<ImportedRange>(ranges, i).text;
+        total = total + (span.end - span.begin);
+        i = i + 1;
+    });
+    total
+}
+
+// Standalone compilations own every header. In a batch skip whole ASTs
+// assigned to another job without walking any of their declarations.
+reused_header_length* = (ranges: Slice<u8>, index: usize) usize {
+    (ranges.len() == 0) ? 0
+    range = record_at<ImportedRange>(ranges, index);
+    (range.validate == 0) ? range.tree.length
+    0
+}
+
+
+binding_origin* = (ranges: Slice<u8>, name: Span) BindingOrigin {
+    count = ranges.len() / range_width();
+    local :: usize = 0;
+    i :: usize = 0;
+    while(i < count, {
+        text = record_at<ImportedRange>(ranges, i).text;
+        !(name.begin < text.begin) && name.begin < text.end ? BindingOrigin(shared: text.begin, local: local)
+        local = local + (text.end - text.begin);
+        i = i + 1;
+    });
+    BindingOrigin(shared: 0, local: 0)
+}
+
+select_interfaces* = (mem: SystemAllocator, shared: Slice<u8>, ranges: Slice<u8>) CatalogAst {
+    count = ranges.len() / range_width();
+    limit :: usize = 1;
+    i :: usize = 0;
+    while(i < count, {
+        limit = limit + record_at<ImportedRange>(ranges, i).tree.length;
+        i = i + 1;
+    });
+    root = Entry(span: empty_span(), distance: 0, width: limit, form: Form.Group(), role: 0,
+        scope: ImportScope.declared, exported: 0, root: 0);
+    width = record_bytes<Entry>(root).len();
+    // The complete catalog size is known before the first append.
+    dyn_vec<SystemAllocator>(mem).reserve(limit * width) ?
+        | .Ok(bytes) => append_interfaces(bytes, root, shared, ranges, count, width)
+        | .Err(error) => CatalogAst(entries: error.recover(), range: ModuleRange(base: 0, length: limit), valid: false)
+}
+
+append_interfaces = (initial: DynVec<SystemAllocator>, root: Entry, shared: Slice<u8>, ranges: Slice<u8>,
+                     count: usize, width: usize) CatalogAst {
+    entries ::= initial;
+    ready ::= entries.append_range_into(record_bytes<Entry>(root), 0, width);
+    i :: usize = 0;
+    while(ready && i < count, {
+        range = record_at<ImportedRange>(ranges, i).tree;
+        ready = entries.append_range_into(shared, range.base * width, range.length * width);
+        i = i + 1;
+    });
+    CatalogAst(entries: entries, range: ModuleRange(base: 0, length: root.width), valid: ready)
+}
+
+empty_module_ast* = () ModuleAst { ModuleAst(entries: "", base: 0, length: 0, bodies: "") }

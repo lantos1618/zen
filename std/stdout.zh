@@ -1,0 +1,3 @@
+// Write one UTF-8 line to the target's standard output.
+// Web sends one console.log message. Native targets write the bytes and LF.
+println*: (message: Slice<u8>) bool

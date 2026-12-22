@@ -1,0 +1,97 @@
+{AsciiTrait} = @pkg.std.ascii
+
+Unicode = { | invalid: usize = 0x110000 }
+
+// Read the low byte without assuming the host byte order.
+Word = { value: usize }
+json_low_byte = (value: usize) u8 {
+    word = Word(value: value);
+    one = Word(value: 1);
+    low :: usize = record_bytes<Word>(one)[0] == 1 ? | true => 0 | false => record_bytes<Word>(one).len() - 1;
+    record_bytes<Word>(word)[low]
+}
+
+json_plain_end = (text: Slice<u8>, begin: usize, end: usize) usize {
+    i ::= begin;
+    while(i < end && i < text.len() && plain(text[i]), { i = i + 1; });
+    i
+}
+
+plain = (c: u8) bool { !(c < 0x20) && c != '"' && c != '\\' }
+space = (c: u8) bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+json_reader = (data: Slice<u8>, begin: usize, count: usize) Res<JsonReader> {
+    data.len() < begin || data.len() - begin < count ? Res.None()
+    Res.Some(JsonReader(data: data, pos: JsonPosition(index: begin), end: begin + count))
+}
+
+peek = (self: MutPtr<JsonReader>) u8 {
+    self.pos.index < self.end ? self.data[self.pos.index]
+    0
+}
+
+hex4 = (self: MutPtr<JsonReader>) usize {
+    value :: usize = 0;
+    i :: usize = 0;
+    while(i < 4, {
+        value = self.next().ascii_hex_value() ?
+            | .Some(n) => value * 16 + n
+            | .None => Unicode.invalid;
+        value == Unicode.invalid ? Unicode.invalid
+        i = i + 1;
+    });
+    value
+}
+
+// JSON supplementary characters use a pair of escaped UTF-16 code units.
+unicode = (self: MutPtr<JsonReader>) usize {
+    high = self.hex4();
+    high < 0xd800 || 0xdfff < high ? high
+    0xdbff < high || self.next() != '\\' || self.next() != 'u' ? Unicode.invalid
+    low = self.hex4();
+    low < 0xdc00 || 0xdfff < low ? Unicode.invalid
+    0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
+}
+
+escape = (self: MutPtr<JsonReader>) usize {
+    c = self.next();
+    c == 'u' ? self.unicode()
+    c == '"' || c == '\\' || c == '/' ? c.as_usize()
+    c == 'b' ? 8
+    c == 'f' ? 12
+    c == 'n' ? 10
+    c == 'r' ? 13
+    c == 't' ? 9
+    Unicode.invalid
+}
+
+JsonReader.impl(JsonReaderTrait, {
+    next = (self: MutPtr<JsonReader>) u8 {
+        value = self.peek();
+        self.pos.index == self.end ? value
+        self.pos.replace(JsonPosition(index: self.pos.index + 1));
+        value
+    },
+
+    skip_space = (self: MutPtr<JsonReader>) void {
+        while(space(self.peek()), { self.next(); });
+    },
+
+    take = (self: MutPtr<JsonReader>, c: u8) bool {
+        self.skip_space();
+        self.pos.index == self.end || self.peek() != c ? false
+        self.next();
+        true
+    },
+
+    escaped_codepoint = (self: MutPtr<JsonReader>) Res<usize> {
+        code = self.escape();
+        code == Unicode.invalid ? Res.None()
+        Res.Some(code)
+    },
+
+    done = (self: MutPtr<JsonReader>) bool {
+        self.skip_space();
+        self.pos.index == self.end
+    }
+})

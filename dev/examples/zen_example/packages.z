@@ -1,0 +1,5 @@
+{Packages, local} = @pkg.std.dependency
+
+packages* = () Packages {
+    [local("chart", "vendor/bar.z")]
+}

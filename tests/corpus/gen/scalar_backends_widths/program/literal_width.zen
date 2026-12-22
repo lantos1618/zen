@@ -1,3 +1,0 @@
-{ println } = std.io
-
-main = () i32 { println("{}", 2147483647 + 1); 0 }

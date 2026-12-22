@@ -1,0 +1,75 @@
+// Linux returns -errno in the result register, in the range [-4095, -1].
+Kernel = {
+    | first_error: usize = 0xfffffffffffff001
+    | interrupted: usize = 0xfffffffffffffffc
+    | eintr: i32 = 4
+    | at_fdcwd_magnitude: i32 = 100
+    | read_only: i32 = 0
+    | close_on_exec: i32 = 0x80000
+    | prot_read: i32 = 1
+    | prot_write: i32 = 2
+    | private: i32 = 2
+    | anonymous: i32 = 0x20
+}
+
+raw_read: (fd: i32, address: usize, length: usize) usize = ffi(c.symbol("linux_syscall.h", "zen_linux_read"))
+raw_write: (fd: i32, bytes: Slice<u8>, start: usize, length: usize) usize =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_write"))
+raw_openat: (directory: i32, path: Slice<u8>, flags: i32, mode: i32) i32 =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_openat"))
+raw_close: (fd: i32) i32 = ffi(c.symbol("linux_syscall.h", "zen_linux_close"))
+raw_mmap: (hint: usize, length: usize, protection: i32, flags: i32, fd: i32, offset: usize) usize =
+    ffi(c.symbol("linux_syscall.h", "zen_linux_mmap"))
+raw_munmap: (address: usize, length: usize) i32 = ffi(c.symbol("linux_syscall.h", "zen_linux_munmap"))
+
+result = (raw: usize) Res<usize> {
+    raw < Kernel.first_error ? Res.Some(raw)
+    Res.None()
+}
+
+read = (fd: i32, address: usize, length: usize) Res<usize> {
+    count ::= raw_read(fd, address, length);
+    while(count == Kernel.interrupted, { count = raw_read(fd, address, length); });
+    result(count)
+}
+
+write = (fd: i32, bytes: Slice<u8>, start: usize) Res<usize> {
+    bytes.len() < start ? Res.None()
+    write_checked(fd, bytes, start, bytes.len() - start)
+}
+
+write_range = (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize> {
+    (bytes.len() < start || bytes.len() - start < length) ? Res.None()
+    length == 0 ? Res.Some(0)
+    write_checked(fd, bytes, start, length)
+}
+
+write_checked = (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize> {
+    count ::= raw_write(fd, bytes, start, length);
+    while(count == Kernel.interrupted, { count = raw_write(fd, bytes, start, length); });
+    result(count)
+}
+
+open = (path: Slice<u8>) i32 {
+    path.len() < 2 || path[path.len() - 1] != 0 ? -1
+    i :: usize = 0;
+    while(i < path.len() - 1, {
+        path[i] == 0 ? -1
+        i = i + 1;
+    });
+    flags = Kernel.read_only | Kernel.close_on_exec;
+    directory = -Kernel.at_fdcwd_magnitude;
+    fd ::= raw_openat(directory, path, flags, 0);
+    while(fd == -Kernel.eintr, { fd = raw_openat(directory, path, flags, 0); });
+    fd
+}
+
+// Linux may have released the descriptor even if close reported EINTR.
+close = (fd: i32) bool { raw_close(fd) == 0 }
+
+mmap = (length: usize) Res<usize> {
+    result(raw_mmap(0, length, Kernel.prot_read | Kernel.prot_write,
+        Kernel.private | Kernel.anonymous, -1, 0))
+}
+
+munmap = (address: usize, length: usize) bool { raw_munmap(address, length) == 0 }

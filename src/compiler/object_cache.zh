@@ -1,0 +1,17 @@
+{Artifact} = @pkg.local.artifact
+{ObjectCache} = @pkg.local.native_host
+{CompilerOptions, DriverSource, ModuleInput, Snapshot} = @pkg.local.package_host
+
+cached_snapshot*: (cache: ObjectCache, path: usize, source: Ptr<DriverSource>) Snapshot
+object_stats*: (built: usize, reused: usize) void
+open_objects*: (base: usize, workspace: usize) ObjectCache
+close_objects*: (cache: ObjectCache) void
+
+ObjectDigest* = { a: usize, b: usize, c: usize, d: usize }
+ObjectSlot* = { path*: usize, owner: usize, key: ObjectDigest }
+
+load_object*: (self: ObjectSlot) Res<Artifact>
+save_object*: (self: ObjectSlot, output: Artifact) Artifact
+release_slot*: (self: ObjectSlot) void
+
+object_slot*: (cache: ObjectCache, options: Ptr<CompilerOptions>, input: Ptr<ModuleInput>) ObjectSlot

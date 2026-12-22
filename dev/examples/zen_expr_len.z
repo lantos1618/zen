@@ -1,0 +1,22 @@
+Span = {
+    begin: usize,
+    end: usize,
+}
+
+Expr =
+    | Name: Span
+    | Missing
+
+expr_len = (expr: Expr) usize {
+    expr ?
+        | .Name(span) => span.end - span.begin
+        | .Missing => 0
+}
+
+name_len* = (begin: usize, end: usize) usize {
+    expr_len(Expr.Name(Span(begin: begin, end: end)))
+}
+
+missing_len* = () usize {
+    expr_len(Expr.Missing())
+}

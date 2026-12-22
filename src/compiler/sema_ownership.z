@@ -1,0 +1,622 @@
+{TypeCode} = @pkg.local.primitives
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{Span} = @pkg.local.syntax
+{CheckedCall, CheckedExpr, CheckedExprNode, CheckedSelection, CheckedMemoryCall, CheckedReplace, checked_binding_key} = @pkg.local.sema_checked_body
+{ExprId, ResolvedFunction, Arguments, FieldRef, Assignment, BindingKey, local_key, parameter_key} = @pkg.local.operands
+{IrFlowId, IrFlowNode, IrLoop, IrMatch, IrArm, IrGuard} = @pkg.local.ir
+{RecordFields, SignatureTable} = @pkg.local.signature_table
+{Records, records} = @pkg.local.storage
+
+// In the change log, part 0 covers the whole binding and field slots start at 1.
+// Each branch extends its incoming history. A saved head stays valid across
+// buffer growth, so leaving a branch never copies or frees a second log.
+OwnershipChange = { prior: usize, binding: usize, name: Span, part: usize, live: u8 }
+OwnershipStatus = | Checking | Failed: CompileError
+Ownership = {
+    changes: Records<OwnershipChange>,
+    head: usize,
+    status: OwnershipStatus,
+
+    has_error = (self: Ptr<Ownership>) bool {
+        self.status ? | .Failed(_) => true | .Checking => false
+    },
+
+    fail = (self: Ownership, code: DiagnosticCode, span: Span) Ownership {
+        head = self.head;
+        Ownership(changes: self.changes, head: head, status: OwnershipStatus.Failed(error_at(code, span)))
+    },
+
+    set_live = (self: Ownership, binding: usize, name: Span, live: u8) Ownership {
+        self.set_part(binding, name, 0, live)
+    },
+
+    set_part = (self: Ownership, binding: usize, name: Span, part: usize, live: u8) Ownership {
+        self.has_error() ? self
+        change = OwnershipChange(prior: self.head, binding: binding, name: name, part: part, live: live);
+        changes ::= self.changes;
+        ok = changes.push_mut(change);
+        head = changes.len();
+        updated = Ownership(changes: changes, head: head, status: OwnershipStatus.Checking());
+        !ok ? updated.fail(DiagnosticCode.AllocationFailed(), name)
+        updated
+    },
+
+    live_at = (self: Ptr<Ownership>, head: usize, binding: usize, part: usize, intact: bool) bool {
+        index ::= head;
+        while(index != 0, {
+            change = self.changes.at(index - 1);
+            change.binding == binding && (intact || change.part == 0 || change.part == part) ? change.live != 0
+            index = change.prior;
+        });
+        false
+    },
+
+    is_live = (self: Ptr<Ownership>, binding: usize, part: usize) bool {
+        self.live_at(self.head, binding, part, false)
+    },
+
+    use_binding = (self: Ownership, binding: usize, span: Span, owns: bool, moves: bool) Ownership {
+        !owns ? self
+        !self.live_at(self.head, binding, 0, true) ? self.fail(DiagnosticCode.UseAfterMove(), span)
+        moves ? self.set_live(binding, span, 0)
+        self
+    },
+
+    require_no_live_owners = (self: Ownership) Ownership {
+        self.has_error() ? self
+        index ::= self.head;
+        first :: usize = 0;
+        while(index != 0, {
+            change = self.changes.at(index - 1);
+            first = (change.live != 0 && self.is_live(change.binding, 0)) ? | true => index | false => first;
+            index = change.prior;
+        });
+        (first == 0) ? self
+        name = self.changes.at(first - 1).name;
+        self.fail(DiagnosticCode.UnreleasedOwner(), name)
+    },
+
+    resume = (self: Ownership, head: usize) Ownership {
+        status = self.status;
+        Ownership(changes: self.changes, head: head, status: status)
+    },
+
+    join = (self: Ownership, entry: usize, other: usize, span: Span) Ownership {
+        self.has_error() ? self
+        (!self.matches_since(entry, other, self.head) || !self.matches_since(entry, self.head, other)) ?
+            self.fail(DiagnosticCode.InconsistentOwnership(), span)
+        self
+    },
+
+    matches_since = (self: Ptr<Ownership>, entry: usize, before: usize, after: usize) bool {
+        index ::= after;
+        while(index != entry, {
+            change = self.changes.at(index - 1);
+            !self.matches_change(before, after, change) ? false
+            index = change.prior;
+        });
+        true
+    },
+
+    matches_change = (self: Ptr<Ownership>, before: usize, after: usize, change: OwnershipChange) bool {
+        binding = change.binding;
+        whole = self.live_at(before, binding, 0, true);
+        whole != self.live_at(after, binding, 0, true) ? false
+        self.live_at(before, binding, change.part, false) != self.live_at(after, binding, change.part, false) ? false
+        change.part != 0 || whole || !self.live_at(before, binding, 0, false) ? true
+        // Reinitializing a partial owner can revive fields last moved before the branch.
+        index ::= before;
+        while(index != 0, {
+            prior = self.changes.at(index - 1);
+            prior.binding == binding && self.live_at(before, binding, prior.part, false) !=
+                self.live_at(after, binding, prior.part, false) ? false
+            index = prior.prior;
+        });
+        true
+    },
+
+    track_payload = (self: Ownership, name: Span, owns_storage: bool) Ownership {
+        !owns_storage || name.end == 0 ? self
+        self.set_live(local_key(name), name, 1)
+    },
+
+    check_scope = (self: Ownership, body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, first: IrFlowId) Ownership {
+        next ::= first;
+        state ::= self;
+        while(next.index != 0 && !state.has_error(), {
+            step = control.step(next);
+            state = state.check_statement(body, control, step.node);
+            next = step.next;
+        });
+        state
+    },
+
+    check_statement = (self: Ownership, body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, node: IrFlowNode) Ownership {
+        node ?
+            | .Let(binding) => self.check_assignment(body, binding, false)
+            | .Set(binding) => self.check_assignment(body, binding, true)
+            | .Return(value) => self.check_return(body, value)
+            | .Evaluate(value) => self.check_expr(body, value, true)
+            | .Match(matched) => self.check_match(body, control, matched)
+            | .Guard(guard) => self.check_guard(body, control, guard)
+            | .Loop(loop) => self.check_loop(body, control, loop)
+    },
+
+    check_return = (self: Ownership, body: Ptr<CheckedBody>, value: ExprId) Ownership {
+        self.check_expr(body, value, true).require_no_live_owners()
+    },
+
+    check_assignment = (self: Ownership, body: Ptr<CheckedBody>,
+                        binding: Assignment, overwrites: bool) Ownership {
+        checked = self.check_expr(body, binding.value, true);
+        checked.has_error() || !body.table.owns_storage(binding.type_id) ? checked
+        target = local_key(binding.name);
+        overwrites && checked.is_live(target, 0) ?
+            checked.fail(DiagnosticCode.OwnedAssignment(), body.span_of(binding.value))
+        checked.set_live(target, binding.name, 1)
+    },
+
+    check_guard = (self: Ownership, body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>,
+                   guard: IrGuard) Ownership {
+        checked = self.check_expr(body, guard.test.subject.value, true);
+        checked.has_error() ? checked
+        entry = checked.head;
+        binding = guard.test.binding;
+        branch = checked.track_payload(binding.name, body.table.owns_storage(binding.type_id));
+        guard.block.index != 0 ? branch.check_scope(body, control, guard.block).resume(entry)
+        branch.check_return(body, guard.result).resume(entry)
+    },
+
+    check_loop = (self: Ownership, body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, loop: IrLoop) Ownership {
+        span = body.span_of(loop.condition);
+        entry = self.head;
+        checked = self.check_expr(body, loop.condition, true);
+        checked.has_error() ? checked
+        !checked.matches_since(entry, entry, checked.head) ?
+            checked.fail(DiagnosticCode.InconsistentOwnership(), span)
+        checked.check_scope(body, control, loop.body).join(entry, entry, span).resume(entry)
+    },
+
+    check_arm = (self: Ownership, body: Ptr<CheckedBody>, arm: IrArm) Ownership {
+        binding = arm.binding;
+        branch = self.track_payload(binding.name, body.table.owns_storage(binding.type_id));
+        branch.check_return(body, arm.result)
+    },
+
+    check_match = (self: Ownership, body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, matched: IrMatch) Ownership {
+        state ::= self.check_expr(body, matched.subject.value, true);
+        entry = state.head;
+        index :: usize = 0;
+        while(index < matched.arms.count && !state.has_error(), {
+            arm = control.arm(matched.arms, index).exit;
+            state = state.resume(entry).check_arm(body, arm);
+            index = index + 1;
+        });
+        state
+    },
+
+    check_expr = (self: Ownership, body: Ptr<CheckedBody>, id: ExprId,
+                  moves: bool) Ownership {
+        // A tag without a payload has no expression to visit.
+        self.has_error() || id.index == 0 ? self
+        expr = body.expression_at(id);
+        self.check_operand(body, expr, moves)
+    },
+
+    check_operand = (self: Ownership, body: Ptr<CheckedBody>,
+                     expr: Ptr<CheckedExpr>, moves: bool) Ownership {
+        expr.node ?
+            | .Parameter(index) => self.use_binding(parameter_key(index), expr.span, body.table.owns_storage(expr.type_id), moves)
+            | .Local(local) => self.use_binding(local_key(local.name), expr.span, body.table.owns_storage(expr.type_id), moves)
+            | .Borrow(value) => self.check_expr(body, value, false)
+            | .Field(field) => self.check_field(body, field, expr.span, moves && (field.consumes != 0 || body.table.owns_storage(expr.type_id)))
+            | .Call(call) => self.check_call(body, call, expr, moves)
+            | .Memory(call) => self.check_memory_call(body, call, expr, moves)
+            | .Replace(op) => self.check_replace(body, expr, op, moves)
+            | .Record(fields) => self.check_application(body, fields, expr, moves, false)
+            | .Binary(binary) => self.check_pair(body, binary.left, binary.right)
+            | .LogicalAnd(logical) => self.check_logical(body, logical.left, logical.right)
+            | .LogicalOr(logical) => self.check_logical(body, logical.left, logical.right)
+            | .Negate(value) => self.check_expr(body, value, true)
+            | .Not(value) => self.check_expr(body, value, true)
+            | .Widen(value) => self.check_expr(body, value, true)
+            | .Shift(shift) => self.check_expr(body, shift.value, true)
+            | .SliceLength(value) => self.check_expr(body, value, false)
+            | .SliceIndex(index) => self.check_slice_index(body, index.slice, index.offset)
+            | .RecordAt(index) => self.check_slice_index(body, index.slice, index.offset)
+            | .RecordBytes(value) => self.check_record_view(body, value, expr.span, moves)
+            | .Try(attempt) => self.check_expr(body, attempt.operand, true).require_no_live_owners()
+            | .Select(matched) => self.check_selection(body, matched, expr.span)
+            | .Decimal(_) => self
+            | .Integer(_) => self
+            | .Tagged(value) => self.check_expr(body, value.payload, true)
+            | .StaticBytes(_) => self
+            | .ByteArray(_) => self
+            | .EmitArtifact(_) => self
+            | .Comptime(request) => self.check_expr(body, request.operand, moves)
+            | .Consume(value) => self.check_move_operand(body, expr, value, moves)
+            | .Unit => self
+    },
+
+    check_move_operand = (self: Ownership, body: Ptr<CheckedBody>,
+                          expr: Ptr<CheckedExpr>, value: ExprId, moves: bool) Ownership {
+        !moves ? self.fail(DiagnosticCode.ExpectedMove(), expr.span)
+        self.check_expr(body, value, true)
+    },
+
+    check_record_view = (self: Ownership, body: Ptr<CheckedBody>, value: ExprId,
+                         span: Span, moves: bool) Ownership {
+        moves ? self.fail(DiagnosticCode.EscapingSliceBorrow(), span)
+        self.check_expr(body, value, false)
+    },
+
+    check_replace = (self: Ownership, body: Ptr<CheckedBody>, expr: Ptr<CheckedExpr>,
+                     op: CheckedReplace, moves: bool) Ownership {
+        !moves && body.table.owns_storage(expr.type_id) ?
+            self.fail(DiagnosticCode.UnreleasedOwner(), expr.span)
+        value = self.check_expr(body, op.value, true);
+        value.check_expr(body, op.receiver, false)
+    },
+
+    check_call = (self: Ownership, body: Ptr<CheckedBody>, call: CheckedCall,
+                  expr: Ptr<CheckedExpr>, moves: bool) Ownership {
+        arguments = call.arguments;
+        borrows_bytes = body.table.borrows_bytes(expr.type_id);
+        // A foreign function has no contract preventing it from retaining a view.
+        scoped = !borrows_bytes && !call.callee.foreign();
+        // Check inner views first so a forwarding call cannot hide their source.
+        evaluated = self.check_application(body, arguments, expr, moves, scoped);
+        evaluated.has_error() ? evaluated
+        borrows_bytes && moves && !stable_slice_inputs(body, arguments) ?
+            evaluated.fail(DiagnosticCode.EscapingSliceBorrow(), expr.span)
+        evaluated.check_argument_loans(body, arguments, scoped)
+    },
+
+    check_memory_call = (self: Ownership, body: Ptr<CheckedBody>,
+                         call: CheckedMemoryCall, expr: Ptr<CheckedExpr>, moves: bool) Ownership {
+        call.op ?
+            | .View => self.check_heap_view(body, call.arguments, expr.span)
+            | .Copy => self.check_byte_copy(body, call.arguments)
+            | .StoreByte => self.check_application(body, call.arguments, expr, moves, false)
+    },
+
+    check_heap_view = (self: Ownership, body: Ptr<CheckedBody>,
+                       arguments: Arguments, span: Span) Ownership {
+        address = body.argument(arguments, 0).value;
+        !heap_view_uses_parameter(body, address) ?
+            self.fail(DiagnosticCode.EscapingSliceBorrow(), span)
+        inspected = self.check_expr(body, address, false);
+        inspected.check_expr(body, body.argument(arguments, 1).value, true)
+    },
+
+    check_slice_index = (self: Ownership, body: Ptr<CheckedBody>, slice: ExprId,
+                         offset: ExprId) Ownership {
+        is_heap_view(body, slice) && !is_scalar_value(body, offset) ?
+            self.fail(DiagnosticCode.EscapingSliceBorrow(), body.span_of(slice))
+        viewed = self.check_expr(body, slice, false);
+        viewed.check_expr(body, offset, true)
+    },
+
+    check_byte_copy = (self: Ownership, body: Ptr<CheckedBody>,
+                       arguments: Arguments) Ownership {
+        slice = body.argument(arguments, 2).value;
+        is_heap_view(body, slice) && !(is_scalar_value(body, body.argument(arguments, 3).value) &&
+            is_scalar_value(body, body.argument(arguments, 4).value)) ?
+            self.fail(DiagnosticCode.EscapingSliceBorrow(), body.span_of(slice))
+        state ::= self;
+        index :: usize = 0;
+        while(index < arguments.count && !state.has_error(), {
+            moves = index != 2;
+            state = state.check_expr(body, body.argument(arguments, index).value, moves);
+            index = index + 1;
+        });
+        state
+    },
+
+    check_field = (self: Ownership, body: Ptr<CheckedBody>, field: FieldRef,
+                   span: Span, moving_owner: bool) Ownership {
+        !moving_owner ? self.check_expr(body, field.receiver, false)
+        record = body.expression_at(field.receiver);
+        type_id = record.type_id;
+        body.table.is_record_borrow(type_id) ? self.fail(DiagnosticCode.PartialOwnerMove(), span)
+        body.table.record_for(type_id) ? .Some(signature) =>
+            self.consume_field(body, field, signature.record, checked_binding_key(record.node), span)
+        self.fail(DiagnosticCode.PartialOwnerMove(), span)
+    },
+
+    consume_field = (self: Ownership, body: Ptr<CheckedBody>, field: FieldRef,
+                     fields: RecordFields, binding: usize, span: Span) Ownership {
+        named = binding != BindingKey.missing;
+        part = field.slot + 1;
+        named && !self.is_live(binding, part) ? self.fail(DiagnosticCode.UseAfterMove(), span)
+        siblings = self.has_owned_sibling(body.table, fields, binding, field.slot);
+        removed = siblings ? | true => part | false => 0;
+        named ? self.set_part(binding, span, removed, 0)
+        siblings ? self.fail(DiagnosticCode.PartialOwnerMove(), span)
+        self.check_expr(body, field.receiver, true)
+    },
+
+    has_owned_sibling = (self: Ptr<Ownership>, signatures: Ptr<SignatureTable>, fields: RecordFields,
+                         binding: usize, moved: usize) bool {
+        slot :: usize = 0;
+        while(slot < fields.count, {
+            field = signatures.field(fields, slot);
+            slot != moved && (field.resource != 0 || signatures.owns_storage(field.type_id)) &&
+                (binding == BindingKey.missing || self.is_live(binding, slot + 1)) ? true
+            slot = slot + 1;
+        });
+        false
+    },
+
+    check_pair = (self: Ownership, body: Ptr<CheckedBody>, left: ExprId,
+                  right: ExprId) Ownership {
+        checked = self.check_expr(body, left, true);
+        checked.check_expr(body, right, true)
+    },
+
+    check_logical = (self: Ownership, body: Ptr<CheckedBody>, left: ExprId,
+                     right: ExprId) Ownership {
+        checked = self.check_expr(body, left, true);
+        checked.check_conditional_value(body, right)
+    },
+
+    check_selection = (self: Ownership, body: Ptr<CheckedBody>,
+                       matched: CheckedSelection, span: Span) Ownership {
+        subject = self.check_expr(body, matched.test.subject, true);
+        subject.has_error() ? subject
+        (matched.test.binding.type_id.index == 0) ? subject.check_boolean_selection(body, matched, span)
+        when_true = subject.check_conditional_value(body, matched.when_true);
+        when_true.check_conditional_value(body, matched.when_false)
+    },
+
+    check_boolean_selection = (self: Ownership, body: Ptr<CheckedBody>,
+                               matched: CheckedSelection, span: Span) Ownership {
+        entry = self.head;
+        when_true = self.check_expr(body, matched.when_true, true);
+        when_true.has_error() ? when_true
+        first = when_true.head;
+        when_true.resume(entry).check_expr(body, matched.when_false, true).join(entry, first, span)
+    },
+
+    check_conditional_value = (self: Ownership, body: Ptr<CheckedBody>,
+                               value: ExprId) Ownership {
+        self.has_error() ? self
+        span = body.span_of(value);
+        entry = self.head;
+        self.check_expr(body, value, true).join(entry, entry, span).resume(entry)
+    },
+
+    check_application = (self: Ownership, body: Ptr<CheckedBody>,
+                         arguments: Arguments, expr: Ptr<CheckedExpr>, moves: bool, scoped_bytes: bool) Ownership {
+        !moves && body.table.owns_storage(expr.type_id) ?
+            self.fail(DiagnosticCode.UnreleasedOwner(), expr.span)
+        state ::= self;
+        propagates = expr.propagates != 0;
+        staged_owner ::= false;
+        index :: usize = 0;
+        while(index < arguments.count && !state.has_error(), {
+            id = body.argument(arguments, index).value;
+            operand = body.expression_at(id);
+            staged_owner && operand.propagates != 0 ?
+                state.fail(DiagnosticCode.TryAfterOwnedArgument(), operand.span)
+            move = !(scoped_bytes && is_scoped_byte_value(body, operand));
+            state = state.check_operand(body, operand, move);
+            staged_owner = staged_owner || (propagates && move && body.table.owns_storage(operand.type_id));
+            index = index + 1;
+        });
+        state
+    },
+
+    // Later arguments can invalidate a borrow. Recheck loans after evaluating the call.
+    check_argument_loans = (self: Ownership, body: Ptr<CheckedBody>,
+                            arguments: Arguments, scoped_bytes: bool) Ownership {
+        state ::= self;
+        index :: usize = 0;
+        while(index < arguments.count && !state.has_error(), {
+            id = body.argument(arguments, index).value;
+            state = state.check_call_loan(body, arguments, index, body.expression_at(id), scoped_bytes);
+            index = index + 1;
+        });
+        state
+    },
+
+    check_call_loan = (self: Ownership, body: Ptr<CheckedBody>,
+                       arguments: Arguments, index: usize, expr: CheckedExpr, scoped_bytes: bool) Ownership {
+        live = self.check_loan_node(body, expr.node);
+        live.has_error() ? live
+        bytes = scoped_bytes && is_scoped_byte_value(body, expr);
+        !(bytes || body.table.is_mutable_record(expr.type_id)) ? live
+        loan = Loan(index: index, root: loan_binding(body, expr), span: expr.span, bytes: bytes);
+        loan.check_peers(body, arguments, live)
+    },
+
+    check_loan_node = (self: Ownership, body: Ptr<CheckedBody>,
+                       node: CheckedExprNode) Ownership {
+        node ?
+            | .Borrow(value) => self.check_expr(body, value, false)
+            | _ => self
+    },
+
+    finish = (self: Ownership) Res<CompileError> {
+        status = self.status;
+        self.changes.release();
+        status ?
+            | .Failed(error) => Res.Some(error)
+            | .Checking => Res.None()
+    },
+}
+
+check_ownership = (body: Ptr<CheckedBody>, control: Ptr<VerifiedControl>, signature: CheckedSignature) Res<CompileError> {
+    state ::= Ownership(changes: records<OwnershipChange>(body.table.mem()), head: 0, status: OwnershipStatus.Checking());
+    index :: usize = 0;
+    while(index < signature.parameters.count && !state.has_error(), {
+        parameter = body.table.parameter(signature.parameters, index);
+        state = body.table.owns_storage(parameter.type_id) ?
+            | true => state.set_live(parameter_key(index), parameter.name, 1)
+            | false => state;
+        index = index + 1;
+    });
+    state.check_scope(body, control, control.first()).finish()
+}
+
+stable_slice_inputs = (body: Ptr<CheckedBody>, arguments: Arguments) bool {
+    index :: usize = 0;
+    while(index < arguments.count, {
+        !stable_slice_input(body, body.argument(arguments, index).value) ? false
+        index = index + 1;
+    });
+    true
+}
+
+stable_slice_input = (body: Ptr<CheckedBody>, id: ExprId) bool {
+    // Payload bindings have no initializer to trace.
+    (id.index == 0) ? false
+    expr = body.expression_at(id);
+    type_id = expr.type_id;
+    !(body.table.is_record_borrow(type_id) || body.table.borrows_bytes(type_id)) ? true
+    body.table.is_mutable_record(type_id) ? false
+    stable_slice_root(body, expr)
+}
+
+stable_slice_root = (body: Ptr<CheckedBody>, expr: CheckedExpr) bool {
+    expr.node ?
+        | .Parameter(_) => true
+        | .StaticBytes(_) => true
+        | .ByteArray(_) => true
+        // check_heap_view requires a read-only parameter root.
+        | .Memory(call) => heap_view_uses_parameter(body, body.argument(call.arguments, 0).value)
+        | .Local(local) => local.writable == 0 && stable_slice_input(body, local.initializer)
+        | .Borrow(value) => stable_borrow_input(body, value)
+        | .Field(field) => stable_slice_field(body, field)
+        | .Record(fields) => stable_slice_inputs(body, fields)
+        | .Call(call) => !body.table.owns_storage(expr.type_id) &&
+            stable_slice_inputs(body, call.arguments)
+        | _ => false
+}
+
+stable_slice_field = (body: Ptr<CheckedBody>, field: FieldRef) bool {
+    !body.table.is_mutable_record(field.receiver_type) ? stable_slice_input(body, field.receiver)
+    // Copying an immutable byte-view field does not borrow the mutable record itself.
+    field.writable != 0 ? false
+    body.expression_at(field.receiver).node ? | .Parameter(_) => true | _ => false
+}
+
+stable_borrow_input = (body: Ptr<CheckedBody>, id: ExprId) bool {
+    expr = body.expression_at(id);
+    !body.table.owns_storage(expr.type_id) && body.table.borrows_bytes(expr.type_id) && stable_slice_root(body, expr)
+}
+
+heap_view_uses_parameter = (body: Ptr<CheckedBody>, id: ExprId) bool {
+    expr = body.expression_at(id);
+    expr.node ?
+        | .Field(field) => heap_view_uses_parameter(body, field.receiver)
+        | .Parameter(_) => body.table.is_shared_record(expr.type_id)
+        | _ => false
+}
+
+is_heap_view = (body: Ptr<CheckedBody>, slice: ExprId) bool {
+    node = body.expression_at(slice).node;
+    node ? | .Call(_) => true | .Memory(_) => true | .RecordBytes(_) => true | _ => false
+}
+
+is_scalar_value = (body: Ptr<CheckedBody>, id: ExprId) bool {
+    node = body.expression_at(id).node;
+    node ? | .Integer(_) => true | .Parameter(_) => true | .Local(_) => true | _ => false
+}
+
+Loan = {
+    index: usize,
+    root: usize,
+    span: Span,
+    bytes: bool,
+
+    conflicts = (self: Loan, body: Ptr<CheckedBody>, peer: ExprId) bool {
+        expr = body.expression_at(peer);
+        type_id = expr.type_id;
+        !(body.table.is_mutable_record(type_id) || body.table.owns_storage(type_id)) ? false
+        other = loan_binding(body, expr);
+        self.root == BindingKey.missing || other == BindingKey.missing || self.root == other
+    },
+
+    preserved_by = (self: Loan, body: Ptr<CheckedBody>,
+                                    id: ExprId) bool {
+        node = body.expression_at(id).node;
+        node ?
+            | .Parameter(_) => true
+            | .Local(_) => true
+            | .Decimal(_) => true
+            | .Integer(_) => true
+            | .StaticBytes(_) => true
+            | .ByteArray(_) => true
+            | .Field(field) => self.preserved_by(body, field.receiver)
+            | .RecordBytes(value) => self.preserved_by(body, value)
+            | .Borrow(value) => self.preserved_by(body, value)
+            | .Widen(value) => self.preserved_by(body, value)
+            | .Negate(value) => self.preserved_by(body, value)
+            | .Not(value) => self.preserved_by(body, value)
+            | .Binary(pair) => self.preserved_by(body, pair.left) && self.preserved_by(body, pair.right)
+            | .Call(call) => self.preserved_by_arguments(body, call.arguments)
+            | .Record(fields) => self.preserved_by_arguments(body, fields)
+            | _ => false
+    },
+
+    preserved_by_arguments = (self: Loan, body: Ptr<CheckedBody>,
+                                       arguments: Arguments) bool {
+        index :: usize = 0;
+        while(index < arguments.count, {
+            operand = body.argument(arguments, index).value;
+            (self.conflicts(body, operand) ||
+                !self.preserved_by(body, operand)) ? false
+            index = index + 1;
+        });
+        true
+    },
+
+    check_peers = (self: Loan, body: Ptr<CheckedBody>,
+                       arguments: Arguments, state: Ownership) Ownership {
+        peer :: usize = 0;
+        while(peer < arguments.count, {
+            other = body.argument(arguments, peer).value;
+            peer != self.index && self.overlaps(body, other) ?
+                state.fail(DiagnosticCode.OverlappingRecordBorrow(), self.span)
+            self.bytes && self.index < peer && !self.preserved_by(body, other) ?
+                state.fail(DiagnosticCode.EscapingSliceBorrow(), self.span)
+            peer = peer + 1;
+        });
+        state
+    },
+
+    overlaps = (self: Loan, body: Ptr<CheckedBody>, id: ExprId) bool {
+        self.bytes ? self.conflicts(body, id)
+        expr = body.expression_at(id);
+        self.root == BindingKey.missing || loan_binding(body, expr) != self.root ? false
+        // The byte-view loan reports its own overlap at the view's source.
+        body.table.is_record_borrow(expr.type_id)
+    },
+}
+
+is_scoped_byte_value = (body: Ptr<CheckedBody>, expr: CheckedExpr) bool {
+    expr.type_id.index != TypeCode.slice ? false
+    expr.node ?
+        | .RecordBytes(_) => true
+        | .Call(call) => !stable_slice_inputs(body, call.arguments)
+        | _ => false
+}
+
+loan_binding = (body: Ptr<CheckedBody>, expr: CheckedExpr) usize {
+    expr.node ?
+        | .Borrow(value) => loan_binding_at(body, value)
+        | .Field(field) => loan_binding_at(body, field.receiver)
+        | .RecordBytes(value) => loan_binding_at(body, value)
+        | .Call(call) => call_loan_binding(body, call.arguments)
+        | _ => checked_binding_key(expr.node)
+}
+
+call_loan_binding = (body: Ptr<CheckedBody>, arguments: Arguments) usize {
+    (arguments.count == 1) ? loan_binding_at(body, body.argument(arguments, 0).value)
+    BindingKey.missing
+}
+
+loan_binding_at = (body: Ptr<CheckedBody>, id: ExprId) usize {
+    loan_binding(body, body.expression_at(id))
+}

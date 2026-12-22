@@ -1,0 +1,317 @@
+{no_cache} = @pkg.local.package_cache
+{cli_package} = @pkg.local.package_command
+{cli_import} = @pkg.local.import_driver
+{run_batch} = @pkg.local.batch_driver
+{BatchImage, cli_prepare_writes, cli_phase} = @pkg.local.batch_host
+{compile_one} = @pkg.local.file_driver
+{host_options, output_file, diagnostic_line} = @pkg.local.package_io
+{prepare_output, publish_output, discard_output} = @pkg.local.output_file
+{stage_mac} = @pkg.local.mac_link_driver
+{HostIndex, HostJobs} = @pkg.local.native_host
+{load_word, raw_string} = @pkg.local.zen_host_memory
+{interface_name, write_output} = @pkg.local.zen_host_file
+{compiler_build, build_flag, BuildOptions} = @pkg.local.build
+{Span, Ascii, ascii_digit} = @pkg.local.syntax
+{CompileOutput} = @pkg.local.outputs
+{DiagnosticCode} = @pkg.local.diagnostic
+{default_output, mac_object_output, resolve_target} = @pkg.local.compiler
+{output_mode, backend_inventory} = @pkg.local.registry
+
+Cli = {
+    | main = "main"
+    | inventory = "inventory"
+    | word: usize = 8
+    | first_object: usize = 4
+    | stdout: usize = 1
+    | stderr: usize = 2
+    | build = "build"
+    | test = "test"
+    | import_c = "import-c"
+    | link_mac = "--link-mac"
+    | short_help = "-h"
+    | help = "--help"
+    | list = "--list-backends"
+    | heading = "\nOutput selector and --emit target (default c)\n"
+    | usage = """usage: zen-compiler [-O0|-O1|-O2] [--target-os=macos|linux|web|windows] [--emit=target|zh] [input.z] [-o output] [--header own.zh]
+                    [--interfaces directory]
+       -g includes source lines in mac-object and --build-mac programs.
+       -O0 skips folding and register allocation, -O1 is the default, -O2 adds ARM64 optimizations.
+       All levels check overflow. Batch and --build-mac commands also accept these flags.
+       zen-compiler build|test [directory|build.z|Package.z] [--target os_arch] [--pkg=name]
+                    [-o directory] [-- CFLAGS [-- LDFLAGS [-- CXXFLAGS]]]
+       zen-compiler import-c <header> <symbol>... -o <module.z> [--pkg=name] [-- CFLAGS...]
+       zen-compiler --list-backends
+       zen-compiler --link-mac -o executable module.o ...
+       zen-compiler --build-mac [--jobs=N] [--registry imports.z outputs.zh registry.z]
+                    --interfaces directory -o new-program [--wait-for-objects] [--objects host.o ...]
+                    -- input.z new.zh|- ...
+       add --memory after --jobs to keep interfaces and registry private, with -- input.z ...
+       omit input.z to read stdin
+       zen-compiler --batch [--emit=...] [--interfaces directory] -- input.z new-output ...
+       zen-compiler --batch-with-headers [--jobs=N] [--registry imports.z outputs.zh registry.z]
+                    [--emit=...] --interfaces directory -- input.z new-output new.zh|- ...
+"""
+    | empty = ""
+    | output = "-o"
+    | extract_header = "--emit=zh"
+    | header = "--header"
+    | interfaces = "--interfaces"
+    | dash: u8 = 0x2d
+    | max_workers: usize = 64
+    | registry_paths: usize = 3
+    | build_mac = "--build-mac"
+    | headers = "--batch-with-headers"
+    | batch = "--batch"
+    | jobs = "--jobs="
+    | emit = "--emit="
+    | objects = "--objects"
+    | wait = "--wait-for-objects"
+    | registry = "--registry"
+    | memory = "--memory"
+    | separator = "--"
+    | bad_header = "zen-compiler: expected a .zh interface path\n"
+}
+
+matches_option = (token: Slice<u8>, flag: Slice<u8>) bool {
+    Span(begin: 0, end: token.len()).matches(token, flag)
+}
+
+usage_error = (reason: Slice<u8>, status: i32) i32 {
+    write_output(Cli.stderr, reason);
+    write_output(Cli.stderr, Cli.usage);
+    status
+}
+
+inventory = (help: bool) i32 {
+    help && (!write_output(Cli.stdout, Cli.usage) || !write_output(Cli.stdout, Cli.heading)) ? 1
+    ok = write_output(Cli.stdout, backend_inventory());
+    cli_phase(Cli.inventory);
+    !ok ? 1
+    0
+}
+
+main = (argc: usize, argv: usize) i32 {
+    !cli_prepare_writes() ? 1
+    cli_phase(Cli.main);
+    argc < 2 ? compile_command(argc, argv, Cli.empty)
+    command = raw_string(load_word(argv, 1));
+    matches_option(command, Cli.build) ? cli_package(argc, argv, false)
+    matches_option(command, Cli.test) ? cli_package(argc, argv, true)
+    matches_option(command, Cli.import_c) ? cli_import(argc, argv)
+    matches_option(command, Cli.link_mac) ? link_command(CommandLine(count: argc, values: argv))
+    argc == 2 && (matches_option(command, Cli.help) || matches_option(command, Cli.short_help)) ? inventory(true)
+    argc == 2 && matches_option(command, Cli.list) ? inventory(false)
+    compile_command(argc, argv, command)
+}
+
+link_command = (args: CommandLine) i32 {
+    (args.count < 5 || !matches_option(args.at(2), Cli.output) || args.at(3).len() == 0) ?
+        usage_error(Cli.empty, 2)
+    output ::= output_file(args.path(3));
+    ok = prepare_output(output, false) &&
+        stage_mac(output, args.words(Cli.first_object), args.count - Cli.first_object, false, 0, 0) &&
+        publish_output(output);
+    discard_output(output, false);
+    ok ? 0
+    1
+}
+
+// argv belongs to the process. Zero is the sentinel for an absent option.
+CompilerArgs = {
+    next: usize, input: usize, destination: usize, header: usize, directory: usize,
+    output: CompileOutput, extract_header: bool, build: BuildOptions,
+}
+
+option_index = (selected: bool, index: usize, previous: usize) usize {
+    selected ? index
+    previous
+}
+
+parse_build_flag = (args: CompilerArgs, token: Slice<u8>) Res<CompilerArgs> {
+    build_flag(args.build, token) ? .Some(options) => Res.Some(CompilerArgs(next: args.next + 1,
+        input: args.input, destination: args.destination, header: args.header, directory: args.directory,
+        output: args.output, extract_header: args.extract_header, build: options))
+    Res.None()
+}
+
+parse_argument = (args: CompilerArgs, token: Slice<u8>, value: Slice<u8>, argc: usize) Res<CompilerArgs> {
+    name = Span(begin: 0, end: token.len());
+    input = token.len() == 0 || token[0] != Cli.dash;
+    mode = output_mode(token, name);
+    extract = name.matches(token, Cli.extract_header);
+    dest = name.matches(token, Cli.output);
+    header = name.matches(token, Cli.header);
+    directory = name.matches(token, Cli.interfaces);
+    path = args.next + 1;
+    takes_path = dest || header || directory;
+    !(input || mode.known || extract || takes_path) ? parse_build_flag(args, token)
+    takes_path && !(path < argc) ? Res.None()
+    input && args.input != 0 ? Res.None()
+    dest && (args.destination != 0 || value.len() == 0) ? Res.None()
+    header && args.header != 0 ? Res.None()
+    directory && args.directory != 0 ? Res.None()
+    output = mode.known ? | true => mode.output | false => args.output;
+    Res.Some(CompilerArgs(next: path + takes_path.as_usize(),
+        input: option_index(input, args.next, args.input),
+        destination: option_index(dest, path, args.destination),
+        header: option_index(header, path, args.header), build: args.build,
+        directory: option_index(directory, path, args.directory), output: output,
+        extract_header: extract || (!mode.known && args.extract_header)))
+}
+
+option_space = (byte: u8) bool { byte == ' ' || !(byte < 9 || 13 < byte) }
+
+starts_option = (token: Slice<u8>, prefix: Slice<u8>) bool {
+    !(token.len() < prefix.len()) && Span(begin: 0, end: prefix.len()).matches(token, prefix)
+}
+
+CommandLine = {
+    count: usize, values: usize,
+
+    at = (self: CommandLine, index: usize) Slice<u8> {
+        index < self.count ? raw_string(load_word(self.values, index))
+        Cli.empty
+    },
+
+    path = (self: CommandLine, index: usize) usize {
+        index == 0 ? 0
+        load_word(self.values, index)
+    },
+
+    words = (self: CommandLine, index: usize) usize {
+        index == 0 ? 0
+        self.values + index * Cli.word
+    },
+
+    separator = (self: CommandLine) usize {
+        index :: usize = 2;
+        while(index < self.count && !matches_option(self.at(index), Cli.separator), { index = index + 1; });
+        index
+    },
+}
+
+BatchFlags = {
+    workers: usize, registry: usize, objects: usize, memory: bool, wait: bool,
+
+    consume = (self: MutPtr<BatchFlags>, args: CommandLine, index: usize, end: usize, paired: bool, native: bool) Res<usize> {
+        !paired ? Res.Some(0)
+        token = args.at(index);
+        starts_option(token, Cli.jobs) ? self.jobs(token)
+        matches_option(token, Cli.registry) ? self.paths(index, end)
+        !native ? Res.Some(0)
+        matches_option(token, Cli.memory) ? self.in_memory()
+        wait = matches_option(token, Cli.wait);
+        (wait || matches_option(token, Cli.objects)) ? self.inputs(args, index, end, wait)
+        starts_option(token, Cli.emit) ? Res.None()
+        Res.Some(0)
+    },
+
+    jobs = (self: MutPtr<BatchFlags>, token: Slice<u8>) Res<usize> {
+        (self.workers != 0 || token.len() == Cli.jobs.len()) ? Res.None()
+        cursor ::= Cli.jobs.len();
+        while(cursor < token.len() && option_space(token[cursor]), { cursor = cursor + 1; });
+        cursor = cursor + (cursor < token.len() && token[cursor] == '+').as_usize();
+        count :: usize = 0;
+        while(cursor < token.len(), {
+            digit = token[cursor];
+            !ascii_digit(digit) ? Res.None()
+            count = count * 10 + digit.as_usize() - Ascii.zero.as_usize();
+            Cli.max_workers < count ? Res.None()
+            cursor = cursor + 1;
+        });
+        count == 0 ? Res.None()
+        self.replace(BatchFlags(workers: count, registry: self.registry, objects: self.objects, memory: self.memory, wait: self.wait));
+        Res.Some(1)
+    },
+
+    paths = (self: MutPtr<BatchFlags>, index: usize, end: usize) Res<usize> {
+        (self.registry != 0 || !(index + Cli.registry_paths < end)) ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: index + 1, objects: self.objects, memory: self.memory, wait: self.wait));
+        Res.Some(1 + Cli.registry_paths)
+    },
+
+    in_memory = (self: MutPtr<BatchFlags>) Res<usize> {
+        self.memory ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: self.registry, objects: self.objects, memory: true, wait: self.wait));
+        Res.Some(1)
+    },
+
+    inputs = (self: MutPtr<BatchFlags>, args: CommandLine, index: usize, end: usize, wait: bool) Res<usize> {
+        flag = index + wait.as_usize();
+        (!(flag + 1 < end) || !matches_option(args.at(flag), Cli.objects)) ? Res.None()
+        self.replace(BatchFlags(workers: self.workers, registry: self.registry, objects: flag + 1, memory: self.memory, wait: wait));
+        Res.Some(end - index)
+    },
+}
+
+is_object = (mode: CompileOutput) bool { mode ? | .MacObject => true | _ => false }
+
+// A driver option consumes a whole group. Paths which look like flags
+// remain values of the option that introduced them.
+advance = (options: CompilerArgs, args: CommandLine, end: usize, skipped: usize) Res<CompilerArgs> {
+    index = options.next;
+    skipped == 0 ? parse_argument(options, args.at(index), args.at(index + 1), end)
+    Res.Some(CompilerArgs(next: index + skipped, input: options.input, destination: options.destination,
+        header: options.header, directory: options.directory, output: options.output,
+        extract_header: options.extract_header, build: options.build))
+}
+
+next_options = (flags: MutPtr<BatchFlags>, args: CommandLine, options: CompilerArgs,
+                end: usize, paired: bool, native: bool) Res<CompilerArgs> {
+    flags.consume(args, options.next, end, paired, native) ? .Some(count) => advance(options, args, end, count)
+    Res.None()
+}
+
+valid_header = (path: Slice<u8>) bool {
+    name = interface_name(path);
+    name.begin < name.end
+}
+
+compile_command = (argc: usize, argv: usize, command: Slice<u8>) i32 {
+    args = CommandLine(count: argc, values: argv);
+    native = matches_option(command, Cli.build_mac);
+    paired = native || matches_option(command, Cli.headers);
+    batch = paired || matches_option(command, Cli.batch);
+    end = batch ? | true => args.separator() | false => argc;
+    first :: usize = batch ? | true => 2 | false => 1;
+    options ::= CompilerArgs(next: first, input: 0, destination: 0, header: 0, directory: 0,
+        output: default_output(), extract_header: false, build: compiler_build());
+    flags ::= BatchFlags(workers: 0, registry: 0, objects: 0, memory: false, wait: false);
+    while(options.next < end, {
+        index = options.next;
+        next = next_options(flags, args, options, end, paired, native);
+        options = next ? | .Some(parsed) => parsed | .None => options;
+        options.next == index ? usage_error(Cli.empty, 1)
+        options.header == index + 1 && !valid_header(args.at(index + 1)) ? usage_error(Cli.bad_header, 1)
+    });
+    native && options.destination == 0 ? usage_error(Cli.empty, 1)
+    mode = native ? | true => mac_object_output() | false => options.output;
+    options.build.debug && (!is_object(mode) || options.extract_header) ? usage_error(Cli.empty, 1)
+    resolve_target(mode, options.build) ? .Some(build) =>
+        execute(args, end, batch, paired, native, flags,
+            CompilerArgs(next: end, input: options.input, destination: options.destination, header: options.header,
+                directory: options.directory, output: mode, extract_header: options.extract_header, build: build))
+    diagnostic_line(DiagnosticCode.IncompatibleTarget());
+    usage_error(Cli.empty, 1)
+}
+
+execute = (args: CommandLine, end: usize, batch: bool, paired: bool, native: bool,
+           flags: BatchFlags, options: CompilerArgs) i32 {
+    width :: usize = flags.memory ? | true => 1 | false => 2 + (paired && !native).as_usize();
+    batch && (!(end + 1 < args.count) || (args.count - end - 1) % width != 0 ||
+        options.input != 0 || options.header != 0 || (!native && options.destination != 0) ||
+        (paired && (options.extract_header || options.directory == 0))) ? usage_error(Cli.empty, 1)
+    count :: usize = batch ? | true => (args.count - end - 1) / width | false => 0;
+    objects :: usize = flags.objects == 0 ? | true => 0 | false => end - flags.objects;
+    workers :: usize = flags.workers == 0 ? | true => 1 | false => flags.workers;
+    destination = args.path(options.destination);
+    file :: usize = native ? | true => 0 | false => destination;
+    output :: usize = native ? | true => destination | false => 0;
+    plan = host_options(options.output, options.build, options.extract_header, "",
+        args.path(options.input), args.path(options.header), args.path(options.directory), file);
+    !batch ? compile_one(plan)
+    image ::= BatchImage(output: output_file(output), objects: args.words(flags.objects),
+        pending: HostJobs(tasks: "", first: HostIndex(value: 0), count: 0, status: 0),
+        count: objects, wait: flags.wait, memory: flags.memory, cache: no_cache());
+    run_batch(plan, args.words(end + 1), count, workers, args.words(flags.registry), image, paired)
+}

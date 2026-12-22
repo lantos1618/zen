@@ -1,0 +1,6 @@
+Expr = | Name: u16 | Missing
+
+name_len = (expr: Expr) u16 {
+    expr ?
+        | .Name(n) => n
+}

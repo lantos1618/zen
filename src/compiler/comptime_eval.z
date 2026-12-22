@@ -1,0 +1,407 @@
+{TypeId, TypeCode, negative_bits, negative_magnitude} = @pkg.local.primitives
+{evaluate_integer, shift_word} = @pkg.local.ir_optimize
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{Span, read_string_byte} = @pkg.local.syntax
+{Records, records} = @pkg.local.storage
+{CheckedSignature, definition_source, source_text} = @pkg.local.signature_table
+{check_template_bound} = @pkg.local.signature_records
+{ModuleAst} = @pkg.local.ast_module
+{check_body} = @pkg.local.sema
+{emit_artifact} = @pkg.local.meta_emit
+{CheckedExpr, CheckedExprNode, CheckedCall, CheckedLogical, CheckedSelection, CheckedStmtNode,
+ StmtId, CheckedGuardReturn, CheckedLoop, ArtifactRequest, ComptimeLimit} = @pkg.local.sema_checked_body
+{ExprId, Binary, LocalRef, Shift, SliceIndex, LiteralByte, StaticBytes, Assignment,
+ ResolvedFunction, FieldRef, Arguments, parameter_key, local_key} = @pkg.local.operands
+
+// Evaluate only checked operations. Never link or execute a host symbol.
+// Both recursion and iteration spend the same per-request work budget.
+Budget = { work: usize, depth: usize }
+
+// An aggregate stores an offset and length in the byte or field arena.
+// Both survive child body teardown. Scalars use their IR bit representation.
+Value = { bits: usize, length: usize }
+Slot = { key: usize, value: Value }
+Flow = { returned: bool, value: Value }
+
+scalar = (word: usize) Value { Value(bits: word, length: 0) }
+resume = () Flow { Flow(returned: false, value: scalar(0)) }
+
+Frame = {
+    source: Slice<u8>, locals:: Records<Slot>,
+
+    find = (self: MutPtr<Frame>, key: usize) Res<usize> {
+        i ::= self.locals.len();
+        while(i != 0, {
+            i = i - 1;
+            self.locals.at(i).key == key ? Res.Some(i)
+        });
+        Res.None()
+    },
+
+    load = (self: MutPtr<Frame>, key: usize) Res<Value> {
+        self.find(key) ? .Some(i) => Res.Some(self.locals.at(i).value)
+        Res.None()
+    },
+
+    store = (self: MutPtr<Frame>, key: usize, value: Value) bool {
+        slot = Slot(key: key, value: value);
+        self.find(key) ? .Some(i) => self.locals.set_mut(i, slot)
+        self.locals.push_mut(slot)
+    },
+}
+
+Evaluation = {
+    table: SignatureTable, outer: EmitScope, site: Span, budget:: Budget,
+    bytes:: Records<LiteralByte>, fields:: Records<Value>,
+
+    unsupported = (self: MutPtr<Evaluation>) CompileError { error_at(DiagnosticCode.ComptimeUnsupported(), self.site) },
+    trap = (self: MutPtr<Evaluation>) CompileError { error_at(DiagnosticCode.ComptimeTrap(), self.site) },
+    limit = (self: MutPtr<Evaluation>) CompileError { error_at(DiagnosticCode.ComptimeLimit(), self.site) },
+    allocation = (self: MutPtr<Evaluation>) CompileError { error_at(DiagnosticCode.AllocationFailed(), self.site) },
+
+    spend = (self: MutPtr<Evaluation>, count: usize, depth: usize) bool {
+        before = self.budget;
+        (before.work < count || ComptimeLimit.depth < depth) ? false
+        self.budget.replace(Budget(work: before.work - count, depth: depth));
+        true
+    },
+
+    value = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId) Res<Value, CompileError> {
+        depth = self.budget.depth;
+        !self.spend(1, depth + 1) ? Res.Err(self.limit())
+        expr = body.at_mut(id);
+        result = self.read(frame, body, id, expr);
+        self.spend(0, depth);
+        result
+    },
+
+    read = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId, expr: CheckedExpr) Res<Value, CompileError> {
+        expr.type_id.is_float() ? Res.Err(self.unsupported())
+        expr.node ?
+            | .Integer(n) => Res.Ok(scalar(n))
+            | .Unit => Res.Ok(scalar(0))
+            | .StaticBytes(literal) => self.string(frame, literal)
+            | .ByteArray(span) => self.array(body, span)
+            | .EmitArtifact(request) => self.emit(frame, body, id, expr.span, request)
+            | .Parameter(i) => self.parameter(frame, i)
+            | .Local(local) => self.local(frame, body, local)
+            | .Widen(arg) => self.value(frame, body, arg)
+            | .Negate(arg) => self.negate(frame, body, arg, expr.type_id)
+            | .Not(arg) => self.invert(frame, body, arg)
+            | .Shift(op) => self.shift(frame, body, op, expr.type_id)
+            | .Binary(op) => self.binary(frame, body, op)
+            | .LogicalAnd(op) => self.logical(frame, body, op, true)
+            | .LogicalOr(op) => self.logical(frame, body, op, false)
+            | .Select(op) => self.select(frame, body, op)
+            | .Call(call) => self.call(frame, body, call)
+            | .Record(args) => self.record(frame, body, args)
+            | .Field(field) => self.field(frame, body, field)
+            | .Borrow(arg) => self.value(frame, body, arg)
+            | .SliceLength(arg) => self.length(frame, body, arg)
+            | .SliceIndex(op) => self.index(frame, body, op)
+            | .Comptime(inner) => self.nested(frame, body, id, expr, inner)
+            | _ => Res.Err(self.unsupported())
+    },
+
+    // A nested request has the same budget but cannot capture the caller's
+    // parameter slots. Publish its result for later metadata option lookups.
+    nested = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>,
+              id: ExprId, expr: CheckedExpr, request: ComptimeRequest) Res<Value, CompileError> {
+        scope ::= Frame(source: frame.source, locals: records<Slot>(self.table.mem()));
+        result = self.value(scope, body, request.operand);
+        scope.locals.release();
+        value = result.try();
+        self.publish(body, id.index - 1, expr, request.fields, value) ? .Some(error) => Res.Err(error)
+        Res.Ok(value)
+    },
+
+    prepare_options = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>,
+                       options: ExprId) Res<CompileError> {
+        options.index == 0 ? Res.None()
+        self.value(frame, body, options) ?
+            | .Ok(_) => Res.None()
+            | .Err(error) => Res.Some(error)
+    },
+
+    emit = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>,
+            id: ExprId, span: Span, request: ArtifactRequest) Res<Value, CompileError> {
+        self.prepare_options(frame, body, request.options) ? .Some(error) => Res.Err(error)
+        emit_artifact(body, self.table, span, id.index - 1, request, frame.source, self.outer) ? .Some(error) => Res.Err(error)
+        self.value(frame, body, id)
+    },
+
+    parameter = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, index: usize) Res<Value, CompileError> {
+        frame.load(parameter_key(index)) ? .Some(value) => Res.Ok(value)
+        Res.Err(self.unsupported())
+    },
+
+    local = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, local: LocalRef) Res<Value, CompileError> {
+        frame.load(local_key(local.name)) ? .Some(value) => Res.Ok(value)
+        // An immutable binding outside the request may itself be constant.
+        (local.writable != 0 || local.initializer.index == 0) ? Res.Err(self.unsupported())
+        self.value(frame, body, local.initializer)
+    },
+
+    string = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, literal: StaticBytes) Res<Value, CompileError> {
+        source = source_text(self.table.sources(), frame.source, literal.file);
+        text = literal.literal;
+        start = self.bytes.len();
+        depth = self.budget.depth;
+        !self.spend(text.length, depth) ? Res.Err(self.limit())
+        i ::= text.contents.begin;
+        while(i < text.contents.end, {
+            byte = read_string_byte(source.text, i, text.contents.end);
+            byte.width == 0 ? Res.Err(self.trap())
+            !self.bytes.push_mut(LiteralByte(value: byte.value)) ? Res.Err(self.allocation())
+            i = i + byte.width;
+        });
+        Res.Ok(Value(bits: start, length: text.length))
+    },
+
+    array = (self: MutPtr<Evaluation>, body: MutPtr<BodyData>, span: Span) Res<Value, CompileError> {
+        start = self.bytes.len();
+        count = span.end - span.begin;
+        depth = self.budget.depth;
+        !self.spend(count, depth) ? Res.Err(self.limit())
+        i ::= span.begin;
+        while(i < span.end, {
+            !self.bytes.push_mut(LiteralByte(value: body.byte_mut(i))) ? Res.Err(self.allocation())
+            i = i + 1;
+        });
+        Res.Ok(Value(bits: start, length: count))
+    },
+
+    length = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId) Res<Value, CompileError> {
+        bytes = self.value(frame, body, id).try();
+        Res.Ok(scalar(bytes.length))
+    },
+
+    index = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: SliceIndex) Res<Value, CompileError> {
+        bytes = self.value(frame, body, op.slice).try();
+        offset = self.value(frame, body, op.offset).try();
+        !(offset.bits < bytes.length) ? Res.Err(self.trap())
+        Res.Ok(scalar(self.bytes.at(bytes.bits + offset.bits).value))
+    },
+
+    negate = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId, ty: TypeId) Res<Value, CompileError> {
+        value = self.value(frame, body, id).try();
+        ty.integer_limit() < negative_magnitude(value.bits) ? Res.Err(self.trap())
+        Res.Ok(scalar(negative_bits(value.bits)))
+    },
+
+    invert = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId) Res<Value, CompileError> {
+        value = self.value(frame, body, id).try();
+        Res.Ok(scalar((value.bits == 0).as_usize()))
+    },
+
+    shift = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: Shift, ty: TypeId) Res<Value, CompileError> {
+        operand = self.value(frame, body, op.value).try();
+        Res.Ok(scalar(shift_word(operand.bits, op.count, ty)))
+    },
+
+    binary = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: Binary) Res<Value, CompileError> {
+        left = self.value(frame, body, op.left).try();
+        right = self.value(frame, body, op.right).try();
+        ty = body.at_mut(op.left).type_id;
+        evaluate_integer(op.op, left.bits, right.bits, ty) ? .Some(n) => Res.Ok(scalar(n))
+        Res.Err(self.trap())
+    },
+
+    logical = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: CheckedLogical, and_then: bool) Res<Value, CompileError> {
+        left = self.value(frame, body, op.left).try();
+        (left.bits != 0) != and_then ? Res.Ok(left)
+        self.value(frame, body, op.right)
+    },
+
+    select = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: CheckedSelection) Res<Value, CompileError> {
+        body.at_mut(op.test.subject).type_id.index != TypeCode.bool ? Res.Err(self.unsupported())
+        test = self.value(frame, body, op.test.subject).try();
+        test.bits == 0 ? self.value(frame, body, op.when_false)
+        self.value(frame, body, op.when_true)
+    },
+
+    record = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>,
+              args: Arguments) Res<Value, CompileError> {
+        start = self.fields.len();
+        depth = self.budget.depth;
+        !self.spend(args.count, depth) ? Res.Err(self.limit())
+        i :: usize = 0;
+        while(i < args.count, {
+            !self.fields.push_mut(scalar(0)) ? Res.Err(self.allocation())
+            i = i + 1;
+        });
+        // Evaluate in source order, store in declaration order.
+        i = 0;
+        while(i < args.count, {
+            arg = body.argument_mut(args, i);
+            item = self.value(frame, body, arg.value).try();
+            !self.fields.set_mut(start + arg.slot, item) ? Res.Err(self.allocation())
+            i = i + 1;
+        });
+        Res.Ok(Value(bits: start, length: args.count))
+    },
+
+    field = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>,
+             field: FieldRef) Res<Value, CompileError> {
+        parent = self.value(frame, body, field.receiver).try();
+        !(field.slot < parent.length) ? Res.Err(self.unsupported())
+        Res.Ok(self.fields.at(parent.bits + field.slot))
+    },
+
+    call = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, call: CheckedCall) Res<Value, CompileError> {
+        !call.callee.local() ? Res.Err(self.unsupported())
+        fn = self.table.at(call.callee.id.index);
+        fn.body == 0 ? Res.Err(self.unsupported())
+        check_template_bound(self.table, fn) ? .Some(error) => Res.Err(error)
+        file = definition_source(self.table.sources(), fn);
+        child ::= Frame(source: file.text, locals: records<Slot>(self.table.mem()));
+        result = self.invoke(frame, body, child, call.arguments, fn, file.ast);
+        child.locals.release();
+        result
+    },
+
+    invoke = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, child: MutPtr<Frame>,
+              args: Arguments, fn: CheckedSignature, ast: ModuleAst) Res<Value, CompileError> {
+        i :: usize = 0;
+        while(i < args.count, {
+            arg = body.argument_mut(args, i);
+            input = self.value(frame, body, arg.value).try();
+            !child.store(parameter_key(arg.slot), input) ? Res.Err(self.allocation())
+            i = i + 1;
+        });
+        checked ::= check_body(ast.expressions(child.source), self.table, fn, ast.body_root(fn.body), ast.binder(fn.body)).try();
+        first = checked.first;
+        result = self.steps(child, checked, first);
+        checked.release();
+        exit = result.try();
+        !exit.returned ? Res.Err(self.unsupported())
+        Res.Ok(exit.value)
+    },
+
+    publish = (self: MutPtr<Evaluation>, body: MutPtr<BodyData>, index: usize, original: CheckedExpr,
+               fields: Arguments, value: Value) Res<CompileError> {
+        ty = original.type_id.index;
+        ty == TypeCode.slice ? {
+            depth = self.budget.depth;
+            !self.spend(value.length, depth) ? Res.Some(self.limit())
+            body.install_byte_range(index, self.bytes, Span(begin: value.bits, end: value.bits + value.length))
+        }
+        ty == TypeCode.unit ? install(body, index, original, CheckedExprNode.Unit())
+        ty < TypeCode.f32 ? install(body, index, original, CheckedExprNode.Integer(value.bits))
+        (fields.count == 0 || fields.count != value.length) ? Res.Some(self.unsupported())
+        i :: usize = 0;
+        while(i < fields.count, {
+            id = body.argument_mut(fields, i).value;
+            expr = body.at_mut(id);
+            item = self.fields.at(value.bits + i);
+            self.publish_field(body, id, expr, item) ? .Some(error) => Res.Some(error)
+            i = i + 1;
+        });
+        install(body, index, original, CheckedExprNode.Record(fields))
+    },
+
+    publish_field = (self: MutPtr<Evaluation>, body: MutPtr<BodyData>, id: ExprId,
+                     expr: CheckedExpr, value: Value) Res<CompileError> {
+        expr.node ?
+            | .Record(fields) => self.publish(body, id.index - 1, expr, fields, value)
+            | _ => Res.Some(self.unsupported())
+    },
+
+    steps = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, first: StmtId) Res<Flow, CompileError> {
+        cursor ::= first;
+        while(cursor.index != 0, {
+            step = body.statement_mut(cursor);
+            result = self.statement(frame, body, step.node).try();
+            result.returned ? Res.Ok(result)
+            cursor = step.next;
+        });
+        Res.Ok(resume())
+    },
+
+    statement = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, node: CheckedStmtNode) Res<Flow, CompileError> {
+        node ?
+            | .Let(binding) => self.assign(frame, body, binding)
+            | .Set(binding) => self.assign(frame, body, binding)
+            | .Return(id) => self.result(frame, body, id, true)
+            | .Evaluate(id) => self.result(frame, body, id, false)
+            | .Guard(guard) => self.guard(frame, body, guard)
+            | .Loop(loop) => self.loop(frame, body, loop)
+            | .Match(_) => Res.Err(self.unsupported())
+    },
+
+    assign = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, op: Assignment) Res<Flow, CompileError> {
+        value = self.value(frame, body, op.value).try();
+        !frame.store(local_key(op.name), value) ? Res.Err(self.allocation())
+        Res.Ok(resume())
+    },
+
+    result = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, id: ExprId, returned: bool) Res<Flow, CompileError> {
+        value = self.value(frame, body, id).try();
+        Res.Ok(Flow(returned: returned, value: value))
+    },
+
+    guard = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, guard: CheckedGuardReturn) Res<Flow, CompileError> {
+        body.at_mut(guard.test.subject).type_id.index != TypeCode.bool ? Res.Err(self.unsupported())
+        test = self.value(frame, body, guard.test.subject).try();
+        test.bits == 0 ? Res.Ok(resume())
+        guard.block.index != 0 ? self.steps(frame, body, guard.block)
+        self.result(frame, body, guard.result, true)
+    },
+
+    loop = (self: MutPtr<Evaluation>, frame: MutPtr<Frame>, body: MutPtr<BodyData>, loop: CheckedLoop) Res<Flow, CompileError> {
+        while(true, {
+            test = self.value(frame, body, loop.condition).try();
+            test.bits == 0 ? Res.Ok(resume())
+            result = self.steps(frame, body, loop.first).try();
+            result.returned ? Res.Ok(result)
+        });
+        Res.Ok(resume())
+    },
+}
+
+install = (body: MutPtr<BodyData>, index: usize, original: CheckedExpr, node: CheckedExprNode) Res<CompileError> {
+    updated = CheckedExpr(span: original.span, type_id: original.type_id, node: node, propagates: 0);
+    !body.replace_expression(index, updated) ? Res.Some(error_at(DiagnosticCode.InvalidCheckedBody(), original.span))
+    Res.None()
+}
+
+compute = (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, index: usize, request: ComptimeRequest,
+           original: CheckedExpr, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
+    vm ::= Evaluation(table: table.view(), outer: outer, site: original.span, budget: Budget(work: ComptimeLimit.work, depth: 0),
+        bytes: records<LiteralByte>(table.mem()), fields: records<Value>(table.mem()));
+    frame ::= Frame(source: source, locals: records<Slot>(table.mem()));
+    result = vm.value(frame, body, request.operand);
+    frame.locals.release();
+    status = result ?
+        | .Ok(value) => vm.publish(body, index, original, request.fields, value)
+        | .Err(error) => Res.Some(error);
+    vm.fields.release();
+    vm.bytes.release();
+    status
+}
+
+resolve = (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, index: usize, original: CheckedExpr,
+           request: ComptimeRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
+    operand = body.at_mut(request.operand);
+    // A resolved @meta(...).emit already lives in this body's byte arena.
+    operand.node ?
+        | .ByteArray(_) => install(body, index, original, operand.node)
+        | .StaticBytes(_) => install(body, index, original, operand.node)
+        | .Decimal(_) => install(body, index, original, operand.node)
+        | _ => compute(body, table, index, request, original, source, outer)
+}
+
+evaluate_comptime = (body: MutPtr<BodyData>, table: Ptr<SignatureTable>, index: usize,
+                     request: ComptimeRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError> {
+    original = body.at_mut(ExprId(index: index + 1));
+    resolve(body, table, index, original, request, source, outer) ? .Some(error) => Res.Some(error)
+    // Lowering traverses every slot. Retire the operand's private subtree so
+    // calls, host imports and static data do not become runtime dependencies.
+    retired = CheckedExpr(span: original.span, type_id: TypeId(index: TypeCode.bool), node: CheckedExprNode.Integer(0), propagates: 0);
+    cursor ::= request.first;
+    while(cursor < request.operand.index, {
+        !body.replace_expression(cursor, retired) ? Res.Some(error_at(DiagnosticCode.InvalidCheckedBody(), original.span))
+        cursor = cursor + 1;
+    });
+    Res.None()
+}

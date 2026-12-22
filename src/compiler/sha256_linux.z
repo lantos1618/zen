@@ -1,0 +1,40 @@
+{close} = @pkg.local.posix
+{HashSize} = @pkg.local.sha256
+
+// AF_ALG handles SHA-256 without adding a crypto library to the bootstrap.
+Hash = { | name = "sha256" }
+
+open_algorithm: () i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_alg_socket"))
+bind_hash: (fd: i32, name: Slice<u8>) i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_bind_hash"))
+accept_operation: (fd: i32) i32 = ffi(c.symbol("zen_host_sha256.h", "zen_linux_accept_cloexec"))
+send_range: (fd: i32, bytes: Slice<u8>, offset: usize, length: usize) bool =
+    ffi(c.symbol("zen_host_sha256.h", "zen_linux_send_range"))
+receive_exact: (fd: i32, out: OwnedPtr<u8>, length: usize) Res<OwnedPtr<u8>> =
+    ffi(c.symbol("zen_host_sha256.h", "zen_linux_receive_exact"))
+valid_slice: (bytes: Slice<u8>) bool = ffi(c.symbol("zen_host_sha256.h", "zen_linux_valid_slice"))
+malloc: (size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "malloc"))
+
+open_sha256 = () i32 {
+    provider = open_algorithm();
+    (provider < 0) ? provider
+    bound = bind_hash(provider, Hash.name);
+    op = bound == 0 ? | true => accept_operation(provider) | false => bound;
+    close(provider);
+    op
+}
+
+digest = (op: i32, bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> {
+    !send_range(op, bytes, offset, length) ? Res.None()
+    // receive_exact takes ownership of the allocation, including on failure.
+    malloc(HashSize.sha256) ? .Some(out) => receive_exact(op, out, HashSize.sha256)
+    Res.None()
+}
+
+platform_digest* = (bytes: Slice<u8>, offset: usize, length: usize) Res<OwnedPtr<u8>> {
+    (bytes.len() < offset || bytes.len() - offset < length || HashSize.max_input < length || !valid_slice(bytes)) ? Res.None()
+    op = open_sha256();
+    (op < 0) ? Res.None()
+    result = digest(op, bytes, offset, length);
+    close(op);
+    result
+}

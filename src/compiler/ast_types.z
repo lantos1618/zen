@@ -1,0 +1,84 @@
+{TypeCode, no_type, read_scalar_type, TypeId} = @pkg.local.primitives
+{Span} = @pkg.local.syntax
+{ModuleAst, AstId} = @pkg.local.ast_module
+
+TypeApplication* = { name*: Span, first*: AstId }
+TypeSyntax* = | Named: Span | Unit | Applied: TypeApplication | Absent | Unsupported
+NamedTypeApplication* = { name*: Span, argument*: Span }
+TypeSpelling* = {
+    | slice = "Slice"
+    | mutable_slice = "MutSlice"
+    | vector = "Vec"
+    | byte = "u8"
+    | word = "u16"
+    | usize = "usize"
+    | shared = "Ptr"
+    | mutable = "MutPtr"
+    | result = "Res"
+    | unit = "void"
+    | owned = "OwnedPtr"
+    | resource = "Owned"
+}
+
+is_builtin_type_name* = (source: Slice<u8>, name: Span) bool {
+    read_scalar_type(source, name).index != 0 ? true
+    name.matches(source, TypeSpelling.unit) || name.matches(source, TypeSpelling.slice) || name.matches(source, TypeSpelling.mutable_slice) ||
+        name.matches(source, TypeSpelling.vector) || name.matches(source, TypeSpelling.result) ||
+        name.matches(source, TypeSpelling.shared) || name.matches(source, TypeSpelling.mutable) ||
+        name.matches(source, TypeSpelling.owned) || name.matches(source, TypeSpelling.resource)
+}
+
+read_type_at* = (tree: Ptr<ModuleAst>, key: usize) TypeSyntax {
+    tree.is_identifier(key) ? TypeSyntax.Named(tree.span(key))
+    tree.is_unit(key) ? TypeSyntax.Unit()
+    !tree.is_generic_type(key) ? TypeSyntax.Unsupported()
+    name = tree.span(tree.name(key));
+    first = tree.first(tree.arguments(key));
+    tree.node_at(first) ? .Some(argument) => TypeSyntax.Applied(TypeApplication(name: name, first: argument))
+    TypeSyntax.Unsupported()
+}
+
+read_named_type_application* = (tree: Ptr<ModuleAst>, key: usize) Res<NamedTypeApplication> {
+    read_type_at(tree, key) ? | .Applied(application) => single_named_argument(tree, application) | _ => Res.None()
+}
+
+read_named_application_node* = (tree: Ptr<ModuleAst>, node: AstId) Res<NamedTypeApplication> {
+    read_named_type_application(tree, node.index)
+}
+
+single_named_argument* = (tree: Ptr<ModuleAst>, application: TypeApplication) Res<NamedTypeApplication> {
+    argument = application.first;
+    !tree.is_identifier(argument.index) || !has_single_type_argument(tree, application) ? Res.None()
+    Res.Some(NamedTypeApplication(name: application.name, argument: tree.span_at(argument)))
+}
+
+has_single_type_argument* = (tree: Ptr<ModuleAst>, application: TypeApplication) bool {
+    tree.next(application.first.index) == tree.len()
+}
+
+builtin_application_type* = (source: Slice<u8>, tree: Ptr<ModuleAst>, application: TypeApplication) TypeId {
+    !has_single_type_argument(tree, application) ? no_type()
+    name = application.name;
+    tree.is_identifier(application.first.index) ?
+        builtin_named_application(source, name, tree.span_at(application.first))
+    !name.matches(source, TypeSpelling.result) ? no_type()
+    tree.is_unit(application.first.index) ? TypeId(index: TypeCode.optional_unit)
+    read_named_application_node(tree, application.first) ? .Some(inner) => optional_address_type(source, inner)
+    no_type()
+}
+
+builtin_named_application = (source: Slice<u8>, name: Span, argument: Span) TypeId {
+    byte = argument.matches(source, TypeSpelling.byte);
+    byte && name.matches(source, TypeSpelling.slice) ? TypeId(index: TypeCode.slice)
+    byte && name.matches(source, TypeSpelling.owned) ? TypeId(index: TypeCode.owned_address)
+    !name.matches(source, TypeSpelling.result) ? no_type()
+    argument.matches(source, TypeSpelling.usize) ? TypeId(index: TypeCode.optional_usize)
+    argument.matches(source, TypeSpelling.word) ? TypeId(index: TypeCode.optional_word)
+    no_type()
+}
+
+optional_address_type = (source: Slice<u8>, inner: NamedTypeApplication) TypeId {
+    inner.name.matches(source, TypeSpelling.owned) && inner.argument.matches(source, TypeSpelling.byte) ?
+        TypeId(index: TypeCode.optional_address)
+    no_type()
+}

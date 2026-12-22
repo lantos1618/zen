@@ -1,0 +1,172 @@
+{Records, records} = @pkg.local.storage
+{Index, IndexView, new_index} = @pkg.local.index
+{DiagnosticCode, error_at} = @pkg.local.diagnostic
+{compiler_text_buffer} = @pkg.local.compiler_text
+{Span, empty_span} = @pkg.local.syntax
+{TypeCode, TypeId} = @pkg.local.primitives
+{declaration_error, FunctionId, NativeBinding} = @pkg.local.signature_table
+
+SymbolText = {
+    | separator = "_"
+    | alphabet = "abcdefghijklmnopqrstuvwxyz"
+    | public_prefix = "zen_"
+    | instance_prefix = "zeninst_"
+    | local_prefix = "zenlocal_"
+    | binding_prefix = "zenbind_"
+}
+
+uppercase = (byte: u8) bool { 0x40 < byte && byte < 0x5b }
+lowercase = (byte: u8) bool { 0x60 < byte && byte < 0x7b }
+
+receiver_symbol = (writer: CompilerTextBuffer, source: Slice<u8>, name: Span) CompilerTextBuffer {
+    output ::= writer;
+    offset ::= name.begin;
+    while(offset < name.end, {
+        upper = uppercase(source[offset]);
+        starts_word = upper && name.begin < offset && source[offset - 1] != 0x5f &&
+            (!uppercase(source[offset - 1]) || (offset + 1 < name.end && lowercase(source[offset + 1])));
+        separated = starts_word ? | true => output.append_text(SymbolText.separator) | false => output;
+        output = upper ?
+            | true => separated.append_range(SymbolText.alphabet, source[offset].as_usize() - 0x41, 1)
+            | false => separated.append_range(source, offset, 1);
+        offset = offset + 1;
+    });
+    output.append_text(SymbolText.separator)
+}
+
+function_prefix = (writer: CompilerTextBuffer, argument_type: TypeId) CompilerTextBuffer {
+    (argument_type.index == 0) ? writer.append_text(SymbolText.public_prefix)
+    writer.append_number(SymbolText.instance_prefix, argument_type.index).append_text(SymbolText.separator)
+}
+
+private_binding = (signature: CheckedSignature) bool {
+    signature.native.symbol.end == 0 ? false
+    signature.origin ? | .InterfaceSupport => true | _ => false
+}
+
+function_symbol = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
+    signature.is_nested() ? writer.append_number(SymbolText.local_prefix, signature.nested_label())
+    // Different siblings may use the same local name for their C adapters.
+    private_binding(signature) ? {
+        sources = signatures.sources();
+        module = sources.modules.preceding(signature.name.begin, 0);
+        prefix = writer.append_number(SymbolText.binding_prefix, module).append_text(SymbolText.separator);
+        export_name(prefix, signatures, signature)
+    }
+    export_name(function_prefix(writer, signature.argument_type), signatures, signature)
+}
+
+export_name = (writer: CompilerTextBuffer, signatures: Ptr<SignatureTable>, signature: CheckedSignature) CompilerTextBuffer {
+    names = signatures.declaration_source(signature);
+    (signature.method_owner.index == 0) ? writer.append_span(names, signature.name)
+    (signature.method_owner.index < TypeCode.slice) ?
+        writer.append_text(signature.method_owner.scalar_name()).append_text(SymbolText.separator).append_span(names, signature.name)
+    signatures.record_for(signature.method_owner) ? .Some(record) =>
+        receiver_symbol(writer, signatures.declaration_source(record), record.name).append_span(names, signature.name)
+    writer.fail()
+}
+
+OutputSymbolIndex = {
+    spans: Records<Span>,
+    keys:: Index,
+
+    index_names = (self: MutPtr<OutputSymbolIndex>, bytes: Slice<u8>) bool {
+        index :: usize = 0;
+        while(index < self.spans.len(), {
+            span = self.spans.at(index);
+            span.begin != span.end && !self.keys.add(span.symbol_hash(bytes), index) ? false
+            index = index + 1;
+        });
+        self.keys.sort()
+    },
+
+    check_names = (self: Ptr<OutputSymbolIndex>, signatures: Ptr<SignatureTable>, bytes: Slice<u8>) Res<CompileError> {
+        index :: usize = 0;
+        while(index < self.spans.len(), {
+            name = self.spans.at(index);
+            signature = signatures.at(index);
+            name.begin < name.end && self.contains(bytes, bytes, name, index + 1) ?
+                Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), signature.name))
+            self.check_native_name(signatures, signature, bytes) ? .Some(error) => Res.Some(error)
+            index = index + 1;
+        });
+        Res.None()
+    },
+
+    check_native_name = (self: Ptr<OutputSymbolIndex>, signatures: Ptr<SignatureTable>,
+                         signature: CheckedSignature, bytes: Slice<u8>) Res<CompileError> {
+        // A record's C spelling is local binding metadata even if the record
+        // is declared in the header. Only functions name external symbols.
+        !signature.has_link_name() ? Res.None()
+        native = signature.native;
+        (native.union_member() || native.js_member()) ? Res.None()
+        raw = signature.native.symbol;
+        (raw.end == 0) ? Res.None()
+        signature.native.callback() ? check_callback(signatures, signature)
+        self.contains(bytes, signatures.declaration_source(signature), raw.quoted_content(), 0) ?
+            Res.Some(declaration_error(signature.origin, DiagnosticCode.GeneratedSymbolCollision(), raw))
+        Res.None()
+    },
+
+    contains = (self: Ptr<OutputSymbolIndex>, bytes: Slice<u8>, source: Slice<u8>, name: Span, first: usize) bool {
+        key = name.symbol_hash(source);
+        index ::= self.keys.lower_bound(key);
+        while(index < self.keys.len(), {
+            entry = self.keys.at(index);
+            (entry.key != key || entry.value < first) ? false
+            self.spans.at(entry.value).same_name_in(bytes, source, name) ? true
+            index = index + 1;
+        });
+        false
+    },
+
+    release = (self: OutputSymbolIndex) void {
+        self.keys.release();
+        self.spans.release()
+    },
+}
+
+check_callback = (table: Ptr<SignatureTable>, fn: CheckedSignature) Res<CompileError> {
+    valid = table.callback_target(fn.native) ?
+        | .Some(id) => callback_function(table.at(id.index))
+        | .None => false;
+    valid ? Res.None()
+    Res.Some(declaration_error(fn.origin, DiagnosticCode.UnsupportedFFISignature(), fn.native.symbol))
+}
+
+callback_function = (target: CheckedSignature) bool {
+    target.has_link_name() && target.body != 0 && target.generic == 0 && !target.uses_interface_body()
+}
+
+check_output_symbols = (signatures: Ptr<SignatureTable>) Res<CompileError> {
+    spans ::= records<Span>(signatures.mem());
+    names = collect_output_names(spans, signatures);
+    failed = names.failed;
+    bytes = names.into_bytes();
+    symbols ::= OutputSymbolIndex(spans: spans, keys: new_index(signatures.mem()));
+    error = (!failed && symbols.index_names(bytes.slice())) ?
+        | true => symbols.check_names(signatures, bytes.slice())
+        | false => symbol_index_error();
+    symbols.release();
+    bytes.release();
+    error
+}
+
+symbol_index_error = () Res<CompileError> {
+    Res.Some(error_at(DiagnosticCode.AllocationFailed(), empty_span()))
+}
+
+collect_output_names = (spans: MutPtr<Records<Span>>, signatures: Ptr<SignatureTable>) CompilerTextBuffer {
+    writer ::= compiler_text_buffer(signatures.mem());
+    index :: usize = 0;
+    while(index < signatures.len(), {
+        before = writer.len();
+        fn = signatures.at(index);
+        writer = fn.has_link_name() && !fn.native.js_member() ? | true => function_symbol(writer, signatures, fn) | false => writer;
+        after = writer.len();
+        writer.failed ? writer
+        !spans.push_mut(Span(begin: before, end: after)) ? writer.fail()
+        index = index + 1;
+    });
+    writer
+}

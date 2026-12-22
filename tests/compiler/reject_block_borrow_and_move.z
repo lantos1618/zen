@@ -1,0 +1,4 @@
+Block = { address: Res<OwnedPtr<u8>>, size: usize }
+
+pass = (view: Ptr<Block>, owner: Block) Block { owner }
+bad* = (block: Block) Block { pass(block, block) }

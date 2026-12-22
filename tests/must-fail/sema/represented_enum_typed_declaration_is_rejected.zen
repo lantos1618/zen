@@ -1,5 +1,0 @@
-{ Env } = std.env
-
-Code: u8 = { | First = 1 | Unknown: u8 }
-
-main = (env: Env) i32 { 0 }

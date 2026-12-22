@@ -1,0 +1,9 @@
+{ticket, triage_ticket} = @pkg.local.starter
+{println} = @pkg.std.stdout
+
+main* = () u8 {
+    action = triage_ticket(ticket(false, true));
+    action != 1 ? 1
+    println("Queue for support") ? 0
+    1
+}

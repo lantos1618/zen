@@ -1,0 +1,30 @@
+{Allocation} = @pkg.std.mem
+{ReadChunk, ReaderTrait} = @pkg.std.os
+{Writer} = @pkg.std.writer
+
+// A failed write keeps the bytes already read. The payload counts bytes
+// accepted from this chunk, including previous attempts.
+CopyEvent* = | Copied: usize | Eof | WriteFailed: usize
+CopyStep* = { event*: CopyEvent, chunk: ReadChunk }
+
+TransferTrait*<T> = {
+    resume: (self: T, destination: Writer) T,
+    take_storage: (self: T) Allocation
+}
+
+CopyStep.impl(TransferTrait, {
+    // Retry the remaining suffix without another read.
+    resume*: (self: CopyStep, destination: Writer) CopyStep,
+    take_storage*: (self: CopyStep) Allocation
+})
+
+// One blocking read per call. A read failure or empty buffer returns the
+// original allocation. On success take_storage() recovers it for reuse.
+copy* = <R: ReaderTrait>(source: R, destination: Writer, storage: Allocation) Res<CopyStep, Allocation> {
+    storage.capacity() == 0 ? Res.Err(storage)
+    source.read_into(storage) ?
+        | .Ok(chunk) => Res.Ok(copy_chunk(chunk, destination))
+        | .Err(original) => Res.Err(original)
+}
+
+copy_chunk*: (chunk: ReadChunk, destination: Writer) CopyStep

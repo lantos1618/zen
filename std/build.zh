@@ -1,0 +1,61 @@
+{DynVec, SystemAllocator} = @pkg.std.mem
+{Packages} = @pkg.std.dependency
+
+Os* = | MacOS | Linux | Web
+Arch* = | Arm64 | X86_64 | Wasm32
+Target* = { os*: Os, arch*: Arch }
+Optimization* = | Off | Standard | Native
+Build* = { host*: Target, target*: Target, optimization*: Optimization }
+Artifact* = { name: Slice<u8> }
+
+// File handles are lazy. A binding selects its Wasm dependency automatically.
+Output* = | Wasm | Wat | Native
+Language* = | JavaScript
+FileKind* = | Wasm | Wat | Native | JsBindings | Asset | Text
+File* = { kind: FileKind, producer: Slice<u8>, name*: Slice<u8>, text: Slice<u8> }
+Files* = { entries: DynVec<SystemAllocator>, valid: bool }
+
+File.impl({
+    bindings*: (self: File, language: Language) File
+})
+
+Files.impl({
+    empty*: () Files,
+    append*: (self: Files, file: File) Files
+})
+
+// The returned artifact is the root of the requested step. Only the
+// dependencies reachable from that root are scheduled.
+Build.impl({
+    file*: (self: Build, name: Slice<u8>) File,
+    text*: (self: Build, name: Slice<u8>, contents: Slice<u8>) File,
+    executable*: (self: Build, name: Slice<u8>, source: Slice<u8>) Artifact,
+    library*: (self: Build, name: Slice<u8>, source: Slice<u8>) Artifact,
+    native_library*: (self: Build, name: Slice<u8>, root: Slice<u8>) Artifact,
+    test*: (self: Build, name: Slice<u8>, source: Slice<u8>, harness: Slice<u8>) Artifact,
+    batch*: (self: Build, name: Slice<u8>, root: Slice<u8>, modules: Slice<u8>, interfaces: Slice<u8>) Artifact
+})
+
+Artifact.impl({
+    // Publish this executable’s selected products and static siblings in one directory.
+    files*: (self: Artifact, outputs: Files) Artifact,
+    emit*: (self: Artifact, output: Output) File,
+    also*: (self: Artifact, other: Artifact) Artifact,
+    depends_on*: (self: Artifact, library: Artifact) Artifact,
+    use*: (self: Artifact, packages: Packages) Artifact,
+    local*: (self: Artifact, path: Slice<u8>) Artifact,
+    header*: (self: Artifact, path: Slice<u8>) Artifact,
+    native*: (self: Artifact, path: Slice<u8>) Artifact,
+    include_dir*: (self: Artifact, path: Slice<u8>) Artifact,
+    library_dir*: (self: Artifact, path: Slice<u8>) Artifact,
+    link*: (self: Artifact, name: Slice<u8>) Artifact,
+    source*: (self: Artifact, path: Slice<u8>) Artifact,
+    registry*: (self: Artifact, imports: Slice<u8>, outputs: Slice<u8>, dispatch: Slice<u8>) Artifact,
+    object*: (self: Artifact, path: Slice<u8>) Artifact,
+    // Write NUL-free text beside this executable. Use a simple filename
+    // without directories. Existing outputs cannot be overwritten.
+    output*: (self: Artifact, name: Slice<u8>, text: Slice<u8>) Artifact,
+    copy*: (self: Artifact, path: Slice<u8>) Artifact
+})
+
+finish*: (artifact: Artifact) u8

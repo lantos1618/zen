@@ -1,0 +1,7 @@
+{MachBytes} = @pkg.local.macho_bytes
+
+// One-shot providers use a 32-bit input length.
+HashSize* = { | sha256: usize = 32 | max_input: usize = 0xffffffff }
+
+// Append the SHA-256 digest of the selected byte range.
+sha256*: (out: MutPtr<MachBytes>, bytes: Slice<u8>, offset: usize, length: usize) bool

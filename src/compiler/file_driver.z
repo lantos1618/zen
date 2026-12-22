@@ -1,0 +1,219 @@
+{same_file, prepare_output, open_output, close_output, publish_output, discard_output, report_write_error} = @pkg.local.output_file
+{HeaderPath, init_source,
+ read_source, release_source, snapshot_source, accept_snapshot} = @pkg.local.package_host
+{stream, close_stream, source_file, module_input, message, descriptor, stream_descriptor,
+ package_file_text, package_file_rows, unknown_file} = @pkg.local.package_io
+{raw_free, raw_string, raw_address} = @pkg.local.zen_host_memory
+{borrow_interface, cache_interface, identify_file, adjacent_header, open_inspection,
+ inspection_catalog, inspection_note, inspection_import_error} = @pkg.local.file_host
+
+{target_dependent} = @pkg.local.ast_target
+{load_imports} = @pkg.local.catalog_driver
+{CompileRequest, render_request, inspection_mac_output} = @pkg.local.compiler
+{save_mac} = @pkg.local.inspect
+{CompileError} = @pkg.local.diagnostic
+{WriteFailure, report_compile_error} = @pkg.local.batch_host
+{BuildOptions, BuildOptionsTrait, TargetOs} = @pkg.local.build
+{system_allocator} = @pkg.local.mem
+{write_status} = @pkg.local.zen_host_file
+
+Input = {
+    | module: i32 = 0
+    | defer: i32 = 1
+    | standalone: i32 = 2
+    | generated: i32 = 3
+    | stdin_name = "source\0"
+    | mode = "rb\0"
+    | open = "zen-compiler: could not open "
+    | read = "zen-compiler: could not read "
+    | overwrite = "zen-compiler: output would overwrite the source: "
+    | overwrite_adjacent = "zen-compiler: output would overwrite the automatically discovered header: "
+    | overwrite_explicit = "zen-compiler: output would overwrite the explicit header: "
+    | allocate = "zen-compiler: could not allocate a CST snapshot\n"
+    | adjacent = "zen-compiler: could not allocate an adjacent header path\n"
+}
+
+file_error = (prefix: Slice<u8>, path: usize) bool {
+    message(prefix);
+    message(raw_string(path));
+    message("\n")
+}
+
+load_bytes = (file: usize, path: usize, source: MutPtr<DriverSource>) bool {
+    !init_source(source) ? message(Input.allocate)
+    read_source(file, source.buffer) || file_error(Input.read, path)
+}
+
+overwrite_message = (kind: ReadKind) Slice<u8> {
+    kind ?
+        | .AdjacentHeader => Input.overwrite_adjacent
+        | .ExplicitHeader => Input.overwrite_explicit
+        | _ => Input.overwrite
+}
+
+deferred = (kind: ReadKind) bool { kind ? | .Deferred => true | _ => false }
+
+// A cache hit borrows immutable bytes. The owner is released after the batch.
+parse_source = (file: usize, path: usize, output: OutputFile, source: MutPtr<DriverSource>, cache: usize, kind: ReadKind) bool {
+    deferred(kind) ? load_bytes(file, path, source)
+    same_file(output.identity, source.identity) ? file_error(overwrite_message(kind), output.path)
+    cache != 0 && borrow_interface(cache, source) ? true
+    parsed ::= source_file(source.identity);
+    !load_bytes(file, path, parsed) ? { release_source(parsed); false }
+    snapshot = snapshot_source(parsed);
+    loaded = accept_snapshot(parsed, path, snapshot);
+    source.replace(parsed);
+    loaded && (cache == 0 || cache_interface(cache, source))
+}
+
+read_path = (path: usize, output: OutputFile, source: MutPtr<DriverSource>, cache: usize, kind: ReadKind) bool {
+    path == 0 ? {
+        source.replace(source_file(identify_file(0)));
+        parse_source(0, raw_address(Input.stdin_name), output, source, 0, ReadKind.Source())
+    }
+    file = stream(path, Input.mode);
+    file == 0 ? file_error(Input.open, path)
+    source.replace(source_file(identify_file(file)));
+    ok = parse_source(file, path, output, source, cache, kind);
+    close_stream(file);
+    ok
+}
+
+attach_header = (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, header: usize) bool {
+    header == 0 ? true
+    options.header.replace(HeaderPath(address: header));
+    input.replace(ModuleInput(source: input.source, header: input.header, catalog: input.catalog, adjacent: header));
+    true
+}
+
+select_header = (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, mode: i32) bool {
+    mode == Input.standalone || options.header.address != 0 || options.input == 0 ? true
+    adjacent_header(options.input) ? .Some(header) => attach_header(options, input, header)
+    message(Input.adjacent)
+}
+
+load_input = (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, path: usize, mode: i32) bool {
+    !prepare_output(options.destination, options.cache != 0) ? false
+    input.replace(module_input());
+    !select_header(options, input, mode) ? false
+    body = mode == Input.defer ? | true => ReadKind.Deferred() | false => ReadKind.Source();
+    mode != Input.generated && !read_path(path, options.destination, input.source, 0, body) ? false
+    options.header.address == 0 ? true
+    header = input.adjacent != 0 ? | true => ReadKind.AdjacentHeader() | false => ReadKind.ExplicitHeader();
+    read_path(options.header.address, options.destination, input.header, options.cache, header)
+}
+
+release_input = (input: ModuleInput) void {
+    release_source(input.catalog);
+    release_source(input.header);
+    release_source(input.source);
+    raw_free(input.adjacent)
+}
+
+compile_one = (plan: CompilerOptions) i32 {
+    options ::= plan;
+    input ::= module_input();
+    loaded = load_input(options, input, plan.input, Input.module);
+    resolved = loaded && load_imports(options, input, 0);
+    loaded && !resolved && plan.inspect != 0 && inspect_failure(options, input);
+    ok = resolved && emit_loaded(options, input);
+    release_input(input);
+    ok ? 0
+    1
+}
+
+target_sensitive = (source: DriverSource) bool {
+    target_dependent(package_file_text(source), package_file_rows(source))
+}
+
+input_name = (path: usize) Slice<u8> {
+    path == 0 ? "source"
+    raw_string(path)
+}
+
+compile_input = (options: CompilerOptions, input: Ptr<ModuleInput>, sink: usize, separate: bool) Res<Artifact, CompileError> {
+    bindings :: usize = options.bindings == 0 ? | true => 0 | false => stream_descriptor(options.bindings);
+    request = CompileRequest(header: options.extract_header, executable: options.web_executable,
+        bindings: options.bindings != 0, descriptor: bindings, inspection: sink, separate_mac: separate);
+    inspection_catalog(sink, input.catalog);
+    render_request(system_allocator(), options.output, options.build, request, input_name(options.input),
+        package_file_text(input.source), package_file_rows(input.source),
+        package_file_text(input.catalog), package_file_rows(input.catalog),
+        package_file_text(input.header), package_file_rows(input.header))
+}
+
+successful = (result: Res<CompileError>) bool {
+    result ? .Some(error) => false
+    true
+}
+
+// Reuse the entry point and authored header. Only target-sensitive imports
+// require a fresh catalog for the Mac view of a web build.
+inspect_mac = (base: CompilerOptions, input: Ptr<ModuleInput>, sink: usize) bool {
+    options ::= CompilerOptions(output: inspection_mac_output(), build: base.build.with_target_os(TargetOs.MacOS()),
+        extract_header: base.extract_header, web_executable: false, bindings: 0, inspect: base.inspect,
+        package: base.package, preamble: base.preamble, destination: base.destination, input: base.input,
+        header: base.header, directory: base.directory, source_root: base.source_root, cache: base.cache);
+    mac ::= ModuleInput(source: input.source, header: input.header, catalog: source_file(unknown_file()), adjacent: 0);
+    loaded = load_imports(options, mac, inspection_note(sink));
+    ok = loaded ?
+        | true => successful(save_mac(sink, compile_input(options, mac, sink, false)))
+        | false => inspection_import_error(sink);
+    release_source(mac.catalog);
+    ok
+}
+
+inspect_failure = (options: CompilerOptions, input: Ptr<ModuleInput>) bool {
+    sink = open_inspection(options);
+    sink == 0 ? false
+    ok = inspect_mac(options, input, sink);
+    raw_free(sink);
+    ok
+}
+
+report_source = (options: Ptr<CompilerOptions>, catalog: Ptr<DriverSource>, error: CompileError) bool {
+    report_compile_error(options, catalog, error);
+    false
+}
+
+report_issue = (options: Ptr<CompilerOptions>, catalog: Ptr<DriverSource>, issue: JobIssue) bool {
+    issue ?
+        | .None => true
+        | .Write(failure) => report_write_error(failure.path, failure.code)
+        | .Compile(error) => report_source(options, catalog, error)
+}
+
+write_artifact = (fd: usize, path: usize, output: Artifact) JobIssue {
+    status = output.write_to(fd);
+    status == 0 ? JobIssue.None()
+    JobIssue.Write(WriteFailure(path: path, code: status))
+}
+
+write_result = (fd: usize, path: usize, result: Res<Artifact, CompileError>) JobIssue {
+    result ?
+        | .Err(error) => JobIssue.Compile(error)
+        | .Ok(output) => write_artifact(fd, path, output)
+}
+
+emit_input = (options: CompilerOptions, input: Ptr<ModuleInput>, fd: usize) bool {
+    status = write_status(fd, options.preamble);
+    status != 0 ? report_write_error(options.destination.path, status)
+    inspect = options.inspect != 0;
+    sink :: usize = inspect ? | true => open_inspection(options) | false => 0;
+    inspect && sink == 0 ? false
+    separate = inspect && (target_sensitive(input.source) || target_sensitive(input.header) || target_sensitive(input.catalog));
+    issue = write_result(fd, options.destination.path, compile_input(options, input, sink, separate));
+    ok = !separate || inspect_mac(options, input, sink);
+    raw_free(sink);
+    ok && report_issue(options, input.catalog, issue)
+}
+
+emit_loaded = (options: CompilerOptions, input: Ptr<ModuleInput>) bool {
+    output ::= options.destination;
+    fd = open_output(output);
+    fd < 0 ? false
+    compiled = emit_input(options, input, descriptor(fd));
+    ok = close_output(output, fd) && compiled && publish_output(output);
+    discard_output(output, false);
+    ok
+}

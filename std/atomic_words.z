@@ -1,0 +1,15 @@
+compare_exchange: (array: usize, index: usize, expected: usize, desired: usize) bool =
+    ffi(c.symbol("atomic_words.h", "atomic_word_cas"))
+store: (array: usize, index: usize, value: usize) void = ffi(c.symbol("atomic_words.h", "atomic_word_store"))
+yield_thread: () i32 = ffi(c.symbol("sched.h", "sched_yield"))
+into_word: (pointer: OwnedPtr<u8>) usize = ffi(c.symbol("atomic_words.h", "word_from_pointer"))
+from_word: (address: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("atomic_words.h", "word_to_pointer"))
+
+into_word_unchecked = (pointer: OwnedPtr<u8>) usize { into_word(pointer) }
+from_word_unchecked = (address: usize) Res<OwnedPtr<u8>> { from_word(address) }
+
+lock_word_unchecked = (array: usize, index: usize) void {
+    while(!compare_exchange(array, index, 0, 1), { yield_thread(); });
+}
+
+unlock_word_unchecked = (array: usize, index: usize) void { store(array, index, 0) }

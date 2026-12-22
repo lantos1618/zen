@@ -1,0 +1,16 @@
+{AllocatorTrait, DynVec, SystemAllocator, dyn_vec} = @pkg.std.mem
+
+// Only the compiler can pair private IR bytes with the caller's allocator.
+EmitRequest*<A: AllocatorTrait> = { allocator: A, program: Slice<u8> }
+render_retained: (program: Slice<u8>) Res<DynVec<SystemAllocator>>
+
+emit_retained* = <A: AllocatorTrait>(request: EmitRequest<A>) Res<DynVec<A>> {
+    render_retained(request.program) ? .Some(scratch) => {
+        out ::= dyn_vec<A>(request.allocator);
+        failed = out.append(scratch.slice());
+        scratch.release();
+        failed ? .Some(_) => { out.release(); Res.None() }
+        Res.Some(out)
+    }
+    Res.None()
+}

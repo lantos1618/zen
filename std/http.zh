@@ -1,0 +1,65 @@
+{AllocatorTrait, DynVec} = @pkg.std.mem
+{append_text, append_usize} = @pkg.std.io
+
+HttpStatus* = {
+    // No response yet. Never sent on the wire.
+    | none: usize = 0
+    | ok: usize = 200
+    | bad_request: usize = 400
+    | unauthorized: usize = 401
+    | forbidden: usize = 403
+    | not_found: usize = 404
+    | method_not_allowed: usize = 405
+    | payload_too_large: usize = 413
+    | unsupported_media_type: usize = 415
+    | unprocessable_content: usize = 422
+    | too_many_requests: usize = 429
+    | request_header_fields_too_large: usize = 431
+    | internal_server_error: usize = 500
+    | bad_gateway: usize = 502
+    | gateway_timeout: usize = 504
+}
+
+// Unknown codes have no known reason phrase.
+http_reason*: (status: usize) Slice<u8>
+
+// Append a complete HTTP/1.1 response. headers contains trusted, complete
+// CRLF-prefixed header lines without the final blank line. An empty charset
+// leaves the Content-Type value unchanged. A failed append may leave a prefix.
+append_http_response* = <A: AllocatorTrait>(out: MutPtr<DynVec<A>>, status: usize,
+    mime: Slice<u8>, charset: Slice<u8>, headers: Slice<u8>, body: Slice<u8>) bool {
+    append_text(out, "HTTP/1.1 ") && append_usize(out, status) && append_text(out, " ") &&
+        append_text(out, http_reason(status)) &&
+        append_text(out, "\r\nContent-Type: ") && append_text(out, mime) &&
+        (charset.len() == 0 || (append_text(out, "; charset=") && append_text(out, charset))) &&
+        append_text(out, "\r\nContent-Length: ") && append_usize(out, body.len()) &&
+        append_text(out, headers) && append_text(out, "\r\n\r\n") && append_text(out, body)
+}
+
+// Byte offsets into the supplied request. An absent header has begin == 0.
+HttpField* = { begin*: usize, end*: usize }
+
+HttpFieldTrait*<T> = {
+    equals: (self: T, bytes: Slice<u8>, expected: Slice<u8>) bool,
+    number_is: (self: T, bytes: Slice<u8>, expected: usize) bool,
+    media_is: (self: T, bytes: Slice<u8>, expected: Slice<u8>) bool
+}
+
+HttpField.impl(HttpFieldTrait, {
+    equals*: (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool,
+    number_is*: (self: HttpField, bytes: Slice<u8>, expected: usize) bool,
+    // Match the lower-case type/subtype, ignoring parameters.
+    media_is*: (self: HttpField, bytes: Slice<u8>, expected: Slice<u8>) bool
+})
+
+HttpRequest* = {
+    method*: HttpField, path*: HttpField, host*: HttpField, origin*: HttpField,
+    authorization*: HttpField, content_type*: HttpField, body*: usize, has_length*: bool, length*: usize,
+}
+
+HttpParse* = | Incomplete | HeaderTooLarge | BadMethod | DuplicateAuthority | Malformed | Complete: HttpRequest
+
+// Parse an HTTP/1.0 or HTTP/1.1 request head with an origin-form target.
+// Complete gives the body offset even when payload bytes have not arrived yet.
+// Only fixed-length framing is supported, with up to nine Content-Length digits.
+parse_http*: (bytes: Slice<u8>, max_header: usize) HttpParse

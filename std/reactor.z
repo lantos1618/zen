@@ -1,0 +1,13 @@
+// Resume after the previous winner so a busy socket cannot starve messages.
+ready = (cursor: MutPtr<Cursor>, slot: usize) ActorEvent {
+    cursor.replace(Cursor(first: slot + 1));
+    slot == 0 ? ActorEvent.Message()
+    ActorEvent.Ready(slot - 1)
+}
+
+advance_cursor = (cursor: MutPtr<Cursor>, event: Event) ActorEvent {
+    event ?
+        | .Ready(slot) => ready(cursor, slot)
+        | .Timeout => ActorEvent.Timeout()
+        | .Failed => ActorEvent.Failed()
+}

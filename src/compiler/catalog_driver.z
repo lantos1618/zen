@@ -1,0 +1,206 @@
+{strndup} = @pkg.local.posix
+{ImportScope} = @pkg.local.ast_target
+{TargetOs} = @pkg.local.build
+{catalog_start, catalog_find, catalog_add, catalog_identify, catalog_finish, catalog_memory,
+ catalog_staged, catalog_error, import_path} = @pkg.local.catalog_host
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+{ReadKind, parse_source} = @pkg.local.file_driver
+{borrow_interface, identify_file, adjacent_header} = @pkg.local.file_host
+{native_stat} = @pkg.local.native_host
+{FileIdentity, OutputFile, same_file} = @pkg.local.output_file
+{source_buffer_extend, release_source} = @pkg.local.package_host
+{matches, message, stream, close_stream, source_file, unknown_file, package_file_text, package_file_rows} = @pkg.local.package_io
+{package_source, require_standard} = @pkg.local.package_sources
+{raw_slice, raw_string, raw_address, raw_free} = @pkg.local.zen_host_memory
+{SourceImport, import_start, next_source_import, append_catalog_rows, catalog_capacity} = @pkg.local.zen_host_parse
+{std_root} = @pkg.local.zen_host_std
+
+Catalog = {
+    | input = "source\0"
+    | allocate = "zen-compiler: could not allocate the interface CST catalog\n"
+    | path = "zen-compiler: could not allocate an interface path\n"
+    | entry = "zen-compiler: could not allocate an interface entry\n"
+}
+
+// A pooled builder reuses a scratch snapshot at offset zero. A standalone
+// catalog accumulates relocated rows after its synthetic root.
+append_interface = (catalog: MutPtr<DriverSource>, name: Slice<u8>, file: Ptr<DriverSource>,
+                    sibling: bool) Res<Span> {
+    start = catalog.buffer.length;
+    text = raw_slice(file.buffer.bytes, file.buffer.length);
+    (!source_buffer_extend(catalog.buffer, name) || !source_buffer_extend(catalog.buffer, text)) ? Res.None()
+    module = Span(begin: start, end: start + name.len());
+    rows = raw_slice(file.snapshot, file.length);
+    end = append_catalog_rows(catalog.snapshot, catalog.length, rows, module, catalog.buffer.length, sibling);
+    catalog.replace(DriverSource(alignment: catalog.alignment, buffer: catalog.buffer, snapshot: catalog.snapshot,
+        length: end, identity: catalog.identity, borrowed: catalog.borrowed, interfaces: catalog.interfaces));
+    Res.Some(module)
+}
+
+Budget = { remaining: usize }
+Loader = {
+    directory: usize, input: usize, root: usize, package: usize, cache: usize, note: usize,
+    output: OutputFile, source: FileIdentity, header: FileIdentity, os: TargetOs,
+    catalog:: DriverSource, budget:: Budget,
+}
+Requester = { path: usize, identity: FileIdentity, dependency: bool, standard: bool }
+Request = {
+    path: usize, identity: FileIdentity, span: Span, note: usize,
+
+    fail = (self: Request, code: DiagnosticCode, target: usize) bool {
+        catalog_error(self.note, self.path, self.span, diagnostic_message(code), target)
+    },
+}
+
+Interface = { path: usize, entry: usize, sibling: bool, standard: bool }
+
+add_failure = (path: usize) bool {
+    message("zen-compiler: could not add ");
+    message(raw_string(path));
+    message(" to the interface catalog\n")
+}
+
+self_import = (loader: MutPtr<Loader>, request: Request, target: FileIdentity) bool {
+    same_file(request.identity, target) || same_file(loader.header, target) || same_file(loader.source, target)
+}
+
+// A file identity can be reached via several different symlinks or aliases.
+// Check every edge, including hits in either batch cache.
+check_target = (loader: MutPtr<Loader>, request: Request, item: Interface, target: FileIdentity) bool {
+    self_import(loader, request, target) ? request.fail(DiagnosticCode.SelfImport(), 0)
+    catalog_identify(item.entry, target) || request.fail(DiagnosticCode.CyclicInterfaceImport(), item.path)
+}
+
+borrow_staged = (loader: MutPtr<Loader>, source: MutPtr<DriverSource>, path: usize) bool {
+    info = native_stat(-1, path);
+    !info.regular ? false
+    identity = FileIdentity(device: info.device, inode: info.inode, known: true, memory: 0);
+    same_file(loader.output.identity, identity) ? false
+    source.replace(source_file(identity));
+    borrow_interface(loader.cache, source)
+}
+
+read_interface = (loader: MutPtr<Loader>, request: Request, item: Interface, source: MutPtr<DriverSource>) bool {
+    cache = loader.cache;
+    cache != 0 && catalog_memory(cache, item.path, source) ? {
+        source.snapshot == 0 ? request.fail(DiagnosticCode.InterfaceNotReady(), item.path)
+        check_target(loader, request, item, source.identity)
+    }
+    staged :: usize = cache == 0 ? | true => 0 | false => catalog_staged(cache, item.path);
+    staged != 0 && borrow_staged(loader, source, staged) ? check_target(loader, request, item, source.identity)
+    path = staged != 0 ? | true => staged | false => item.path;
+    file = stream(path, "rb\0");
+    file == 0 && item.sibling ? request.fail(DiagnosticCode.SiblingSourceOpenFailed(), item.path)
+    file == 0 ? request.fail(DiagnosticCode.InterfaceOpenFailed(), item.path)
+    identity = identify_file(file);
+    source.replace(source_file(identity));
+    ok = check_target(loader, request, item, identity) && parse_source(file, item.path, loader.output, source, cache, ReadKind.Source());
+    close_stream(file);
+    ok
+}
+
+unpaired = (request: Request, path: usize) bool {
+    adjacent_header(path) ? .Some(header) => {
+        header == 0 ? true
+        request.fail(DiagnosticCode.PairedSiblingRequiresInterfaces(), header);
+        raw_free(header);
+        false
+    }
+    request.fail(DiagnosticCode.PairedSiblingRequiresInterfaces(), 0)
+}
+
+visit = (loader: MutPtr<Loader>, request: Request, item: Interface, source: DriverSource) bool {
+    // Count active ancestors too. Their rows follow all their dependencies.
+    loader.budget.remaining < source.length ? add_failure(item.path)
+    loader.budget.replace(Budget(remaining: loader.budget.remaining - source.length));
+    item.sibling && !unpaired(request, item.path) ? false
+    from = Requester(path: item.path, identity: source.identity, dependency: true, standard: item.standard);
+    !discover(loader, from, source) ? false
+    catalog_finish(loader.cache, loader.catalog, item.entry, source, item.sibling) || add_failure(item.path)
+}
+
+load_interface = (loader: MutPtr<Loader>, request: Request, item: Interface) bool {
+    source ::= source_file(unknown_file());
+    loaded = read_interface(loader, request, item, source) && visit(loader, request, item, source);
+    release_source(source);
+    loaded
+}
+
+bind = (loader: MutPtr<Loader>, request: Request, name: Slice<u8>, path: usize, standard: bool) bool {
+    path == 0 ? message(Catalog.path)
+    found = catalog_find(loader.catalog, name);
+    found.path != 0 ? {
+        collision = found.standard != standard || !matches(raw_string(found.path), raw_string(path));
+        raw_free(path);
+        collision ? request.fail(DiagnosticCode.InterfaceNameCollision(), found.path)
+        self_import(loader, request, found.identity) ? request.fail(DiagnosticCode.SelfImport(), 0)
+        !found.loading || request.fail(DiagnosticCode.CyclicInterfaceImport(), found.path)
+    }
+    entry = catalog_add(loader.catalog, path, standard, name);
+    entry == 0 ? { raw_free(path); message(Catalog.entry) }
+    item = Interface(path: path, entry: entry, sibling: loader.directory == 0 && !standard, standard: standard);
+    load_interface(loader, request, item) &&
+        (!standard || loader.package == 0 || loader.directory == 0 || require_standard(loader.package, name))
+}
+
+resolve = (loader: MutPtr<Loader>, from: Requester, text: Slice<u8>, imported: SourceImport) bool {
+    span = imported.module;
+    request = Request(path: from.path, identity: from.identity, span: span, note: loader.note);
+    imported.invalid ? request.fail(DiagnosticCode.InvalidModuleSelection(), 0)
+    standard = imported.scope == ImportScope.standard.as_usize();
+    remote = loader.package != 0 && loader.directory == 0 && imported.scope == ImportScope.remote.as_usize();
+    from.dependency && !standard && (from.standard || (loader.directory == 0 && !remote)) ?
+        request.fail(DiagnosticCode.InvalidDependencyImport(), 0)
+    directory = standard ? | true => std_root() | false => loader.directory;
+    standard && directory == 0 ? request.fail(DiagnosticCode.StandardLibraryUnavailable(), 0)
+    !standard && loader.package == 0 && imported.scope != ImportScope.local.as_usize() ? request.fail(DiagnosticCode.PackageImportRequiresTarget(), 0)
+    (!imported.sibling || !(span.begin < span.end) || text.len() < span.end) ? request.fail(DiagnosticCode.InvalidSiblingImport(), 0)
+    name = raw_slice(raw_address(text) + span.begin, span.end - span.begin);
+    remote ? {
+        product = package_source(loader.package, from.path, name);
+        product == 0 ? request.fail(DiagnosticCode.PackageImportRequiresTarget(), 0)
+        bind(loader, request, name, strndup(product, raw_string(product).len()), false)
+    }
+    bind(loader, request, name, import_path(directory, loader.input, loader.root, name), standard)
+}
+
+advance = (loader: MutPtr<Loader>, from: Requester, text: Slice<u8>, item: SourceImport) usize {
+    resolve(loader, from, text, item) ? item.next
+    0
+}
+
+discover = (loader: MutPtr<Loader>, from: Requester, source: DriverSource) bool {
+    text = package_file_text(source);
+    rows = package_file_rows(source);
+    at ::= import_start();
+    while(at < rows.len(), {
+        next = next_source_import(text, rows, at, loader.os);
+        at = next ?
+            | .Some(item) => advance(loader, from, text, item)
+            | .None => rows.len();
+        at == 0 ? false
+    });
+    true
+}
+
+has_import = (source: DriverSource, os: TargetOs) bool {
+    next_source_import(package_file_text(source), package_file_rows(source), import_start(), os) ?
+        | .Some(item) => true | .None => false
+}
+
+load_imports = (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, note: usize) bool {
+    os = options.build.target_os;
+    standalone = options.directory == 0;
+    standalone && (options.input == 0 || options.cache != 0 ||
+        (!has_import(input.source, os) && !has_import(input.header, os))) ? true
+    !catalog_start(options.cache, input.catalog, standalone) ? message(Catalog.allocate)
+    loader ::= Loader(directory: options.directory, input: options.input, root: options.source_root, package: options.package,
+        cache: options.cache, note: note, output: options.destination, source: input.source.identity,
+        header: input.header.identity, os: os, catalog: input.catalog, budget: Budget(remaining: catalog_capacity() - import_start()));
+    path = options.input == 0 ? | true => raw_address(Catalog.input) | false => options.input;
+    source = Requester(path: path, identity: input.source.identity, dependency: false, standard: false);
+    header = Requester(path: options.header.address, identity: input.header.identity, dependency: false, standard: false);
+    ok = discover(loader, source, input.source) && discover(loader, header, input.header);
+    input.catalog.replace(loader.catalog);
+    ok
+}

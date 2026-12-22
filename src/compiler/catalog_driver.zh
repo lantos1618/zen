@@ -1,0 +1,6 @@
+{DriverSource, CompilerOptions, ModuleInput} = @pkg.local.package_host
+{Span} = @pkg.local.syntax
+
+append_interface*: (catalog: MutPtr<DriverSource>, name: Slice<u8>, file: Ptr<DriverSource>,
+                    sibling: bool) Res<Span>
+load_imports*: (options: MutPtr<CompilerOptions>, input: MutPtr<ModuleInput>, note: usize) bool

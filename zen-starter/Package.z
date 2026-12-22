@@ -1,0 +1,3 @@
+starter = StaticLibrary(source: "src/main.z", header: "src/main.zh")
+
+triage = Executable(source: "src/cli.z", dependencies: [starter])

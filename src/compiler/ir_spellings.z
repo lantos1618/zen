@@ -1,0 +1,84 @@
+{IrWriter, IrReader} = @pkg.local.ir_wire
+{Index, new_index} = @pkg.local.index
+{SystemAllocator, DynVec} = @pkg.local.mem
+{SourceFile, ModuleSources} = @pkg.local.signature_table
+{Span} = @pkg.local.syntax
+
+ActiveFile* = { kind: SourceFile }
+
+spellings* = (mem: SystemAllocator) Spellings {
+    Spellings(local: new_index(mem), header: new_index(mem), imports: new_index(mem),
+        active: ActiveFile(kind: SourceFile.Local()))
+}
+
+// The three offsets are independent. Body refers to the current definition.
+Spellings* = {
+    local:: Index, header:: Index, imports:: Index, active:: ActiveFile,
+
+    select* = (self: MutPtr<Spellings>, file: SourceFile) void {
+        self.active.replace(ActiveFile(kind: file));
+    },
+    add* = (self: MutPtr<Spellings>, file: SourceFile, name: Span) bool {
+        name.begin == name.end ? true
+        name.end < name.begin ? false
+        file ?
+            | .Local => self.local.add(name.begin, name.end)
+            | .Header => self.header.add(name.begin, name.end)
+            | .Interface => self.imports.add(name.begin, name.end)
+            | .Body => self.add(self.active.kind, name)
+    },
+    write* = (self: MutPtr<Spellings>, out: MutPtr<IrWriter>, sources: ModuleSources) bool {
+        self.local.sort() && self.header.sort() && self.imports.sort() &&
+            write_names(out, self.local, sources.local.text) && write_names(out, self.header, sources.header.text) &&
+            write_names(out, self.imports, sources.interface.text)
+    },
+    release* = (self: Spellings) void { self.local.release(); self.header.release(); self.imports.release() },
+}
+
+// Original offsets are binding identities in text IR and WAT. Retain just
+// the referenced lexemes, skip overlaps, and encode all gaps as distances.
+// A zero token length terminates each of the three streams.
+write_names = (out: MutPtr<IrWriter>, spans: Ptr<Index>, text: Slice<u8>) bool {
+    i :: usize = 0;
+    end :: usize = 0;
+    while(i < spans.len(), {
+        token = spans.at(i);
+        begin = end < token.key ? | true => token.key | false => end;
+        begin < token.value && !write_token(out, text, begin, token.value, end) ? false
+        end = end < token.value ? | true => token.value | false => end;
+        i = i + 1;
+    });
+    out.word(0)
+}
+
+write_token = (out: MutPtr<IrWriter>, text: Slice<u8>, begin: usize, end: usize, previous: usize) bool {
+    out.word(end - begin) && out.word(begin - previous) && out.range(text, begin, end - begin)
+}
+
+Padding = {
+    | block = "                                                                "
+    | max_offset: usize = 0xffffffff
+}
+
+pad = (out: MutPtr<DynVec<SystemAllocator>>, gap: usize) bool {
+    n ::= gap;
+    while(!(n < Padding.block.len()), {
+        !out.append_range_into(Padding.block, 0, Padding.block.len()) ? false
+        n = n - Padding.block.len();
+    });
+    out.append_range_into(Padding.block, 0, n)
+}
+
+read_names* = (reader: MutPtr<IrReader>, out: MutPtr<DynVec<SystemAllocator>>) bool {
+    offset :: usize = 0;
+    n ::= reader.count();
+    while(n != 0, {
+        gap = reader.word();
+        token = reader.take(n);
+        (!reader.ok() || Padding.max_offset - offset < gap || Padding.max_offset - offset - gap < n ||
+            !pad(out, gap) || !out.append_range_into(reader.data, token.begin, n)) ? false
+        offset = offset + gap + n;
+        n = reader.count();
+    });
+    reader.ok()
+}

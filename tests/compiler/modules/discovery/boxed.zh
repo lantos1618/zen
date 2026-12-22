@@ -1,0 +1,3 @@
+Boxed*<T> = { item*: T }
+
+make_boxed* = <T>(item: T) Boxed<T> { missing_item }

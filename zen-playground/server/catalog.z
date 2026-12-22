@@ -1,0 +1,151 @@
+{SystemAllocator, DynVec, dyn_vec, system_allocator} = @pkg.std.mem
+{AsciiTrait} = @pkg.std.ascii
+{append_text, append_bytes} = @pkg.std.io
+{equal, equal_range} = @pkg.std.bytes
+{read_file, map_input, output_bytes} = @pkg.std.process
+{quoted} = @pkg.std.json
+{Head} = @pkg.local.http_policy
+{HttpStatus, HttpField, HttpFieldTrait} = @pkg.std.http
+{respond, artifact, problem, page} = @pkg.local.reply
+
+Catalog* = {
+    | examples = "/examples/"
+    | previews = "/previews/"
+    | default_project = "examples/helloworld"
+    | public_root = "public"
+    | compile = "/compile"
+    | inspect = "inspect/"
+    | limit: usize = 2097152
+    | missing = "Unknown resource."
+}
+
+// Each request names one discovered project or one immutable preview.
+// No separators, dot segments, escapes or query strings enter a path component.
+directory_end* = (head: Head, data: Slice<u8>, prefix: Slice<u8>) usize {
+    start = head.path_begin + prefix.len();
+    !(start < head.path_end) || !equal_range(data, head.path_begin, start, prefix) ? 0
+    starter = equal(prefix, Catalog.examples);
+    i ::= start;
+    while(i < head.path_end && data[i] != '/', {
+        c = data[i];
+        (starter && c.is_ascii_upper()) || !(c.is_ascii_alphanumeric() || c == '-') ? 0
+        i = i + 1;
+    });
+    i == start ? 0
+    i
+}
+
+// Private snapshot reads are reserved for the server's build and editor.
+asset* = (root: Slice<u8>, name: Slice<u8>) Slice<u8> {
+    path ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = append_text(path, root) && append_text(path, "/") && append_text(path, name) &&
+        map_input(path.slice(), Catalog.limit);
+    path.release();
+    !ok ? ""
+    output_bytes()
+}
+
+source = (body: MutPtr<DynVec<SystemAllocator>>, root: Slice<u8>, name: Slice<u8>) bool {
+    quoted(body, name) && append_text(body, ":") && quoted(body, asset(root, name))
+}
+
+source_list = (body: MutPtr<DynVec<SystemAllocator>>, root: Slice<u8>, names: Slice<u8>) bool {
+    !append_text(body, "{") ? false
+    start :: usize = 0;
+    while(start < names.len(), {
+        end ::= start;
+        while(end < names.len() && names[end] != '\n', { end = end + 1; });
+        end == start || (start != 0 && !append_text(body, ",")) ? false
+        name ::= dyn_vec<SystemAllocator>(system_allocator());
+        ok = append_bytes(name, names, start, end - start) &&
+            source(body, root, name.slice());
+        name.release();
+        !ok ? false
+        start = end + 1;
+    });
+    append_text(body, "}")
+}
+
+project = (out: MutPtr<DynVec<SystemAllocator>>, root: Slice<u8>) bool {
+    // read_file lends a mapping until the next read. Own the list while reading its members.
+    names ::= dyn_vec<SystemAllocator>(system_allocator());
+    body ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = append_text(names, asset(root, ".modules")) && source_list(body, root, names.slice()) &&
+        respond(out, HttpStatus.ok, "application/json", body.slice());
+    names.release();
+    body.release();
+    ok
+}
+
+missing* = (out: MutPtr<DynVec<SystemAllocator>>) bool { problem(out, HttpStatus.not_found, Catalog.missing) }
+
+inspection_target* = (bytes: Slice<u8>, field: HttpField) bool {
+    field.equals(bytes, "js") || field.equals(bytes, "ir") || field.equals(bytes, "backend-ir") ||
+        field.equals(bytes, "c") || field.equals(bytes, "wat") || field.equals(bytes, "mac-arm64") ||
+        field.equals(bytes, "zh")
+}
+
+// Inspection text never runs as script. The directory shares the lifetime
+// of the corresponding public build, including its eviction after 32 runs.
+inspection = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>, start: usize) bool {
+    target = HttpField(begin: start + Catalog.inspect.len(), end: head.path_end);
+    !(target.equals(data, "web") || inspection_target(data, target)) ? missing(out)
+    path ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = append_text(path, Catalog.public_root) && append_bytes(path, data, head.path_begin, start - head.path_begin) &&
+        append_text(path, ".") && append_text(path, Catalog.inspect);
+    directory = path.len();
+    name = ok && append_bytes(path, data, target.begin, target.end - target.begin);
+    found = name && map_input(path.slice(), Catalog.limit);
+    failed = name && !found && append_text(path, ".error") && map_input(path.slice(), Catalog.limit);
+    // A shared diagnostic can precede individual web outputs while a
+    // separately selected macOS implementation still succeeds.
+    fallback ::= path.truncate_bytes(directory);
+    shared = name && !found && !failed && append_text(fallback, "web.error") && map_input(fallback.slice(), Catalog.limit);
+    fallback.release();
+    failed || shared ? respond(out, HttpStatus.unprocessable_content, "text/plain", output_bytes())
+    !found ? missing(out)
+    respond(out, HttpStatus.ok, "text/plain", output_bytes())
+}
+
+// Match the graph's flat output names. The last suffix selects the media
+// type only. A file is public precisely when it exists in the product tree.
+serve = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>, start: usize) bool {
+    !(start < head.path_end) || data[start] == '.' ? missing(out)
+    start + Catalog.inspect.len() < head.path_end && equal_range(data, start, start + Catalog.inspect.len(), Catalog.inspect) ?
+        inspection(out, head, data, start)
+    ext ::= head.path_end;
+    i ::= start;
+    while(i < head.path_end, {
+        c = data[i];
+        !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') ? missing(out)
+        ext = c == '.' ? | true => i + 1 | false => ext;
+        i = i + 1;
+    });
+    path ::= dyn_vec<SystemAllocator>(system_allocator());
+    ok = append_text(path, Catalog.public_root) && append_bytes(path, data, head.path_begin, head.path_end - head.path_begin) &&
+        map_input(path.slice(), Catalog.limit);
+    path.release();
+    !ok ? missing(out)
+    artifact(out, data, HttpField(begin: ext, end: head.path_end), output_bytes())
+}
+
+example* = (out: MutPtr<DynVec<SystemAllocator>>, head: Head, data: Slice<u8>) bool {
+    slug = directory_end(head, data, Catalog.examples);
+    slug == 0 ? {
+        preview = directory_end(head, data, Catalog.previews);
+        preview == 0 ? missing(out)
+        serve(out, head, data, preview + 1)
+    }
+    slug != head.path_end && !equal_range(data, slug, head.path_end, "/project.json") ? serve(out, head, data, slug + 1)
+    root ::= dyn_vec<SystemAllocator>(system_allocator());
+    start = head.path_begin + 1;
+    ok = append_bytes(root, data, start, slug - start) && editor(out, root.slice(), slug != head.path_end);
+    root.release();
+    ok
+}
+
+editor = (out: MutPtr<DynVec<SystemAllocator>>, root: Slice<u8>, manifest: bool) bool {
+    asset(root, "build.z").len() == 0 ? missing(out)
+    manifest ? project(out, root)
+    page(out, read_file("index.html", Catalog.limit), equal(root, "examples/mini-pi"))
+}

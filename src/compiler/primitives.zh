@@ -1,0 +1,72 @@
+{Span} = @pkg.local.syntax
+{SystemAllocator} = @pkg.local.mem
+
+TypeId* = { index*: usize }
+
+BinaryOp* =
+    | Equal
+    | NotEqual
+    | LessThan
+    | BitAnd
+    | BitOr
+    | Add
+    | Subtract
+    | Multiply
+    | Remainder
+    | Divide
+
+TypeCode* = {
+    | byte: usize = 1
+    | word: usize = 2
+    | bool: usize = 3
+    | usize: usize = 4
+    | u32: usize = 5
+    | u64: usize = 6
+    | i8: usize = 7
+    | i16: usize = 8
+    | i32: usize = 9
+    | i64: usize = 10
+    | isize: usize = 11
+    | f32: usize = 12
+    | f64: usize = 13
+    | slice: usize = 14
+    | owned_address: usize = 15
+    | unit: usize = 16
+    | first_arena_type: usize = 17
+    | optional_word: usize = 17
+    | optional_address: usize = 18
+    | optional_usize: usize = 19
+    | optional_unit: usize = 20
+    | first_record: usize = 21
+}
+
+no_type*: () TypeId
+read_scalar_type*: (source: Slice<u8>, span: Span) TypeId
+
+// IEEE leading bit, exponent bias and trailing significand width.
+FloatFormat* = { hidden*: usize, bias*: usize, fraction*: usize }
+ScalarTypeTrait*<T> = {
+    is_unsigned: (self: T) bool,
+    is_signed: (self: T) bool,
+    is_float: (self: T) bool,
+    integer_limit: (self: T) usize,
+    scalar_bits: (self: T) usize,
+    scalar_name: (self: T) Slice<u8>,
+    scalar_c_type: (self: T) Slice<u8>,
+    decimal_format: (self: T) FloatFormat
+}
+
+TypeId.impl(ScalarTypeTrait, {
+    is_unsigned*: (self: TypeId) bool,
+    is_signed*: (self: TypeId) bool,
+    is_float*: (self: TypeId) bool,
+    integer_limit*: (self: TypeId) usize,
+    scalar_bits*: (self: TypeId) usize,
+    scalar_name*: (self: TypeId) Slice<u8>,
+    scalar_c_type*: (self: TypeId) Slice<u8>,
+    decimal_format*: (self: TypeId) FloatFormat
+})
+
+negative_bits*: (magnitude: usize) usize
+negative_magnitude*: (value: usize) usize
+decimal_bits*: (allocator: SystemAllocator, source: Slice<u8>, span: Span, point: usize, ty: TypeId) Res<usize>

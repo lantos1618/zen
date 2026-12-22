@@ -1,0 +1,101 @@
+{reject_adapter, BackendTrait, EmitScope, ImportAdapter, Dependencies, Definition} = @pkg.local.backend
+{BuildOptions, Arm64Options} = @pkg.local.build
+{compiler_text_buffer, CompilerTextBuffer} = @pkg.local.compiler_text
+{arm_selector, ArmSelector} = @pkg.local.emit_arm64_select
+{write_assembly, write_object_code, assembly_export, assembly_constants, object_export} = @pkg.local.emit_arm64_code
+{mach_object, MachObject} = @pkg.local.emit_macho_object
+{Artifact} = @pkg.local.artifact
+{CompileError, DiagnosticCode, error_at} = @pkg.local.diagnostic
+{SignatureTable, CheckedSignature} = @pkg.local.signature_table
+{LoweredBody} = @pkg.local.ir
+
+MacArm64* = { scope: EmitScope, selector: ArmSelector, writer:: CompilerTextBuffer }
+
+MacObject* = { scope: EmitScope, selector: ArmSelector, object:: MachObject }
+
+Assembly = { | text_section = ".text\n" }
+
+new_MacArm64* = (scope: EmitScope, table: Ptr<SignatureTable>) MacArm64 {
+    MacArm64(scope: scope, selector: arm_selector(table, scope.build.arm64_options()),
+        writer: compiler_text_buffer(table.mem()).append_text(Assembly.text_section))
+}
+
+new_MacObject* = (scope: EmitScope, table: Ptr<SignatureTable>) MacObject {
+    debug = scope.build.debug && !scope.embedded();
+    length :: usize = debug ? | true => table.sources().path.len() | false => 0;
+    MacObject(scope: scope, selector: arm_selector(table, scope.build.arm64_options()), object: mach_object(table.mem(), length))
+}
+
+// Foreign functions have no Zen body to select. Only their public definitions
+// need a forwarding entry point. Private calls already target the native name.
+next_export = (table: Ptr<SignatureTable>, deps: Ptr<Dependencies>, start: usize) Definition {
+    slot ::= start;
+    count = deps.count(table);
+    while(slot < count, {
+        index = deps.index(slot);
+        fn = table.at(index);
+        fn.native.symbol.end != 0 && fn.has_link_name() && deps.scope.exports(table, index) ?
+            Definition(index: index, next: slot + 1, done: false)
+        slot = slot + 1;
+    });
+    Definition(index: 0, next: slot, done: true)
+}
+
+MacArm64.impl(BackendTrait, {
+    include_callees* = (self: Ptr<MacArm64>) bool { true },
+    supports* = (self: Ptr<MacArm64>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
+        self.selector.supports(index, body)
+    },
+
+    emit* = (self: MutPtr<MacArm64>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        exported = self.scope.exports(table, index);
+        self.selector.select(index, body, false) ?
+            | .Ok(code) => write_assembly(self.writer, code, body, exported)
+            | .Err(error) => Res.Some(error)
+    },
+
+    finish* = (self: MacArm64, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        deps.unsupported_import(table, ImportAdapter.Direct()) ? .Some(error) => reject_adapter<MacArm64>(self, error)
+        self.selector.release();
+        writer ::= self.writer;
+        item ::= next_export(table, deps, 0);
+        while(!item.done, {
+            writer = assembly_export(writer, table, item.index);
+            item = next_export(table, deps, item.next);
+        });
+        assembly_constants(writer, deps.constants()).finish()
+    },
+
+    release* = (self: MacArm64) void { self.selector.release(); self.writer.release() }
+})
+
+MacObject.impl(BackendTrait, {
+    include_callees* = (self: Ptr<MacObject>) bool { true },
+    supports* = (self: Ptr<MacObject>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
+        self.selector.supports(index, body)
+    },
+
+    emit* = (self: MutPtr<MacObject>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        exported = self.scope.exports(table, index);
+        self.selector.select(index, body, true) ?
+            | .Ok(code) => write_object_code(self.object, code, body, exported)
+            | .Err(error) => Res.Some(error)
+    },
+
+    finish* = (self: MacObject, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        deps.unsupported_import(table, ImportAdapter.Direct()) ? .Some(error) => reject_adapter<MacObject>(self, error)
+        self.selector.release();
+        object ::= self.object;
+        item ::= next_export(table, deps, 0);
+        while(!item.done, {
+            !object_export(object, table, item.index) ? {
+                object.release();
+                Res.Err(error_at(DiagnosticCode.ObjectEmissionFailed(), table.at(item.index).name))
+            }
+            item = next_export(table, deps, item.next);
+        });
+        object.finish(table.sources().path)
+    },
+
+    release* = (self: MacObject) void { self.selector.release(); self.object.release() }
+})

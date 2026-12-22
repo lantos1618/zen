@@ -1,0 +1,58 @@
+{empty_span} = @pkg.local.syntax
+{NamedTypeApplication, read_named_type_application} = @pkg.local.ast_types
+
+read_specialization_parameter = (ast: Ptr<ModuleAst>, declaration: usize) Res<SpecializationParameter> {
+    read_specialization_parameters(ast, ast.type_parameters(declaration))
+}
+
+read_specialization_parameters = (ast: Ptr<ModuleAst>, list: usize) Res<SpecializationParameter> {
+    (ast.count(list) != 1) ? Res.None()
+    parameter = ast.first(list);
+    name = ast.span(ast.name(parameter));
+    bound = ast.bound(parameter);
+    (bound == ast.len()) ? Res.Some(SpecializationParameter(name: name, trait: empty_span()))
+    trait = ast.first(bound);
+    (ast.count(bound) != 1 || !ast.is_identifier(trait)) ? Res.None()
+    Res.Some(SpecializationParameter(name: name, trait: ast.span(trait)))
+}
+
+find_specialized_record = (header: Ptr<ImplSource>, applied: NamedTypeApplication) Res<Specialization> {
+    ast = header.ast;
+    key = header.find_aggregate(applied.name);
+    (key == ast.len()) ? Res.None()
+    declared = ast.name(key);
+    name = ast.span(ast.name(declared));
+    read_specialization_parameter(ast, declared) ? .Some(parameter) =>
+        Res.Some(Specialization(record: name, parameter: parameter.name, trait: parameter.trait, argument: applied.argument,
+            imported: false, argument_source: ArgumentSource.Header()))
+    Res.None()
+}
+
+select_specialization = (header: Ptr<ImplSource>) Res<Specialization, CompileError> {
+    ast = header.ast;
+    key ::= ast.first(0);
+    while(key < ast.len(), {
+        find_result_request(header, ast.value(key)) ? .Some(request) => check_specialization(header, request)
+        key = ast.next(key);
+    });
+    Res.Ok(no_specialization())
+}
+
+find_result_request = (header: Ptr<ImplSource>, signature: usize) Res<Specialization> {
+    ast = header.ast;
+    !ast.is_signature(signature) ? Res.None()
+    read_named_type_application(ast, ast.result(signature)) ? .Some(application) => find_specialized_record(header, application)
+    Res.None()
+}
+
+no_specialization = () Specialization {
+    empty = empty_span();
+    Specialization(record: empty, parameter: empty, trait: empty, argument: empty,
+        imported: false, argument_source: ArgumentSource.Header())
+}
+
+check_specialization = (header: Ptr<ImplSource>, specialization: Specialization) Res<Specialization, CompileError> {
+    (specialization.trait.end == 0) ? Res.Ok(specialization)
+    header.check_trait_bound(specialization.argument, specialization.trait) ? .Some(error) => Res.Err(error)
+    Res.Ok(specialization)
+}

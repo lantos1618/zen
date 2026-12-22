@@ -1,0 +1,103 @@
+{SystemAllocator, DynVec, dyn_vec} = @pkg.local.mem
+{Span, empty_span} = @pkg.local.syntax
+
+// Unsigned, most significant group first. A byte below 128 ends the word.
+// Emit one byte at a time so no host struct, pointer or padding crosses the ABI.
+Group = {
+    | radix: usize = 128
+    | last: usize = 127
+    | prefix_limit: usize = 0x1ffffffffffffff
+    | byte_limit: usize = 256
+}
+Octet = { value: usize }
+
+ir_writer* = (mem: SystemAllocator) IrWriter { IrWriter(data: dyn_vec<SystemAllocator>(mem)) }
+
+IrWriter* = {
+    data:: DynVec<SystemAllocator>,
+
+    literal* = (self: MutPtr<IrWriter>, value: usize) bool {
+        octet = Octet(value: value);
+        value < Group.byte_limit && self.data.append_range_into(record_bytes<Octet>(octet), 0, 1)
+    },
+    byte* = (self: MutPtr<IrWriter>, value: u8) bool { self.literal(value.as_usize()) },
+
+    prefix = (self: MutPtr<IrWriter>, value: usize) bool {
+        (value < Group.radix || self.prefix(value / Group.radix)) &&
+            self.literal((value & Group.last) | Group.radix)
+    },
+    word* = (self: MutPtr<IrWriter>, value: usize) bool {
+        (value < Group.radix || self.prefix(value / Group.radix)) && self.literal(value & Group.last)
+    },
+    span* = (self: MutPtr<IrWriter>, value: Span) bool { self.word(value.begin) && self.word(value.end) },
+    text* = (self: MutPtr<IrWriter>, source: Slice<u8>, value: Span) bool {
+        value.end < value.begin ? false
+        count = value.end - value.begin;
+        self.word(count) && self.data.append_range_into(source, value.begin, count)
+    },
+    range* = (self: MutPtr<IrWriter>, source: Slice<u8>, start: usize, count: usize) bool {
+        self.data.append_range_into(source, start, count)
+    },
+    append* = (self: MutPtr<IrWriter>, source: Slice<u8>) bool {
+        self.data.append_range_into(source, 0, source.len())
+    },
+    len* = (self: MutPtr<IrWriter>) usize { self.data.len() },
+    finish* = (self: IrWriter) DynVec<SystemAllocator> { self.data },
+    release* = (self: IrWriter) void { self.data.release() },
+}
+
+Position* = { offset: usize, failed: bool }
+
+ir_reader* = (data: Slice<u8>, offset: usize) IrReader {
+    IrReader(data: data, cursor: Position(offset: offset, failed: data.len() < offset))
+}
+
+IrReader* = {
+    data*: Slice<u8>, cursor:: Position,
+
+    ok* = (self: MutPtr<IrReader>) bool { !self.cursor.failed },
+    position* = (self: MutPtr<IrReader>) usize { self.cursor.offset },
+    remaining* = (self: MutPtr<IrReader>) usize {
+        self.cursor.failed ? 0
+        self.data.len() - self.cursor.offset
+    },
+    fail* = (self: MutPtr<IrReader>) void {
+        self.cursor.replace(Position(offset: self.data.len(), failed: true));
+    },
+    byte* = (self: MutPtr<IrReader>) u8 {
+        at = self.cursor.offset;
+        !(at < self.data.len()) ? { self.fail(); 0 }
+        self.cursor.replace(Position(offset: at + 1, failed: false));
+        self.data[at]
+    },
+    word* = (self: MutPtr<IrReader>) usize {
+        value :: usize = 0;
+        part ::= self.byte().as_usize();
+        while(!(part < Group.radix), {
+            value = (value << 7) | (part & Group.last);
+            (value == 0 || Group.prefix_limit < value) ? { self.fail(); 0 }
+            part = self.byte().as_usize();
+        });
+        (value << 7) | part
+    },
+    count* = (self: MutPtr<IrReader>) usize {
+        n = self.word();
+        self.remaining() < n ? { self.fail(); 0 }
+        n
+    },
+    span* = (self: MutPtr<IrReader>) Span {
+        start = self.word();
+        Span(begin: start, end: self.word())
+    },
+    take* = (self: MutPtr<IrReader>, n: usize) Span {
+        self.remaining() < n ? { self.fail(); empty_span() }
+        start = self.cursor.offset;
+        self.cursor.replace(Position(offset: start + n, failed: self.cursor.failed));
+        Span(begin: start, end: start + n)
+    },
+    text* = (self: MutPtr<IrReader>, out: MutPtr<DynVec<SystemAllocator>>) bool {
+        n = self.count();
+        range = self.take(n);
+        self.ok() && out.append_range_into(self.data, range.begin, n)
+    },
+}

@@ -1,0 +1,23 @@
+{write_range_all} = @pkg.std.io
+
+copy_chunk = (chunk: ReadChunk, destination: Writer) CopyStep {
+    chunk.count == 0 ? CopyStep(event: CopyEvent.Eof(), chunk: chunk)
+    write_suffix(chunk, destination, 0)
+}
+
+write_suffix = (chunk: ReadChunk, destination: Writer, start: usize) CopyStep {
+    count = chunk.count;
+    event = destination.write_range_all(chunk.slice(), start, count - start) ?
+        | .Ok(_) => CopyEvent.Copied(count)
+        | .Err(error) => CopyEvent.WriteFailed(start + error.accepted);
+    CopyStep(event: event, chunk: chunk)
+}
+
+CopyStep.impl(TransferTrait, {
+    resume = (self: CopyStep, destination: Writer) CopyStep {
+        self.event ?
+            | .WriteFailed(start) => write_suffix(self.chunk, destination, start)
+            | _ => self
+    },
+    take_storage = (self: CopyStep) Allocation { self.chunk.take_storage() }
+})

@@ -1,0 +1,8 @@
+{ArtifactRequest, BodyData} = @pkg.local.sema_checked_body
+{SignatureTable} = @pkg.local.signature_table
+{EmitScope} = @pkg.local.backend
+{Span} = @pkg.local.syntax
+{CompileError} = @pkg.local.diagnostic
+
+emit_artifact*: (body: MutPtr<BodyData>, signatures: Ptr<SignatureTable>, span: Span, index: usize,
+                 request: ArtifactRequest, source: Slice<u8>, outer: EmitScope) Res<CompileError>

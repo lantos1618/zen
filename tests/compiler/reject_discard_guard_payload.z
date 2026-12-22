@@ -1,0 +1,3 @@
+discard* = (address: Res<OwnedPtr<u8>>) void {
+    address ? .Some(owned) => void
+}

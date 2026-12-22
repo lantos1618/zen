@@ -1,0 +1,6 @@
+{Build, Artifact} = @pkg.std.build
+{packages} = @pkg.local.packages
+
+build* = (b: Build) Artifact {
+    b.executable("stats", "src/main.z").local("src").use(packages())
+}

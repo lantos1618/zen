@@ -1,0 +1,165 @@
+{Span} = @pkg.local.syntax
+{GrowFailure, DynVec, SystemAllocator, dyn_vec} = @pkg.local.mem
+
+ObjectText = {
+    | padding = "\0\0\0\0\0\0\0"
+}
+
+// Darwin mach-o/loader.h, nlist.h and arm64/reloc.h.
+Mach* = {
+    | text_segment = "__TEXT"
+    | text_section = "__text"
+    | magic64: usize = 0xfeedfacf
+    | arm64: usize = 0x0100000c
+    | object: usize = 1
+    | segment64: usize = 0x19
+    | build_version: usize = 0x32
+    | symtab: usize = 2
+    | dysymtab: usize = 0x0b
+    | macos: usize = 1
+    | macos11: usize = 0x000b0000
+    | rwx: usize = 7
+    | instructions: usize = 0x80000400
+    | header_size: usize = 32
+    | segment_header: usize = 72
+    | section_size: usize = 80
+    | nlist_size: usize = 16
+    | version_size: usize = 24
+    | symtab_size: usize = 24
+    | dysymtab_size: usize = 80
+    | commands: usize = 4
+    | word_limit: usize = 0xffffffff
+    | symbol_limit: usize = 0x1000000
+    | relocation_limit: usize = 0x80000000
+    | buckets: usize = 127
+}
+
+// relocation_info high byte includes the type, external bit, 4-byte width
+// and PC-relative bit. The low 24 bits select the referenced nlist_64.
+Reloc* = {
+    | branch26: usize = 0x2d000000
+    | page21: usize = 0x3d000000
+    | pageoff12: usize = 0x4c000000
+    | data64: usize = 0x0e000000
+    | got_page: usize = 0x5d000000
+    | got_low: usize = 0x6c000000
+    | addend: usize = 0xa4000000
+    | flags: usize = 0xff000000
+}
+
+Number = { bits: usize }
+MachBytes* = {
+    buf:: DynVec<SystemAllocator>,
+
+    len* = (self: Ptr<MachBytes>) usize { self.buf.len() },
+    into_bytes* = (self: MachBytes) DynVec<SystemAllocator> { self.buf },
+
+    range* = (self: MutPtr<MachBytes>, source: Slice<u8>, start: usize, count: usize) bool {
+        self.buf.append_range_into(source, start, count)
+    },
+
+    write* = (self: MutPtr<MachBytes>, source: Slice<u8>) bool { self.range(source, 0, source.len()) },
+
+    // Both compiler hosts have 64-bit little-endian usize. Guard this layout
+    // in finish before allowing any target bytes to escape.
+    number = (self: MutPtr<MachBytes>, value: usize, width: usize) bool {
+        bits = Number(bits: value);
+        self.range(record_bytes<Number>(bits), 0, width)
+    },
+
+    byte* = (self: MutPtr<MachBytes>, value: usize) bool { value < 256 && self.number(value, 1) },
+    u32* = (self: MutPtr<MachBytes>, value: usize) bool { !(Mach.word_limit < value) && self.number(value, 4) },
+    u64* = (self: MutPtr<MachBytes>, value: usize) bool { self.number(value, 8) },
+
+    // Most loader fields are pairs, e.g. a command with its byte size or a
+    // file offset with its entry count. Check both before writing one word.
+    pair32* = (self: MutPtr<MachBytes>, low: usize, high: usize) bool {
+        !(Mach.word_limit < (low | high)) && self.u64(low | (high << 32))
+    },
+
+    zeros* = (self: MutPtr<MachBytes>, count: usize) bool {
+        remaining ::= count;
+        while(!(remaining < 8), {
+            !self.u64(0) ? false
+            remaining = remaining - 8;
+        });
+        self.range(ObjectText.padding, 0, remaining)
+    },
+
+    header* = (self: MutPtr<MachBytes>, kind: usize, commands: usize, size: usize, flags: usize) bool {
+        self.pair32(Mach.magic64, Mach.arm64) && self.pair32(0, kind) &&
+            self.pair32(commands, size) && self.pair32(flags, 0)
+    },
+
+    build_version* = (self: MutPtr<MachBytes>, sdk: usize) bool {
+        self.pair32(Mach.build_version, Mach.version_size) && self.pair32(Mach.macos, Mach.macos11) && self.pair32(sdk, 0)
+    },
+
+    segment* = (self: MutPtr<MachBytes>, name: Slice<u8>, address: usize, memory: usize, offset: usize,
+                length: usize, protection: usize, sections: usize) bool {
+        self.pair32(Mach.segment64, Mach.segment_header + sections * Mach.section_size) &&
+            self.name16(name) && self.u64(address) && self.u64(memory) && self.u64(offset) && self.u64(length) &&
+            self.pair32(protection, protection) && self.pair32(sections, 0)
+    },
+
+    section* = (self: MutPtr<MachBytes>, name: Slice<u8>, segment: Slice<u8>, address: usize, size: usize,
+                offset: usize, alignment: usize, reloc: usize, count: usize, flags: usize) bool {
+        self.name16(name) && self.name16(segment) && self.u64(address) && self.u64(size) &&
+            self.pair32(offset, alignment) && self.pair32(reloc, count) && self.u32(flags) && self.zeros(12)
+    },
+
+    symbol_tables* = (self: MutPtr<MachBytes>, symbols: usize, strings: usize, size: usize,
+                      locals: usize, globals: usize, imports: usize) bool {
+        first_import = locals + globals;
+        self.pair32(Mach.symtab, Mach.symtab_size) && self.pair32(symbols, first_import + imports) &&
+            self.pair32(strings, size) && self.pair32(Mach.dysymtab, Mach.dysymtab_size) &&
+            self.pair32(0, locals) && self.pair32(locals, globals) && self.pair32(first_import, imports) && self.zeros(48)
+    },
+
+    decimal* = (self: MutPtr<MachBytes>, value: usize) bool {
+        !(value < 10) && !self.decimal(value / 10) ? false
+        self.byte(0x30 + value % 10)
+    },
+
+    uleb* = (self: MutPtr<MachBytes>, n: usize) bool {
+        n < 128 ? self.byte(n)
+        self.byte(128 + n % 128) && self.uleb(n / 128)
+    },
+
+    reserve* = (self: MutPtr<MachBytes>, size: usize) bool {
+        original = self.buf.replace(self.buf.empty_like());
+        original.reserve(size) ?
+            | .Ok(buffer) => self.install(buffer, true)
+            | .Err(error) => self.preserve(error)
+    },
+
+    preserve = (self: MutPtr<MachBytes>, error: GrowFailure<SystemAllocator>) bool {
+        self.install(error.recover(), false)
+    },
+
+    install = (self: MutPtr<MachBytes>, buffer: DynVec<SystemAllocator>, ok: bool) bool {
+        self.buf.replace(buffer).release();
+        ok
+    },
+
+    append_buffer* = (self: MutPtr<MachBytes>, from: Ptr<MachBytes>) bool { self.write(from.buf.slice()) },
+
+    matches* = (self: Ptr<MachBytes>, span: Span, source: Slice<u8>, other: Span) bool {
+        span.same_name_in(self.buf.slice(), source, other)
+    },
+
+    release* = (self: MachBytes) void { self.buf.release() },
+
+    name16* = (self: MutPtr<MachBytes>, name: Slice<u8>) bool {
+        self.write(name) && self.zeros(16 - name.len())
+    },
+}
+
+little_endian = (bytes: Slice<u8>) bool { bytes.len() == 8 && bytes[0] == 1 }
+
+mach_layout_supported* = () bool {
+    endian = Number(bits: 1);
+    little_endian(record_bytes<Number>(endian))
+}
+
+mach_bytes* = (mem: SystemAllocator) MachBytes { MachBytes(buf: dyn_vec(mem)) }

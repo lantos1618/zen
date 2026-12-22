@@ -1,0 +1,34 @@
+{CompileOutput} = @pkg.local.outputs
+{BuildOptions} = @pkg.local.build
+
+{FileIdentity, OutputFile} = @pkg.local.output_file
+
+HeaderPath* = { address*: usize }
+
+CompilerOptions* = {
+    output*: CompileOutput, build*: BuildOptions, extract_header*: bool, web_executable*: bool,
+    bindings*: usize, inspect*: usize, package*: usize, preamble*: Slice<u8>,
+    destination*:: OutputFile, input*: usize, header*:: HeaderPath, directory*: usize, source_root*: usize, cache*: usize,
+}
+
+// File buffers loaded by the host are views. Use release_input on the
+// containing module, including when a load fails partway through.
+FileBuffer* = {
+    bytes*: usize, capacity*: usize, alignment*: usize, length*: usize,
+    snapshot*: usize, snapshot_capacity*: usize, snapshot_alignment*: usize,
+}
+DriverSource* = {
+    alignment*: usize, buffer*:: FileBuffer, snapshot*: usize, length*: usize,
+    identity*: FileIdentity, borrowed*: bool, interfaces*: usize,
+}
+ModuleInput* = { source*:: DriverSource, header*:: DriverSource, catalog*:: DriverSource, adjacent*: usize }
+Snapshot* = { status*: u32, bytes*: usize, begin*: u32, end*: u32 }
+
+release_parse_cache*: (cache: usize) void
+init_source*: (source: MutPtr<DriverSource>) bool
+read_source*: (file: usize, buffer: MutPtr<FileBuffer>) bool
+release_source*: (source: DriverSource) void
+snapshot_source*: (input: Ptr<DriverSource>) Snapshot
+accept_snapshot*: (source: MutPtr<DriverSource>, path: usize, result: Snapshot) bool
+module_path*: (directory: usize, name: Slice<u8>) usize
+source_buffer_extend*: (buffer: MutPtr<FileBuffer>, chunk: Slice<u8>) bool

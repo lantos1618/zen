@@ -1,0 +1,399 @@
+{feof, getdelim, mkdir, mkdtemp, unlink, rename, posix_spawnp} = @pkg.local.posix
+{open_objects, close_objects} = @pkg.local.object_cache
+{run_batch} = @pkg.local.batch_driver
+{BatchImage} = @pkg.local.batch_host
+{mac_object_output} = @pkg.local.compiler
+{DiagnosticCode, diagnostic_message} = @pkg.local.diagnostic
+{CompilerTextBuffer} = @pkg.local.compiler_text
+{DynVec, SystemAllocator, dyn_vec, system_allocator} = @pkg.local.mem
+{HostIndex, NativeStat, native_stat} = @pkg.local.native_host
+{ProcessArgs, arguments, host_options, output_file, matches, prefix, diagnostic_line, package_error, stream, system_error,
+ close_stream, finish_path, path_start, join_path} = @pkg.local.package_io
+{Records, records} = @pkg.local.storage
+{raw_address, raw_slice, raw_string, raw_alloc, raw_free, load_word, store_word, load_byte, store_byte,
+ process_environment} = @pkg.local.zen_host_memory
+{host_target} = @pkg.local.zen_host_std
+{ChildExit, host_errno, process_error, process_id, wait_for_child} = @pkg.local.zen_host_tools
+
+remove_directory: (path: usize) i32 = ffi(c.symbol("zen_host_posix.h", "rmdir"))
+
+Host = {
+    | workers: usize = 10
+    | limit: usize = 16
+    | directory_mode: u32 = 0x1ed
+    | exists: i32 = 17
+    | failed: usize = 0xffffffffffffffff
+    | initial: usize = 0xcbf29ce484222325
+    | hex = "0123456789abcdef"
+}
+
+// Keep the low 64 bits of the FNV-1a product. The prime is 2^40 + 435.
+// Using two 32-bit limbs avoids overflow in checked arithmetic.
+hash_step = (hash: usize, value: usize) usize {
+    bits = (hash | value) - (hash & value);
+    low = (bits & 0xffffffff) * 435;
+    high = (bits / 0x100000000) * 435 + ((bits & 0xffffff) << 8) + (low / 0x100000000);
+    ((high & 0xffffffff) << 32) | (low & 0xffffffff)
+}
+
+build_hash = (hash: usize, text: Slice<u8>) usize {
+    result ::= hash;
+    i :: usize = 0;
+    while(i < text.len(), {
+        result = hash_step(result, text[i].as_usize());
+        i = i + 1;
+    });
+    result
+}
+
+// The planner terminates each list with an empty string, including empty lists.
+Paths = {
+    items: usize, count: usize,
+    next = (self: Paths) usize { self.items + 8 * (self.count + 1) },
+}
+
+paths = (items: usize) Paths {
+    count :: usize = 0;
+    while(load_byte(load_word(items, count)) != 0, { count = count + 1; });
+    Paths(items: items, count: count)
+}
+
+append = (bytes: MutPtr<DynVec<SystemAllocator>>, text: Slice<u8>) bool {
+    bytes.append_range_into(text, 0, text.len())
+}
+
+Offset = { start: usize }
+Modules = {
+    names:: DynVec<SystemAllocator>, offsets:: Records<Offset>,
+
+    add = (self: MutPtr<Modules>, root: usize, path: usize, length: usize) bool {
+        n ::= length;
+        while(n != 0 && (load_byte(path + n - 1) == 10 || load_byte(path + n - 1) == 13), { n = n - 1; });
+        n == 0 ? true
+        (n < 3 || load_byte(path) == '/' || load_byte(path + n - 2) != '.' ||
+            load_byte(path + n - 1) != 'z') ? false
+        store_byte(path + n, 0);
+        start = self.names.len();
+        raw_string(path).len() == n && self.offsets.push_mut(Offset(start: start)) &&
+            append(self.names, raw_string(root)) && append(self.names, "/") && append(self.names, raw_slice(path, n + 1))
+    },
+
+    read = (self: MutPtr<Modules>, root: usize, list: usize) bool {
+        file = stream(list, "r\0");
+        file == 0 ? system_error(list)
+        line = raw_alloc(16);
+        ok ::= line != 0;
+        while(ok, {
+            n = getdelim(line, line + 8, 10, file);
+            n == Host.failed ? {
+                valid = feof(file) != 0 && self.offsets.len() != 0;
+                close_list(file, line, list, valid)
+            }
+            ok = self.add(root, load_word(line, 0), n);
+        });
+        close_list(file, line, list, false)
+    },
+
+    collect = (self: Ptr<Modules>, out: MutPtr<ProcessArgs>, extra: Paths) bool {
+        base = raw_address(self.names.slice());
+        i :: usize = 0;
+        while(i < self.offsets.len(), {
+            !out.add(base + self.offsets.at(i).start) ? false
+            i = i + 1;
+        });
+        out.extend(extra.items, extra.count)
+    },
+
+    release = (self: Modules) void {
+        self.names.release();
+        self.offsets.release()
+    },
+}
+
+close_line = (file: usize, line: usize) void {
+    close_stream(file);
+    line == 0 ? {}
+    raw_free(load_word(line, 0));
+    raw_free(line)
+}
+
+close_list = (file: usize, line: usize, list: usize, valid: bool) bool {
+    close_line(file, line);
+    valid ? true
+    package_error(list, diagnostic_message(DiagnosticCode.InvalidNativeSourceList()))
+}
+
+older = (path: usize, object: NativeStat) bool {
+    file = native_stat(-1, path);
+    !file.ok ? false
+    file.seconds == object.seconds ? file.nseconds < object.nseconds
+    // The seconds field is the bit pattern of a signed time_t.
+    (file.seconds / 0x8000000000000000) != (object.seconds / 0x8000000000000000) ? (file.seconds / 0x8000000000000000) == 1
+    file.seconds < object.seconds
+}
+
+space = (byte: u8) bool { byte == 32 || byte == 9 }
+
+// cc -MMD -MT obj emits "obj: source header ...". Unescape each path
+// in place, and reject a cache hit when any dependency is missing or newer.
+dependencies = (file: usize, line: usize, object: NativeStat) bool {
+    count :: usize = 0;
+    first ::= true;
+    while(true, {
+        n = getdelim(line, line + 8, 10, file);
+        n == Host.failed ? count != 0 && feof(file) != 0
+        data = load_word(line, 0);
+        first && !prefix(raw_slice(data, n), "obj:") ? false
+        p ::= data + first.as_usize() * 4;
+        first = false;
+        end = data + n;
+        while(p < end && space(load_byte(p)), { p = p + 1; });
+        while(p < end && load_byte(p) != 10 && !(load_byte(p) == 92 && load_byte(p + 1) == 10), {
+            start = p;
+            out ::= p;
+            while(p < end && load_byte(p) != 10 && !space(load_byte(p)), {
+                p = p + (load_byte(p) == 92 && p + 1 < end).as_usize();
+                load_byte(p) == 0 ? false
+                store_byte(out, load_byte(p));
+                p = p + 1;
+                out = out + 1;
+            });
+            p = p + (p < end).as_usize();
+            while(p < end && space(load_byte(p)), { p = p + 1; });
+            store_byte(out, 0);
+            !older(start, object) ? false
+            count = count + 1;
+        });
+    });
+    false
+}
+
+current = (paths: HostPaths) bool {
+    object = native_stat(-1, paths.object);
+    !object.ok ? false
+    file = stream(paths.deps, "r\0");
+    file == 0 ? false
+    line = raw_alloc(16);
+    ok = line != 0 && dependencies(file, line, object);
+    close_line(file, line);
+    ok
+}
+
+HostPaths = {
+    directory: usize, object: usize, deps: usize,
+
+    valid = (self: HostPaths) bool { self.object != 0 && self.deps != 0 },
+
+    release = (self: HostPaths) void {
+        raw_free(self.directory);
+        raw_free(self.object);
+        raw_free(self.deps)
+    },
+}
+
+empty_paths = () HostPaths { HostPaths(directory: 0, object: 0, deps: 0) }
+
+host_paths = (directory: usize) HostPaths {
+    directory == 0 ? empty_paths()
+    HostPaths(directory: directory, object: join_path(directory, "object.o"), deps: join_path(directory, "deps"))
+}
+
+cache_paths = (cache: usize, key: usize) HostPaths {
+    out ::= path_start(cache).append_text("host-");
+    place :: usize = 0x1000000000000000;
+    while(place != 0, {
+        out = out.append_range(Host.hex, (key / place) & 15, 1);
+        place = place / 16;
+    });
+    host_paths(finish_path(out))
+}
+
+temporary_paths = (cache: usize) HostPaths {
+    dir = join_path(cache, "host.XXXXXX");
+    (dir == 0 || mkdtemp(dir) == 0) ? { raw_free(dir); empty_paths() }
+    host_paths(dir)
+}
+
+publish = (from: usize, to: usize, ok: bool) bool {
+    ok && rename(from, to) == 0 ? true
+    from != 0 && unlink(from) == 0;
+    false
+}
+
+HostJob = {
+    pid: i32, destination: HostPaths, temporary: HostPaths,
+
+    join = (self: HostJob, status: usize) bool {
+        self.pid == 0 ? true
+        wait_for_child(self.pid, status) ?
+            | .Success => self.complete(mkdir(self.destination.directory, Host.directory_mode) == 0 || host_errno() == Host.exists)
+            | _ => self.complete(false)
+    },
+
+    complete = (self: HostJob, ok: bool) bool {
+        moved = publish(self.temporary.object, self.destination.object, ok);
+        done = publish(self.temporary.deps, self.destination.deps, moved);
+        self.temporary.directory != 0 && remove_directory(self.temporary.directory) == 0;
+        done
+    },
+
+    release = (self: HostJob) void {
+        self.destination.release();
+        self.temporary.release()
+    },
+}
+
+// Use one scratch word for pid_t or wait status. It is reserved before any
+// children launch, so joining and cleaning up cannot fail for lack of memory.
+Command = {
+    cache: usize, words: usize, source: usize, prefix_hash: usize, status: usize,
+
+    job = (self: Command, path: usize) Res<HostJob> {
+        hash = hash_step(build_hash(self.prefix_hash, raw_string(path)), 0);
+        dest = cache_paths(self.cache, hash);
+        !dest.valid() ? { dest.release(); Res.None() }
+        current(dest) ? Res.Some(HostJob(pid: 0, destination: dest, temporary: empty_paths()))
+        temp = temporary_paths(self.cache);
+        store_word(self.words, self.source, path);
+        store_word(self.words, self.source + 5, temp.deps);
+        store_word(self.words, self.source + 7, temp.object);
+        pid: i32 = temp.valid() ? | true => self.start() | false => 0;
+        task = HostJob(pid: pid, destination: dest, temporary: temp);
+        pid != 0 ? Res.Some(task)
+        task.complete(false);
+        task.release();
+        Res.None()
+    },
+
+    start = (self: Command) i32 {
+        program = load_word(self.words, 0);
+        error = posix_spawnp(self.status, program, 0, 0, self.words, process_environment());
+        error != 0 ? { process_error(program, error); 0 }
+        process_id(self.status)
+    },
+}
+
+command_line = (out: MutPtr<ProcessArgs>, cc: usize, flags: Paths, includes: Paths) bool {
+    !(out.add(cc) && out.add(raw_address("-O2\0")) && out.add(raw_address("-std=c11\0")) &&
+        out.add(raw_address("-Wno-parentheses-equality\0")) && out.extend(flags.items, flags.count)) ? false
+    i :: usize = 0;
+    while(i < includes.count, {
+        (!out.add(raw_address("-I\0")) || !out.add(load_word(includes.items, i))) ? false
+        i = i + 1;
+    });
+    // The mutable slots hold source, dependencies and object, followed by NULL.
+    out.add(raw_address("-c\0")) && out.add(0) && out.add(raw_address("-MMD\0")) &&
+        out.add(raw_address("-MT\0")) && out.add(raw_address("obj\0")) && out.add(raw_address("-MF\0")) &&
+        out.add(0) && out.add(raw_address("-o\0")) && out.add(0) && out.add(0)
+}
+
+command = (cache: usize, args: MutPtr<ProcessArgs>, status: usize) Command {
+    words = args.address();
+    source = args.count() - 9;
+    i :: usize = 0;
+    hash ::= Host.initial;
+    while(i < source, {
+        hash = hash_step(build_hash(hash, raw_string(load_word(words, i))), 0);
+        i = i + 1;
+    });
+    Command(cache: cache, words: words, source: source, prefix_hash: hash, status: status)
+}
+
+join_jobs = (tasks: Slice<u8>, first: usize, count: usize, status: usize) bool {
+    ok ::= true;
+    i ::= first;
+    while(i < count, {
+        ok = record_at<HostJob>(tasks, i).join(status) && ok;
+        i = i + 1;
+    });
+    ok
+}
+
+finish_host_jobs = (jobs: MutPtr<HostJobs>) bool {
+    ok = join_jobs(jobs.tasks, jobs.first.value, jobs.count, jobs.status);
+    jobs.first.replace(HostIndex(value: jobs.count));
+    ok
+}
+
+release_jobs = (tasks: Slice<u8>, count: usize) void {
+    i :: usize = 0;
+    while(i < count, {
+        record_at<HostJob>(tasks, i).release();
+        i = i + 1;
+    });
+}
+
+// Host compilers and the Zen batch run concurrently. Drain full groups here
+// and defer the last group until the batch is ready to open its inputs.
+launch = (tasks: MutPtr<DynVec<SystemAllocator>>, objects: MutPtr<ProcessArgs>, command: Command, path: usize) bool {
+    command.job(path) ? .Some(job) => {
+        (objects.add(job.destination.object) && append(tasks, record_bytes<HostJob>(job))) ? true
+        job.join(command.status);
+        job.release();
+        false
+    }
+    false
+}
+
+Plan = {
+    workspace: usize, base: usize, build: BuildOptions, args: usize, registry: Paths, inputs: Paths, modules: usize, count: usize,
+
+    run = (self: Plan, tasks: Slice<u8>, status: usize, first: usize, count: usize,
+           objects: MutPtr<ProcessArgs>, ready: bool) bool {
+        registry: usize = self.registry.count == 0 ? | true => 0 | false => self.registry.items;
+        options = host_options(mac_object_output(), self.build, false, "", 0, 0, load_word(self.args, 3), 0);
+        // Both paths advance the same cursor. If run_batch fails before
+        // linking, finish_host_jobs still drains every outstanding child.
+        cache = open_objects(self.base, self.workspace);
+        image ::= BatchImage(cache: cache, output: output_file(load_word(self.args, 0)), objects: objects.address(),
+            pending: HostJobs(tasks: tasks, first: HostIndex(value: first), count: count, status: status),
+            count: objects.count(), wait: false, memory: true);
+        ok = ready && run_batch(options, self.modules, self.count, Host.workers, registry, image, true) == 0;
+        close_objects(cache);
+        joined = finish_host_jobs(image.pending);
+        release_jobs(tasks, count);
+        ok && joined
+    },
+
+    compile = (self: Plan, command: Command, sources: Paths) bool {
+        tasks ::= dyn_vec<SystemAllocator>(system_allocator());
+        objects ::= arguments();
+        first :: usize = 0;
+        count :: usize = 0;
+        ok ::= true;
+        while(ok && count < sources.count, {
+            ok = count - first != Host.limit || join_jobs(tasks.slice(), first, count, command.status);
+            first = count - first == Host.limit ? | true => count | false => first;
+            ok = ok && launch(tasks, objects, command, load_word(sources.items, count));
+            count = count + ok.as_usize();
+        });
+        ready = ok && objects.extend(self.inputs.items, self.inputs.count);
+        result = self.run(tasks.slice(), command.status, first, count, objects, ready);
+        objects.release();
+        tasks.release();
+        result
+    },
+}
+
+native_program = (build: BuildOptions, cache: usize, workspace: usize, cc: usize, flags: usize, count: usize, args: usize) bool {
+    !matches(raw_string(host_target()), "macos_arm64") ? diagnostic_line(DiagnosticCode.UnsupportedNativeExecutableTarget())
+    extra = paths(args + 32);
+    registry = paths(extra.next());
+    includes = paths(registry.next());
+    sources = paths(includes.next());
+    inputs = paths(sources.next());
+    mem = system_allocator();
+    list ::= Modules(names: dyn_vec(mem), offsets: records<Offset>(mem));
+    modules ::= arguments();
+    words ::= arguments();
+    status = raw_alloc(8);
+    ready = status != 0 && list.read(load_word(args, 1), load_word(args, 2)) && list.collect(modules, extra) &&
+        command_line(words, cc, Paths(items: flags, count: count), includes);
+    plan = Plan(workspace: workspace, base: cache, build: build, args: args, registry: registry, inputs: inputs, modules: modules.address(), count: modules.count());
+    ok = ready && plan.compile(command(cache, words, status), sources);
+    raw_free(status);
+    words.release();
+    modules.release();
+    list.release();
+    ok
+}

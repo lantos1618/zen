@@ -1,0 +1,875 @@
+{Artifact} = @pkg.local.artifact
+{BackendTrait, EmitScope, ImportAdapter, Dependencies, reject_adapter, reserved_export} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+{TypeId, TypeCode, BinaryOp, FloatFormat, negative_magnitude} = @pkg.local.primitives
+{Assignment, ResolvedFunction, Binary, Tagged, ExprId, Arguments, MemoryOp, ResultSlot} = @pkg.local.operands
+{IrValue, IrCallPlan, IrReplace, IrSelection, LoweredBody, IrFlowNode, IrFlowId, IrGuard,
+ IrTest, IrLoop, IrMatch, IrMatchArm, IrArm, ConstantId, Constants} = @pkg.local.ir
+{compiler_text_buffer, CompilerTextBuffer, choose_text, infix_operator, logical} = @pkg.local.compiler_text
+{type_layouts, empty_layouts, Layouts, Shape} = @pkg.local.apple_abi
+{export_name} = @pkg.local.link_name
+{Span} = @pkg.local.syntax
+{NativeBinding, CheckedSignature, SignatureTable} = @pkg.local.signature_table
+
+JsHelper = {
+    | checked: usize = 1
+    | divide: usize = 2
+    | failure: usize = 4
+    | unwrap: usize = 8
+    | at: usize = 16
+    | store: usize = 32
+    | view: usize = 64
+    | copy: usize = 128
+    | snapshot: usize = 256
+    | replace: usize = 512
+    | encode: usize = 1024
+    | decode: usize = 2048
+    | imports: usize = 4096
+    | js_import: usize = 8192
+    | js_ref: usize = 16384
+    | dictionary: usize = 32768
+    | js_text: usize = 65536
+    | js_value: usize = 131072
+    | host_bytes: usize = 262144
+    | host_result: usize = 524288
+}
+
+// The host ABI uses mutable Uint8Arrays. Give each instance a reusable
+// mirror only for constants that actually escape. Ordinary borrowed views
+// keep their identity. A transferred buffer needs a fresh mirror.
+host_views = """
+  const views = new Map();
+  function hostBytes(bytes) {
+    if (!pooled.has(bytes)) return bytes;
+    const view = views.get(bytes);
+    if (view && view.length === bytes.length && !view.buffer.detached) {
+      Uint8Array.prototype.set.call(view, bytes);
+      return view;
+    }
+    const copy = bytes.slice();
+    views.set(bytes, copy);
+    return copy;
+  }
+"""
+
+host_result = """
+function expose(fn, refs) {
+  return function() { return snapshot(fn.apply(this, arguments), refs); };
+}
+"""
+
+write_js_runtime = (writer: CompilerTextBuffer) CompilerTextBuffer {
+    writer.append_helper(JsHelper.host_result, host_result)
+        .append_helper(JsHelper.checked, "function checked(n, bits, signed = false) {\n  if (typeof n !== 'bigint' || n !== (signed ? BigInt.asIntN(bits, n) : BigInt.asUintN(bits, n))) throw new RangeError(signed ? 'Zen signed integer out of range' : 'Zen usize out of range');\n  return n;\n}\n")
+        .append_helper(JsHelper.divide, "function divide(a, b, rem = false) {\n  if (!b) throw new RangeError('division by zero');\n  return rem ? a % b : a / b;\n}\n")
+        .append_helper(JsHelper.failure, "class Failure { constructor(result) { this.result = result; } }\n")
+        .append_helper(JsHelper.unwrap, "function unwrap(result, unit = false) { if (result.tag) throw new Failure(result); if (!unit) return result.value; }\n")
+        .append_helper(JsHelper.at, "function at(s, i) { if (i >= s.length) throw new RangeError('slice bounds'); return BigInt(s[Number(i)]); }\n")
+        .append_helper(JsHelper.store, "function store(p, i, v) { p[Number(i)] = Number(v); return p; }\n")
+        .append_helper(JsHelper.view, "function view(p, n) { return p === null && !n ? new Uint8Array() : p.subarray(0, Number(n)); }\n")
+        .append_helper(JsHelper.copy, "function copy(p, i, s, j, n) { if (n) p.set(s.subarray(Number(j), Number(j+n)), Number(i)); return p; }\n")
+        // By-value records copy their nested fields. Views retain their original bytes.
+        .append_helper(JsHelper.snapshot, "function snapshot(x, refs) {\n  if (typeof refs === 'function') return refs(x);\n  if (x === null || typeof x !== 'object' || ArrayBuffer.isView(x)) return x;\n  const out = {...x};\n  for (const k of Object.keys(out)) out[k] = snapshot(out[k], refs?.[k === 'value' ? out.tag : +k]);\n  return out;\n}\n")
+        .append_helper(JsHelper.replace, "function replace(next, target) { const old = {...target}; Object.assign(target, next); return old; }\n")
+        .append_helper(JsHelper.encode, "function encode(d, offset, type, value) {\n  if (typeof type === 'string') return d['set' + type](offset, type.startsWith('Big') ? value : Number(value), true);\n  if (type.fields) {\n    type.fields.forEach(([at, field], i) => encode(d, offset + at, field, value[i]));\n  } else {\n    const payload = type.cases[value.tag];\n    if (payload === undefined) throw new RangeError('invalid tag');\n    d.setUint32(offset, value.tag, true);\n    if (payload) encode(d, offset + type.payload, payload, value.value);\n  }\n}\nfunction bytes(record, type) {\n  const data = new DataView(new ArrayBuffer(type.size));\n  encode(data, 0, type, record);\n  return new Uint8Array(data.buffer);\n}\n")
+        .append_helper(JsHelper.decode, "function decode(d, offset, type) {\n  if (typeof type === 'string') {\n    const value = d['get' + type](offset, true);\n    return type.startsWith('Float') ? value : BigInt(value);\n  }\n  if (type.fields) {\n    const record = {};\n    type.fields.forEach(([at, field], i) => record[i] = decode(d, offset + at, field));\n    return record;\n  }\n  const tag = d.getUint32(offset, true), payload = type.cases[tag];\n  if (payload === undefined) throw new RangeError('invalid tag');\n  return payload ? {tag, value: decode(d, offset + type.payload, payload)} : {tag};\n}\nfunction read(s, i, type) {\n  if (i < 0n || i >= Math.floor(s.length / type.size)) throw new RangeError('record bounds');\n  const data = new DataView(s.buffer, s.byteOffset + Number(i) * type.size, type.size);\n  return decode(data, 0, type);\n}\n")
+        .append_helper(JsHelper.imports, "function invoke(env, key, ...args) {\n  if (!Object.prototype.hasOwnProperty.call(env, key) || typeof env[key] !== 'function') throw new TypeError('Missing Zen binding ' + key);\n  return env[key](...args);\n}\n")
+        .append_helper(JsHelper.js_import, "function jsHost(env, module, key) {\n  const host = Object.hasOwn(env, module) ? env[module] : (module === 'console' && key === 'log' ? console : null);\n  if (host == null) throw new TypeError('Missing Zen module ' + module);\n  if (!Object.hasOwn(host, key) && (host.constructor === Object || !(key in host)))\n    throw new TypeError('Missing Zen binding ' + key);\n  return host;\n}\n")
+        .append_helper(JsHelper.js_ref, "function jsRef(value) {\n  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) throw new TypeError('Expected JS object');\n  return value;\n}\nfunction jsOptional(value) { return value == null ? null : jsRef(value); }\n")
+        .append_helper(JsHelper.js_text, "const utf8 = new TextDecoder(), encoder = new TextEncoder();\nfunction jsString(value) { return utf8.decode(value); }\nfunction jsBytes(value) {\n  if (typeof value !== 'string') throw new TypeError('Expected JS string');\n  return encoder.encode(value);\n}\n")
+        .append_helper(JsHelper.js_value, "function jsNumber(value) {\n  if (typeof value !== 'number') throw new TypeError('Expected JS number');\n  return value;\n}\nfunction jsBool(value) {\n  if (typeof value !== 'boolean') throw new TypeError('Expected JS boolean');\n  return value;\n}\nfunction jsU32(value) { return checked(BigInt(jsNumber(value)), 32); }\nfunction jsI32(value) { return checked(BigInt(jsNumber(value)), 32, true); }\nfunction jsSize(value) { return checked(value, 64); }\n")
+        .append_helper(JsHelper.dictionary, "function dictionary(value, fields) {\n  return Object.fromEntries(fields.map(([key, convert], i) => {\n    const v = value[i];\n    return [key, Array.isArray(convert) ? dictionary(v, convert) : convert ? convert(v) : v];\n  }));\n}\n")
+}
+
+binary_operator = (op: BinaryOp) Slice<u8> {
+    op ?
+        | .Equal => " === "
+        | .NotEqual => " !== "
+        | _ => infix_operator(op)
+}
+
+memory_function = (writer: CompilerTextBuffer, op: MemoryOp) CompilerTextBuffer {
+    op ?
+        | .View => writer.use_text(JsHelper.view, "view")
+        | .StoreByte => writer.use_text(JsHelper.store, "store")
+        | .Copy => writer.use_text(JsHelper.copy, "copy")
+}
+
+JsText = {
+    | start = "export default instantiate();\n"
+    | module = "const $module = instantiate();\n"
+    | factory = "export function instantiate(env = Object.create(null), imports = env) {\n"
+    | exports_open = "{\n"
+    | exports_close = "  };\n"
+    | property_open = "    ['"
+    | property_function = "']: "
+    | property_end = ",\n"
+
+    | alias_local = "const $f"
+    | module_member = " = $module."
+    | export_alias = ";\nexport { $f"
+    | alias_as = " as "
+    | alias_end = " };\n"
+    | instantiate_name = "instantiate"
+    | then_name = "then"
+
+    | function_id = "f"
+    | parameter_id = "p"
+    | local_id = "l"
+    | close_paren = ")"
+    | comma = ", "
+
+    | function_open = "function f"
+    | parameter_target = "  p"
+    | snapshot_parameter = " = snapshot(p"
+    | try_open = "  try {\n"
+    | catch_error = "  } catch (e) { if (e instanceof Failure) return e.result; throw e; }\n"
+
+    | let_local = "  let l"
+    | const_local = "  const l"
+    | set_local = "  l"
+    | return_value = "  return "
+    | indent = "  "
+    | discard = "void "
+    | loop_open = "  while ("
+
+    | guard_open = "  if ("
+    | guard_return = ") return "
+    | test_local = ";\n  if (l"
+    | not_null = " !== null"
+    | bind_open = "(l"
+    | arrow_local = " => l"
+    | if_present = " !== null ? "
+
+    | match_subject = "  const subject = "
+    | selection_open = "(() => {\n"
+    | selection_close = "})()"
+    | switch_tag = ";\n  switch (subject.tag) {\n"
+    | case_tag = "  case "
+    | case_end = ":\n"
+    | case_local = "    const l"
+    | case_payload = " = subject.value;\n"
+    | case_return = "    return "
+    | invalid_tag = "  default: throw new RangeError('invalid tag');\n  }\n"
+
+    | snapshot_open = "snapshot("
+    | replace_open = "replace("
+    | unwrap_open = "unwrap("
+    | record_open = "({"
+    | record_close = "})"
+    | tag = "({tag: "
+    | payload = ", value: "
+
+    | index_open = "["
+    | index_close = "]"
+    | length_close = ".length)"
+    | at_open = "at("
+    | bytes_open = "new Uint8Array(["
+    | bytes_close = "])"
+    | constants_open = "const literals = [\n"
+    | constants_close = "];\n"
+    | pooled = "const pooled = new Set(literals);\n"
+    | constant = "literals["
+    | expose = "expose(f"
+    | expose_bytes = ") => hostBytes(f"
+    | host_bytes = "hostBytes"
+    | no_constants = "function hostBytes(bytes) { return bytes; }\n"
+
+    | data_float = "Float"
+    | data_signed = "Int"
+    | data_unsigned = "Uint"
+    | data_big = "Big"
+    | no_payload = "0"
+    | layout_size = "{size: "
+    | layout_payload = ", payload: "
+    | layout_cases = ", cases: ["
+    | layout_fields = ", fields: ["
+    | layout_close = "]}"
+    | encode_bytes = "bytes("
+    | read_record = "read("
+
+    | unit = "undefined"
+    | none = "null"
+    | false_value = "false"
+    | true_value = "true"
+    | bigint_open = "BigInt("
+    | bigint_suffix = "n"
+
+    | truncate_open = "BigInt.asUintN("
+    | shift_left = " << "
+    | shift_close = "n)"
+    | checked_open = "checked("
+    | negative = "-"
+    | negate_open = "-("
+    | true_argument = ", true"
+    | round_f32 = "Math.fround("
+    | math = "Math."
+    | boolean_open = "Boolean("
+    | power_of_two = " * 2 ** "
+    | divide_open = "divide("
+    | remainder_close = ", true)"
+
+    | not_open = "(!"
+    | when_true = " ? "
+    | when_false = " : "
+
+    | invoke_import = "invoke(imports, '"
+    | js_host = "jsHost(env, '"
+    | member_open = "['"
+    | member_close = "']"
+    | number = "Number"
+    | js_string = "jsString"
+    | dictionary = "dictionary("
+    | field_separator = "', "
+    | js_ref = "jsRef("
+    | js_optional = "jsOptional("
+    | ref_field = "jsRef"
+    | optional_field = "jsOptional"
+    | js_bytes = "jsBytes("
+    | js_number = "jsNumber("
+    | js_bool = "jsBool("
+    | js_u32 = "jsU32("
+    | js_i32 = "jsI32("
+    | js_size = "jsSize("
+    | invoke_native = "invoke(env, '"
+    | quote = "'"
+    | import_member = "', '"
+}
+
+write_constants = (writer: CompilerTextBuffer, pool: Constants) CompilerTextBuffer {
+    pool.len() == 0 ? writer
+    output ::= writer.append_text(JsText.constants_open);
+    index :: usize = 0;
+    while(index < pool.len() && !output.failed, {
+        output = output.append_text(JsText.indent).append_text(JsText.bytes_open)
+            .append_literal(pool, ConstantId(index: index), JsText.comma).append_text(JsText.bytes_close)
+            .append_text(JsText.property_end);
+        index = index + 1;
+    });
+    output.append_text(JsText.constants_close).append_helper(JsHelper.host_bytes, JsText.pooled)
+}
+
+// Generated functions close over the host environment. Constants belong
+// to the ES module and are initialized before the first instance is made.
+finish_js_module = (writer: CompilerTextBuffer, scope: EmitScope, table: Ptr<SignatureTable>, pool: Constants) CompilerTextBuffer {
+    result = compiler_text_buffer(table.mem()).append_text(JsText.return_value);
+    pooled = pool.len() != 0;
+    exports = scope.embedded() ?
+        | true => export_function(result, table, scope.root.index, pooled).end_statement()
+        | false => write_exports(result.append_text(JsText.exports_open), table, ExportForm.Instance(), pooled).append_text(JsText.exports_close);
+    views = choose_text(pooled, host_views, JsText.no_constants);
+    module = writer.uses(exports.requirements).append_helper(JsHelper.host_bytes, views)
+        .append_writer(exports).close_block();
+    runtime = write_js_runtime(write_constants(module, pool));
+    scope.embedded() ? runtime.append_text(JsText.start)
+    write_exports(runtime.append_text(JsText.module), table, ExportForm.Named(), pooled)
+}
+
+ExportForm = | Named | Instance
+
+write_exports = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, form: ExportForm, pooled: bool) CompilerTextBuffer {
+    output ::= writer;
+    index :: usize = 0;
+    while(index < table.len() && !output.failed, {
+        output = write_export(output, form, table, index, pooled);
+        index = index + 1;
+    });
+    output
+}
+
+// Generic specializations are local to their use site and share their source name.
+public_function = (fn: CheckedSignature) bool {
+    fn.exported != 0 && fn.body != 0 && fn.argument_type.index == 0
+}
+
+write_export = (writer: CompilerTextBuffer, form: ExportForm, table: Ptr<SignatureTable>, index: usize, pooled: bool) CompilerTextBuffer {
+    fn = table.at(index);
+    !public_function(fn) ? writer
+    form ?
+        | .Named => write_named_export(writer, index, table, fn)
+        | .Instance => export_function(export_name(writer.append_text(JsText.property_open), table, fn)
+            .append_text(JsText.property_function), table, index, pooled).append_text(JsText.property_end)
+}
+
+export_function = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, index: usize, pooled: bool) CompilerTextBuffer {
+    signature = table.at(index);
+    ty = signature.result_type;
+    !pooled || !table.borrows_bytes(ty) ? writer.append_number(JsText.function_id, index)
+    ty.index == TypeCode.slice ? {
+        count = signature.parameters.count;
+        call = parameters(writer.uses(JsHelper.host_bytes), count).append_number(JsText.expose_bytes, index);
+        parameters(call, count).close_pair()
+    }
+    fn = writer.uses(JsHelper.snapshot | JsHelper.host_result | JsHelper.host_bytes).append_number(JsText.expose, index);
+    reference_fields(fn.comma_space(), table, ty, true).close_paren()
+}
+
+// Aliases avoid binding a Zen identifier as a JS local, even for keywords and runtime names.
+write_named_export = (writer: CompilerTextBuffer, index: usize, table: Ptr<SignatureTable>, fn: CheckedSignature) CompilerTextBuffer {
+    local = writer.append_number(JsText.alias_local, index).append_text(JsText.module_member);
+    alias = export_name(local, table, fn).append_number(JsText.export_alias, index).append_text(JsText.alias_as);
+    export_name(alias, table, fn).append_text(JsText.alias_end)
+}
+
+supports_js_export = (signatures: Ptr<SignatureTable>, index: usize) bool {
+    fn = signatures.at(index);
+    (!public_function(fn) || fn.method_owner.index != 0) ? true
+    source = signatures.declaration_source(fn);
+    // A callable 'then' makes dynamic import treat the module as a promise.
+    !fn.name.matches(source, JsText.instantiate_name) && !fn.name.matches(source, JsText.then_name)
+}
+
+write_steps = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, entry: IrFlowId) CompilerTextBuffer {
+    output ::= writer;
+    step ::= entry;
+    while(step.index != 0 && !output.failed, {
+        flow = body.flow_step(step);
+        output = write_flow(js, output, body, flow.node);
+        step = flow.next;
+    });
+    output
+}
+
+write_flow = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, node: IrFlowNode) CompilerTextBuffer {
+    node ?
+        | .Return(value) => write_value(js, writer.append_text(JsText.return_value), body, value).end_statement()
+        | .Evaluate(value) => write_discard(js, writer, body, value)
+        | .Guard(guard) => write_guard(js, writer, body, guard)
+        | .Let(binding) => write_binding(js, writer, body, binding,
+            choose_text(binding.writable != 0, JsText.let_local, JsText.const_local))
+        | .Set(binding) => write_binding(js, writer, body, binding, JsText.set_local)
+        | .Loop(loop) => write_loop(js, writer, body, loop)
+        | .Match(matched) => write_match(js, writer, body, matched)
+}
+
+write_discard = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    expr = body.expr(value);
+    unit = expr.type_id.index == TypeCode.unit;
+    unit && expr.is_unit_reference() ? writer
+    start = writer.append_text(JsText.indent).append_if(JsText.discard, !unit);
+    write_value(js, start, body, value).end_statement()
+}
+
+write_binding = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                 binding: Assignment, prefix: Slice<u8>) CompilerTextBuffer {
+    binding.type_id.index == TypeCode.unit ? write_discard(js, writer, body, binding.value)
+    name = writer.append_number(prefix, body.local_id(binding.name)).assignment();
+    write_value(js, name, body, binding.value).end_statement()
+}
+
+write_loop = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, loop: IrLoop) CompilerTextBuffer {
+    test = write_value(js, writer.append_text(JsText.loop_open), body, loop.condition);
+    write_steps(js, test.begin_body(), body, loop.body).close_block()
+}
+
+write_guard = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, guard: IrGuard) CompilerTextBuffer {
+    condition = guard_condition(js, writer, body, guard.test);
+    guard.block.index != 0 ?
+        write_steps(js, condition.begin_body(), body, guard.block).close_block()
+    write_value(js, condition.append_text(JsText.guard_return), body, guard.result).end_statement()
+}
+
+guard_condition = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, test: IrTest) CompilerTextBuffer {
+    test.is_boolean() ? write_value(js, writer.append_text(JsText.guard_open), body, test.subject.value)
+    name = body.local_id(test.binding.name);
+    start = writer.append_number(JsText.const_local, name).assignment();
+    subject = write_value(js, start, body, test.subject.value);
+    subject.append_number(JsText.test_local, name).append_text(JsText.not_null)
+}
+
+write_match_subject = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, value: ExprId) CompilerTextBuffer {
+    write_value(js, writer.append_text(JsText.match_subject), body, value).append_text(JsText.switch_tag)
+}
+
+write_match = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, matched: IrMatch) CompilerTextBuffer {
+    output ::= write_match_subject(js, writer, body, matched.subject.value);
+    matched.is_result != 0 ? write_result_arms(js, output, body, body.match_arm(matched.arms, ResultSlot.ok).exit,
+        body.match_arm(matched.arms, ResultSlot.error).exit)
+    index :: usize = 0;
+    while(index < matched.arms.count && !output.failed, {
+        arm = body.match_arm(matched.arms, index);
+        output = write_arm(js, write_tags(output, body, arm), body, arm.exit);
+        index = index + 1;
+    });
+    output.append_text(JsText.invalid_tag)
+}
+
+write_result_arms = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                     ok: IrArm, error: IrArm) CompilerTextBuffer {
+    success = write_arm(js, write_case(writer, ResultSlot.ok), body, ok);
+    write_arm(js, write_case(success, ResultSlot.error), body, error).append_text(JsText.invalid_tag)
+}
+
+write_case = (writer: CompilerTextBuffer, tag: usize) CompilerTextBuffer {
+    writer.append_number(JsText.case_tag, tag).append_text(JsText.case_end)
+}
+
+write_tags = (writer: CompilerTextBuffer, body: Ptr<LoweredBody>, arm: IrMatchArm) CompilerTextBuffer {
+    output ::= writer;
+    index :: usize = 0;
+    while(index < arm.tags.count, {
+        output = write_case(output, body.variant_tag(arm.tags, index));
+        index = index + 1;
+    });
+    output
+}
+
+write_arm = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, arm: IrArm) CompilerTextBuffer {
+    name = arm.binding.name;
+    bound = name.end != 0 && arm.binding.type_id.index != TypeCode.unit ?
+        | true => writer.append_number(JsText.case_local, body.local_id(name)).append_text(JsText.case_payload)
+        | false => writer;
+    write_value(js, bound.append_text(JsText.case_return), body, arm.result).end_statement()
+}
+
+write_value = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    expr = body.expr(id);
+    (expr.type_id.index == TypeCode.f32) ?
+        write_raw(js, writer.append_text(JsText.round_f32), body, expr).close_paren()
+    scalar = expr.type_id.index;
+    scalar < TypeCode.f32 && expr.requires_range_check(scalar != TypeCode.bool) ?
+        checked_value(js, writer, body, expr)
+    copy = expr.is_place() && record_value(body.table, expr.type_id);
+    !copy ? write_raw(js, writer, body, expr)
+    value = write_raw(js, writer.use_text(JsHelper.snapshot, JsText.snapshot_open), body, expr);
+    finish_snapshot(value, body.table, expr.type_id)
+}
+
+// Copy Zen records by value, retaining identity at the declared JS leaves.
+// A reference may enter in a host-supplied record before any import runs.
+finish_snapshot = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+    !table.contains_js_object(ty) ? writer.close_paren()
+    reference_fields(writer.comma_space(), table, ty, false).close_paren()
+}
+
+reference_fields = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId, expose: bool) CompilerTextBuffer {
+    expose && ty.index == TypeCode.slice ? writer.append_text(JsText.host_bytes)
+    !table.contains_js_object(ty) && !(expose && table.borrows_bytes(ty)) ? writer.append_text(JsText.none)
+    table.result_cases(ty) ? .Some(cases) => {
+        ok = reference_fields(writer.append_text(JsText.index_open), table, cases.ok, expose);
+        reference_fields(ok.comma_space(), table, cases.error, expose).append_text(JsText.index_close)
+    }
+    optional = table.is_optional_record(ty);
+    id = optional ? | true => table.optional_payload_type(ty) | false => ty;
+    table.record_for(id) ? .Some(record) => {
+        record.native.js_object() ? writer.uses(JsHelper.js_ref).append_choice(optional, JsText.optional_field, JsText.ref_field)
+        out ::= writer.append_text(JsText.index_open);
+        index :: usize = 0;
+        while(index < record.record.count && !out.failed, {
+            out = reference_fields(out.comma(index), table, table.field(record.record, index).type_id, expose);
+            index = index + 1;
+        });
+        out.append_text(JsText.index_close)
+    }
+    writer.append_text(JsText.none)
+}
+
+// Records, variants and record-valued options/results own their payloads. Pointers borrow them.
+record_value = (table: Ptr<SignatureTable>, id: TypeId) bool {
+    id.index < TypeCode.first_record || table.is_record_borrow(id) ? false
+    table.record_for(id) ? .Some(record) => !record.native.js_object()
+    !table.is_optional_record(id) || record_value(table, table.optional_payload_type(id))
+}
+
+// Replacement evaluates the new value first, then writes through the original place.
+write_replace = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, op: IrReplace) CompilerTextBuffer {
+    next = write_value(js, writer.use_text(JsHelper.replace, JsText.replace_open), body, op.replacement.value);
+    write_raw(js, next.comma_space(), body, body.expr(op.place)).close_paren()
+}
+
+write_raw = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
+    writer.failed ? writer
+    expr.type_id.index == TypeCode.unit && expr.is_place() ? writer.append_text(JsText.unit)
+    expr.node ?
+        | .Call(plan) => write_call(js, writer, body, plan)
+        | .Branch(branch) => write_pair(js, writer.open_paren(), body, branch.condition.value,
+            branch.right, logical(branch.when), JsText.close_paren)
+        | .Select(selection) => write_selection(js, writer, body, selection)
+        | .Try(attempt) => write_value(js, writer.use_text(JsHelper.unwrap | JsHelper.failure, JsText.unwrap_open),
+            body, attempt.operand.value).append_if(JsText.true_argument, expr.type_id.index == TypeCode.unit).close_paren()
+        | .Replace(op) => write_replace(js, writer, body, op)
+        | .Record(fields) => write_arguments(js, writer.append_text(JsText.record_open), body, fields, ArgumentList.Record(), 0)
+        | .Parameter(index) => writer.append_number(JsText.parameter_id, index)
+        | .Local(local) => writer.append_number(JsText.local_id, body.local_id(local.name))
+        | .Integer(number) => write_integer(writer, expr.type_id, number)
+        | .Decimal(literal) => write_decimal(writer, expr.type_id.decimal_format(), literal.bits)
+        | .Negate(value) => unary(js, writer, body, JsText.negate_open, value)
+        | .Not(value) => unary(js, writer, body, JsText.not_open, value)
+        | .Widen(value) => unary(js, writer, body, JsText.bigint_open, value)
+        | .Shift(shift) => write_shift(js, writer, body, shift.value, shift.count, expr.type_id)
+        | .Binary(binary) => write_binary(js, writer, body, binary)
+        | .Borrow(value) => write_raw(js, writer, body, body.expr(value))
+        | .Consume(value) => write_value(js, writer, body, value)
+        | .Field(field) => write_raw(js, writer, body, body.expr(field.receiver))
+            .append_number(JsText.index_open, field.slot).append_text(JsText.index_close)
+        | .Tagged(value) => write_tagged(js, writer, body, value)
+        | .SliceLength(value) => write_value(js, writer.append_text(JsText.bigint_open), body, value).append_text(JsText.length_close)
+        | .SliceIndex(index) => write_pair(js, writer.use_text(JsHelper.at, JsText.at_open), body,
+            index.slice, index.offset, JsText.comma, JsText.close_paren)
+        | .Constant(id) => writer.append_number(JsText.constant, id.index).append_text(JsText.index_close)
+        | .RecordBytes(value) => record_view(js, writer, body, value)
+        | .RecordAt(index) => read_record(js, writer, body, index.slice, index.offset, expr.type_id)
+        | .Unit => writer.append_text(JsText.unit)
+}
+
+ArgumentList = | Record | Call | JsCall | HostCall
+record_fields = (kind: ArgumentList) bool { kind ? | .Record => true | _ => false }
+
+write_arguments = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                   arguments: Arguments, kind: ArgumentList, first: usize) CompilerTextBuffer {
+    record = record_fields(kind);
+    output ::= writer;
+    index ::= first;
+    while(index < arguments.count && !output.failed, {
+        arg = body.argument(arguments, index);
+        next = output.comma(index - first);
+        prefix = record ? | true => next.append_unsigned(arg.slot).colon_space() | false => next;
+        output = write_argument(js, prefix, body, arg.value, kind);
+        index = index + 1;
+    });
+    output.append_choice(record, JsText.record_close, JsText.close_paren)
+}
+
+write_argument = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId,
+                  kind: ArgumentList) CompilerTextBuffer {
+    kind ?
+        | .JsCall => write_js_argument(js, writer, body, id)
+        | .HostCall => write_host_argument(js, writer, body, id)
+        | _ => write_value(js, writer, body, id)
+}
+
+write_host_argument = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    body.type_of(id).index != TypeCode.slice ? write_value(js, writer, body, id)
+    value = writer.use_text(JsHelper.host_bytes, JsText.host_bytes).open_paren();
+    write_value(js, value, body, id).close_paren()
+}
+
+// Convert named records only at the JS boundary. Zen keeps numeric field slots.
+js_conversion = (ty: TypeId) Slice<u8> {
+    ty.index == TypeCode.slice ? JsText.js_string
+    ty.index == TypeCode.u32 || ty.index == TypeCode.i32 ? JsText.number
+    ""
+}
+
+dictionary_fields = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, record: CheckedSignature) CompilerTextBuffer {
+    source = table.declaration_source(record);
+    output ::= writer.append_text(JsText.index_open);
+    i :: usize = 0;
+    while(i < record.record.count && !output.failed, {
+        field = table.field(record.record, i);
+        prefix = output.comma(i).append_text(JsText.member_open).append_span(source, field.name).append_text(JsText.field_separator);
+        output = field_converter(prefix, table, field.type_id).append_text(JsText.index_close);
+        i = i + 1;
+    });
+    output.append_text(JsText.index_close)
+}
+
+field_converter = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+    table.record_for(ty) ? .Some(record) => {
+        record.native.js_object() ? writer.append_text(JsText.none)
+        dictionary_fields(writer, table, record)
+    }
+    convert = js_conversion(ty);
+    convert.len() == 0 ? writer.append_text(JsText.none)
+    ty.index == TypeCode.slice ? writer.use_text(JsHelper.js_text, convert)
+    writer.append_text(convert)
+}
+
+write_js_argument = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId) CompilerTextBuffer {
+    ty = body.type_of(id);
+    body.table.record_for(ty) ? .Some(record) => {
+        record.native.js_object() ? write_value(js, writer, body, id)
+        value = write_value(js, writer.use_text(JsHelper.dictionary, JsText.dictionary), body, id);
+        dictionary_fields(value.comma_space(), body.table, record).close_paren()
+    }
+    convert = js_conversion(ty);
+    convert.len() == 0 ? write_value(js, writer, body, id)
+    prefix = ty.index == TypeCode.slice ? | true => writer.uses(JsHelper.js_text) | false => writer;
+    write_value(js, prefix.append_text(convert).open_paren(), body, id).close_paren()
+}
+
+// Sema excludes addresses, booleans and compact tags from byte-copyable data.
+// Use the native field offsets and union alignment in both JS directions.
+write_byte_layout = (js: MutPtr<Js>, writer: CompilerTextBuffer, table: Ptr<SignatureTable>, type_id: TypeId) CompilerTextBuffer {
+    // Build once, only when this module converts a record to or from bytes.
+    !js.layouts.empty() ? describe_layout(writer, table, js.layouts, type_id)
+    js.layouts.replace(type_layouts(table)).release();
+    js.layouts.empty() ? writer.fail()
+    describe_layout(writer, table, js.layouts, type_id)
+}
+
+describe_layout = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, layouts: Ptr<Layouts>, type_id: TypeId) CompilerTextBuffer {
+    table.record_for(type_id) ? .Some(record) => write_aggregate_layout(writer, table, layouts, record)
+    (type_id.index == 0) ? writer.append_text(JsText.no_payload)
+    width = type_id.scalar_bits();
+    integer = choose_text(type_id.is_signed(), JsText.data_signed, JsText.data_unsigned);
+    kind = choose_text(type_id.is_float(), JsText.data_float, integer);
+    writer.append_text(JsText.quote).append_if(JsText.data_big, width == 64 && !type_id.is_float())
+        .append_number(kind, width).append_text(JsText.quote)
+}
+
+write_aggregate_layout = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>,
+                          layouts: Ptr<Layouts>, record: CheckedSignature) CompilerTextBuffer {
+    shape = layouts.shape(record.result_type);
+    !shape.representable() ? writer.fail()
+    start = writer.append_number(JsText.layout_size, shape.size);
+    variant = record.is_variant();
+    count = variant ? | true => record.constants.count | false => record.record.count;
+    output ::= variant ?
+        | true => start.append_number(JsText.layout_payload, shape.payload).append_text(JsText.layout_cases)
+        | false => start.append_text(JsText.layout_fields);
+    slot :: usize = 0;
+    while(slot < count && !output.failed, {
+        id = variant ? | true => table.variant_payload_type(record, slot) | false => table.field(record.record, slot).type_id;
+        next = output.comma(slot);
+        prefix = variant ? | true => next | false => next.append_number(JsText.index_open,
+            layouts.offset(shape, slot)).comma_space();
+        output = describe_layout(prefix, table, layouts, id).append_if(JsText.index_close, !variant);
+        slot = slot + 1;
+    });
+    output.append_text(JsText.layout_close)
+}
+
+record_view = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+               value: ExprId) CompilerTextBuffer {
+    expr = body.expr(value);
+    record = write_raw(js, writer.use_text(JsHelper.encode, JsText.encode_bytes), body, expr);
+    write_byte_layout(js, record.comma_space(), body.table, expr.type_id).close_paren()
+}
+
+read_record = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+               slice: ExprId, index: ExprId, type_id: TypeId) CompilerTextBuffer {
+    source = write_value(js, writer.use_text(JsHelper.decode, JsText.read_record), body, slice);
+    offset = write_value(js, source.comma_space(), body, index);
+    write_byte_layout(js, offset.comma_space(), body.table, type_id).close_paren()
+}
+
+is_optional = (value: Tagged) bool { value.family ? | .Optional => true | _ => false }
+
+write_tagged = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, tagged: Tagged) CompilerTextBuffer {
+    id = tagged.payload;
+    optional = is_optional(tagged);
+    (optional && id.index == 0) ? writer.append_text(JsText.none)
+    id.index != 0 && body.type_of(id).index == TypeCode.unit ? write_unit_success(js, writer, body, tagged, optional)
+    optional ? write_value(js, writer, body, id)
+    tag = writer.append_number(JsText.tag, tagged.tag);
+    (id.index == 0) ? tag.append_text(JsText.record_close)
+    write_value(js, tag.append_text(JsText.payload), body, id).append_text(JsText.record_close)
+}
+
+// Optional values use null for None, leaving undefined for Some(void).
+// A result keeps its success tag and no value property.
+write_unit_success = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                      tagged: Tagged, optional: bool) CompilerTextBuffer {
+    evaluate = !body.expr(tagged.payload).is_unit_reference();
+    ready = evaluate ?
+        | true => write_value(js, writer.open_paren(), body, tagged.payload).comma_space()
+        | false => writer;
+    success = optional ?
+        | true => ready.append_text(JsText.unit)
+        | false => ready.append_number(JsText.tag, tagged.tag).append_text(JsText.record_close);
+    success.append_if(JsText.close_paren, evaluate)
+}
+
+checked_value = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, expr: IrValue) CompilerTextBuffer {
+    (expr.type_id.index == TypeCode.bool) ?
+        write_raw(js, writer.append_text(JsText.boolean_open), body, expr).close_paren()
+    value = write_raw(js, writer.use_text(JsHelper.checked, JsText.checked_open), body, expr);
+    value.comma_space().append_unsigned(expr.type_id.scalar_bits())
+        .append_if(JsText.true_argument, expr.type_id.is_signed()).close_paren()
+}
+
+// A JS decimal would round through binary64 before conversion to f32.
+// Emit an exact dyadic expression using the bits already rounded by sema.
+write_decimal = (writer: CompilerTextBuffer, format: FloatFormat, bits: usize) CompilerTextBuffer {
+    raw = bits / format.hidden;
+    significand = bits % format.hidden + (raw != 0).as_usize() * format.hidden;
+    exponent = raw + (raw == 0).as_usize();
+    scale = format.bias + format.fraction;
+    value = writer.open_paren().append_unsigned(significand).append_text(JsText.power_of_two);
+    (exponent < scale) ? value.append_number(JsText.negative, scale - exponent).close_paren()
+    value.append_unsigned(exponent - scale).close_paren()
+}
+
+write_integer = (writer: CompilerTextBuffer, type_id: TypeId, number: usize) CompilerTextBuffer {
+    (type_id.index == TypeCode.bool) ? writer.append_choice(number == 0, JsText.false_value, JsText.true_value)
+    magnitude = negative_magnitude(number);
+    (type_id.is_signed() && magnitude != 0) ?
+        writer.append_number(JsText.negative, magnitude).append_text(JsText.bigint_suffix)
+    writer.append_unsigned(number).append_text(JsText.bigint_suffix)
+}
+
+unary = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, prefix: Slice<u8>, id: ExprId) CompilerTextBuffer {
+    write_value(js, writer.append_text(prefix), body, id).close_paren()
+}
+
+write_shift = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, id: ExprId,
+               count: usize, type_id: TypeId) CompilerTextBuffer {
+    open = writer.append_number(JsText.truncate_open, type_id.scalar_bits()).comma_space();
+    write_value(js, open, body, id).append_number(JsText.shift_left, count).append_text(JsText.shift_close)
+}
+
+uses_divide = (op: BinaryOp) bool {
+    op ? | .Divide => true | .Remainder => true | _ => false
+}
+
+division_end = (op: BinaryOp) Slice<u8> {
+    op ? | .Remainder => JsText.remainder_close | _ => JsText.close_paren
+}
+
+write_binary = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, binary: Binary) CompilerTextBuffer {
+    uses_divide(binary.op) && !body.type_of(binary.left).is_float() ?
+        write_pair(js, writer.use_text(JsHelper.divide, JsText.divide_open), body,
+            binary.left, binary.right, JsText.comma, division_end(binary.op))
+    write_pair(js, writer.open_paren(), body,
+        binary.left, binary.right, binary_operator(binary.op), JsText.close_paren)
+}
+
+write_pair = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+              left: ExprId, right: ExprId, op: Slice<u8>, suffix: Slice<u8>) CompilerTextBuffer {
+    first = write_value(js, writer, body, left);
+    write_value(js, first.append_text(op), body, right).append_text(suffix)
+}
+
+write_selection = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
+    selection.is_result() ? write_result_selection(js, writer, body, selection)
+    test = selection.test;
+    plain = test.is_boolean();
+    condition = plain ?
+        | true => write_value(js, writer.open_paren(), body, test.subject.value).append_text(JsText.when_true)
+        | false => optional_condition(writer, body.local_id(test.binding.name));
+    taken = write_value(js, condition, body, selection.when_true);
+    result = write_value(js, taken.append_text(JsText.when_false), body, selection.when_false).close_paren();
+    plain ? result
+    write_value(js, result.open_paren(), body, test.subject.value).close_paren()
+}
+
+write_result_selection = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, selection: IrSelection) CompilerTextBuffer {
+    subject = write_match_subject(js, writer.append_text(JsText.selection_open), body, selection.test.subject.value);
+    ok = IrArm(result: selection.when_true, binding: selection.test.binding);
+    error = IrArm(result: selection.when_false, binding: selection.error);
+    write_result_arms(js, subject, body, ok, error).append_text(JsText.selection_close)
+}
+
+optional_condition = (writer: CompilerTextBuffer, name: usize) CompilerTextBuffer {
+    writer.append_number(JsText.bind_open, name)
+        .append_number(JsText.arrow_local, name).append_text(JsText.if_present)
+}
+
+write_call = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>, plan: IrCallPlan) CompilerTextBuffer {
+    plan.target ?
+        | .Function(callee) => write_function_call(js, writer, body, callee, plan.arguments)
+        | .Memory(call) => write_arguments(js, memory_function(writer, call.op).open_paren(),
+            body, plan.arguments, ArgumentList.Call(), 0)
+}
+
+write_function_call = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                       callee: ResolvedFunction, args: Arguments) CompilerTextBuffer {
+    fn = body.table.at(callee.id.index);
+    fn.native.javascript() ? write_js_call(js, writer, body, fn, args)
+    prefix = named_function(writer, body.table, callee, fn);
+    kind = callee.local() ? | true => ArgumentList.Call() | false => ArgumentList.HostCall();
+    write_arguments(js, prefix, body, args, kind, 0)
+}
+
+js_result = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId) CompilerTextBuffer {
+    ty.index == TypeCode.unit ? writer.append_text(JsText.discard)
+    ty.index == TypeCode.slice ? writer.use_text(JsHelper.js_text, JsText.js_bytes)
+    !(ty.index < TypeCode.first_record) ? (writer.uses(JsHelper.js_ref)
+        .append_choice(table.is_optional_record(ty), JsText.js_optional, JsText.js_ref))
+    scalar = writer.uses(JsHelper.js_value | JsHelper.checked);
+    ty.index == TypeCode.u32 ? scalar.append_text(JsText.js_u32)
+    ty.index == TypeCode.i32 ? scalar.append_text(JsText.js_i32)
+    ty.index == TypeCode.usize ? scalar.append_text(JsText.js_size)
+    scalar.append_choice(ty.index == TypeCode.bool, JsText.js_bool, JsText.js_number)
+}
+
+// Use a member expression so accessors and methods see their real receiver exactly once.
+write_js_call = (js: MutPtr<Js>, writer: CompilerTextBuffer, body: Ptr<LoweredBody>,
+                 fn: CheckedSignature, args: Arguments) CompilerTextBuffer {
+    member = fn.native.js_member() ? | true => fn.name | false => fn.native.symbol.quoted_content();
+    prefix = js_result(writer, body.table, fn.result_type).append_if("(", fn.native.js_set());
+    instance = fn.method_owner.index != 0;
+    first = instance.as_usize();
+    receiver = instance ?
+        | true => write_value(js, prefix.open_paren(), body, body.argument(args, 0).value).close_paren()
+        | false => prefix.use_text(JsHelper.js_import, JsText.js_host)
+            .append_span(body.table.declaration_source(fn), fn.native.header.quoted_content())
+            .append_text(JsText.import_member).append_span(body.table.declaration_source(fn), member).append_text(JsText.quote).close_paren();
+    access = receiver.append_text(JsText.member_open).append_span(body.table.declaration_source(fn), member).append_text(JsText.member_close);
+    fn.native.js_set() ? write_js_argument(js, access.assignment(), body, body.argument(args, first).value).close_paren()
+    value = fn.native.js_get() ?
+        | true => access
+        | false => write_arguments(js, access.open_paren(), body, args, ArgumentList.JsCall(), first);
+    value.append_if(JsText.close_paren, fn.result_type.index != TypeCode.unit)
+}
+
+named_function = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, callee: ResolvedFunction,
+                  fn: CheckedSignature) CompilerTextBuffer {
+    callee.local() ? writer.append_number(JsText.function_id, callee.id.index).open_paren()
+    fn.native.math() ? writer.append_text(JsText.math).append_span(table.declaration_source(fn), fn.name).open_paren()
+    // The host can return any JS value, even for a Zen void declaration.
+    host = writer.uses(JsHelper.imports).append_if(JsText.discard, fn.result_type.index == TypeCode.unit);
+    key = callee.foreign() ?
+        | true => host.append_text(JsText.invoke_native).append_span(table.declaration_source(fn), fn.native.symbol.quoted_content())
+        | false => export_name(host.append_text(JsText.invoke_import), table, fn);
+    key.append_text(JsText.quote).append_if(JsText.comma, fn.parameters.count != 0)
+}
+
+export_parameter = (writer: CompilerTextBuffer, table: Ptr<SignatureTable>, ty: TypeId, index: usize) CompilerTextBuffer {
+    ty.index < TypeCode.first_record || table.is_record_borrow(ty) ? writer
+    target = writer.append_number(JsText.parameter_target, index);
+    record_value(table, ty) ? finish_snapshot(target.uses(JsHelper.snapshot).append_number(JsText.snapshot_parameter, index),
+        table, ty).end_statement()
+    js_result(target.assignment(), table, ty).append_number(JsText.parameter_id, index).end_call()
+}
+
+parameters = (writer: CompilerTextBuffer, count: usize) CompilerTextBuffer {
+    output ::= writer.open_paren();
+    parameter :: usize = 0;
+    while(parameter < count && !output.failed, {
+        output = output.comma(parameter).append_number(JsText.parameter_id, parameter);
+        parameter = parameter + 1;
+    });
+    output
+}
+
+write_js_function = (js: MutPtr<Js>, writer: CompilerTextBuffer, index: usize,
+                     body: Ptr<LoweredBody>, exported: bool) CompilerTextBuffer {
+    fn = body.table.at(index);
+    output ::= parameters(writer.append_number(JsText.function_open, index), fn.parameters.count).begin_body();
+    // A host can pass the same object by value and by mutable pointer.
+    parameter :: usize = 0;
+    while(exported && parameter < fn.parameters.count && !output.failed, {
+        ty = body.table.parameter(fn.parameters, parameter).type_id;
+        output = export_parameter(output, body.table, ty, parameter);
+        parameter = parameter + 1;
+    });
+    body.table.result_cases(fn.result_type) ? .Some(_) =>
+        write_steps(js, output.use_text(JsHelper.failure, JsText.try_open), body, body.entry()).append_text(JsText.catch_error).close_block()
+    write_steps(js, output, body, body.entry()).close_block()
+}
+
+Js* = { scope: EmitScope, writer:: CompilerTextBuffer, layouts:: Layouts }
+new_Js* = (scope: EmitScope, table: Ptr<SignatureTable>) Js {
+    Js(scope: scope, writer: compiler_text_buffer(table.mem()).append_text(JsText.factory), layouts: empty_layouts(table.mem()))
+}
+
+Js.impl(BackendTrait, {
+    include_callees* = (self: Ptr<Js>) bool { true },
+    supports* = (self: Ptr<Js>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool { true },
+    emit* = (self: MutPtr<Js>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        !self.scope.embedded() && !supports_js_export(table, index) ? reserved_export(self.scope, body, index)
+        writer = self.writer.take(table.mem());
+        exported = self.scope.exports(table, index);
+        output = write_js_function(self, writer, index, body, exported);
+        self.writer.save(output)
+    },
+    finish* = (self: Js, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        deps.unsupported_import(table, ImportAdapter.JavaScript()) ? .Some(error) => reject_adapter<Js>(self, error)
+        scope = self.scope;
+        self.layouts.release();
+        finish_js_module(self.writer, scope, table, deps.constants()).finish()
+    },
+    release* = (self: Js) void { self.layouts.release(); self.writer.release() }
+})

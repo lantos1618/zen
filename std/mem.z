@@ -1,0 +1,56 @@
+aligned_alloc: (alignment: usize, size: usize) Res<OwnedPtr<u8>> = ffi(c.symbol("stdlib.h", "aligned_alloc"))
+c_free: (address: OwnedPtr<u8>) void = ffi(c.symbol("stdlib.h", "free"))
+
+SystemLimits = { | pointer_alignment: usize = 8 | max_size: usize = 0x7fffffffffffffff }
+
+valid_alignment = (alignment: usize) bool {
+    alignment != 0 && (alignment & (alignment - 1)) == 0
+}
+
+system_allocator = () SystemAllocator { SystemAllocator(min_alignment: 1) }
+
+allocation_unchecked = (address: OwnedPtr<u8>, size: usize) Allocation {
+    Allocation(address: Res.Some(address), size: size)
+}
+
+empty_allocation = () Allocation { Allocation(address: Res.None(), size: 0) }
+
+take_address = (allocation: Allocation) Res<OwnedPtr<u8>> { allocation.address }
+
+free_system = (allocation: Allocation) void {
+    take_address(allocation) ? .Some(address) => c_free(address)
+}
+
+SystemAllocator.impl(AllocatorTrait, {
+    allocate = (self: MutPtr<SystemAllocator>, layout: Layout) Res<Allocation> {
+        !valid_alignment(layout.align) ? Res.None()
+        (layout.size == 0) ? Res.Some(empty_allocation())
+        !valid_alignment(self.min_alignment) ? Res.None()
+        requested = (layout.align < self.min_alignment) ? | true => self.min_alignment | false => layout.align;
+        alignment = (requested < SystemLimits.pointer_alignment) ? | true => SystemLimits.pointer_alignment | false => requested;
+        // C11 aligned_alloc requires a multiple of the alignment. Keep the logical size exact.
+        padding = alignment - 1;
+        (SystemLimits.max_size < padding || SystemLimits.max_size - padding < layout.size) ? Res.None()
+        rounded = (layout.size + padding) / alignment * alignment;
+        aligned_alloc(alignment, rounded) ? .Some(address) =>
+            Res.Some(allocation_unchecked(address, layout.size))
+        Res.None()
+    },
+
+    free = (self: MutPtr<SystemAllocator>, allocation: Allocation) void { free_system(allocation) }
+})
+
+Allocation.impl(ByteStorageTrait, {
+    capacity = (self: Ptr<Allocation>) usize { self.size },
+
+    write = (self: MutPtr<Allocation>, offset: usize, bytes: Slice<u8>) bool {
+        size = self.size;
+        (size < offset || size - offset < bytes.len()) ? false
+        (bytes.len() == 0) ? true
+        block = self.replace(empty_allocation());
+        address = block.address.copy_from_unchecked(offset, bytes, 0, bytes.len());
+        // replace returns the empty placeholder, never the caller's storage.
+        free_system(self.replace(Allocation(address: address, size: size)));
+        true
+    }
+})

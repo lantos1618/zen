@@ -1,6 +1,0 @@
-{ println } = std.io
-
-main = () {
-    mask = 1 | 2;
-    println("{}", mask);
-}

@@ -1,0 +1,28 @@
+{Artifact} = @pkg.local.artifact
+{BackendTrait, EmitScope, Dependencies} = @pkg.local.backend
+{CompileError} = @pkg.local.diagnostic
+{LoweredBody} = @pkg.local.ir
+{SignatureTable} = @pkg.local.signature_table
+{CompilerTextBuffer, compiler_text_buffer} = @pkg.local.compiler_text
+
+BodyList* = { writer:: CompilerTextBuffer }
+new_BodyList* = (scope: EmitScope, table: Ptr<SignatureTable>) BodyList {
+    BodyList(writer: compiler_text_buffer(table.mem()))
+}
+
+BodyList.impl(BackendTrait, {
+    include_callees* = (self: Ptr<BodyList>) bool { true },
+    supports* = (self: Ptr<BodyList>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) bool {
+        true
+    },
+    emit* = (self: MutPtr<BodyList>, table: Ptr<SignatureTable>, index: usize, body: Ptr<LoweredBody>) Res<CompileError> {
+        fn = table.at(index);
+        writer = self.writer.take(table.mem());
+        name = writer.append_span(table.declaration_source(fn), fn.name);
+        self.writer.save(name.append_text(" ").append_unsigned(body.expression_count()).append_text("\n"))
+    },
+    finish* = (self: BodyList, table: Ptr<SignatureTable>, deps: Ptr<Dependencies>) Res<Artifact, CompileError> {
+        self.writer.finish()
+    },
+    release* = (self: BodyList) void { self.writer.release() }
+})

@@ -1,0 +1,29 @@
+{Allocation, AllocatorTrait, Layout, ReleasableTrait} = @pkg.std.mem
+
+// The owner is move-only. Copies of its allocator share one bump cursor.
+ArenaAllocator* = { slot: usize, generation: usize }
+Arena* = { token: Res<OwnedPtr<u8>>, handle: ArenaAllocator }
+
+// Capacity includes alignment padding. Individual frees do not rewind the cursor.
+arena*: (capacity: usize) Res<Arena>
+
+ArenaTrait*<T> = {
+    allocator: (self: Ptr<T>) ArenaAllocator,
+    reset: (self: MutPtr<T>) bool
+}
+
+Arena.impl(ArenaTrait, {
+    allocator*: (self: Ptr<Arena>) ArenaAllocator,
+    // Reset fails while any nonempty allocation is live.
+    reset*: (self: MutPtr<Arena>) bool
+})
+
+Arena.impl(ReleasableTrait, {
+    // Invalidate all allocator copies. Existing blocks stay valid until released.
+    release*: (self: Arena) void
+})
+
+ArenaAllocator.impl(AllocatorTrait, {
+    allocate*: (self: MutPtr<ArenaAllocator>, layout: Layout) Res<Allocation>,
+    free*: (self: MutPtr<ArenaAllocator>, allocation: Allocation) void
+})

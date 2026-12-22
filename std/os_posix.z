@@ -1,0 +1,42 @@
+{target} = @pkg.builtin
+
+read_once: (fd: i32, address: usize, length: usize) usize = ffi(.Buffer, c.symbol("unistd.h", "read"))
+write_once: (fd: i32, bytes: Slice<u8>, start: usize, length: usize) usize =
+    ffi(.ByteRange, c.symbol("unistd.h", "write"))
+close_descriptor: (fd: i32) i32 = ffi(c.symbol("unistd.h", "close"))
+
+// The native ABI exposes errno through a thread-local accessor.
+last_error: () i32 = target.os ?
+    | .MacOS => ffi(.Load, c.symbol("errno.h", "__error"))
+    | .Linux => ffi(.Load, c.symbol("errno.h", "__errno_location"))
+    | _ => ffi(.Value, c.symbol("errno.h", "errno"))
+
+IoResult = { | failed: usize = 0xffffffffffffffff | eintr: i32 = 4 }
+
+interrupted = (count: usize) bool { count == IoResult.failed && last_error() == IoResult.eintr }
+
+checked_count = (count: usize) Res<usize> {
+    count == IoResult.failed ? Res.None()
+    Res.Some(count)
+}
+
+read = (fd: i32, address: usize, length: usize) Res<usize> {
+    count ::= read_once(fd, address, length);
+    while(interrupted(count), { count = read_once(fd, address, length); });
+    checked_count(count)
+}
+
+write = (fd: i32, bytes: Slice<u8>, start: usize) Res<usize> {
+    bytes.len() < start ? Res.None()
+    write_range(fd, bytes, start, bytes.len() - start)
+}
+
+write_range = (fd: i32, bytes: Slice<u8>, start: usize, length: usize) Res<usize> {
+    (bytes.len() < start || bytes.len() - start < length) ? Res.None()
+    length == 0 ? Res.Some(0)
+    count ::= write_once(fd, bytes, start, length);
+    while(interrupted(count), { count = write_once(fd, bytes, start, length); });
+    checked_count(count)
+}
+
+close = (fd: i32) bool { close_descriptor(fd) == 0 }
